@@ -58,6 +58,48 @@ Status recorded 2026-08-27.
   of the code won't expect. Verify the equal-parts rule (including
   UploadPartCopy) with run_s3_contract.py against a real R2 bucket
   (needs the Cloudflare account — Paul at the keyboard).
+- **A writer with restricted privileges in the store** (raised
+  2026-11-28; ideas, not a plan). Today a writer needs put, get, list
+  and delete in its bucket. A capture process should hold the least it
+  can.
+  - **Certain: the features are chosen explicitly.** What a writer
+    does without (no delete, no list, no read) is a parameter the
+    caller gives. The library never finds out from a refused call and
+    falls back: a refused call that the parameters did not announce is
+    an error. So the caller and the role say the same thing, and a
+    wrong role shows at once.
+  - What each permission is for today. Put: the objects of a file, its
+    checkpoint versions, the finished file, the ticket, the catalog.
+    Get: the ticket (who owns the stream), the catalog, a checkpoint
+    at start, and the assembly of a file (a copy of its own objects
+    needs read on the source). List: what an earlier run left, the
+    checkpoint versions and objects to delete, the finished files for
+    the catalog. Delete: a file's objects after its assembly, and old
+    checkpoint versions.
+  - With no code: a role limited to the writer's own prefixes; bucket
+    versioning on and no permission to delete versions, so that a
+    delete or an overwrite by the writer can be undone.
+  - No list: the writer knows most names (the ticket names the
+    unfinished files, a checkpoint names its objects, the spool has a
+    copy). Lost: finding the objects a crashed run sent that no
+    checkpoint names. The catalog's source of truth would be the
+    ticket and not the folder. Without list, S3 answers "forbidden"
+    for an object that is not there: absent and not permitted look the
+    same.
+  - No delete: objects and old versions stay until something else
+    removes them (a cleaner process with more rights; a lifecycle rule
+    cannot tell an object still needed from one that is not).
+  - Write only: a new stream at each launch, with the launch time in
+    its name. No ownership check (nobody else has the name); the
+    ticket and catalog need no read (the writer made every version).
+    The assembly moves: a cleaner process does it, or the writer sends
+    the finished file whole from the spool (the bytes twice). After a
+    crash the last file stays unfinished until the cleaner ends it.
+    The cost is on the reader's side: a stream is then a family of
+    names, one for each launch.
+  - To check: a bucket policy that refuses a put over an existing
+    object. Objects, checkpoint versions and finished files are each
+    written once; only the ticket and the catalog are written again.
 
 ## Open — agreed direction, not yet built
 
