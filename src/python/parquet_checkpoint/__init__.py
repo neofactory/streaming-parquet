@@ -63,12 +63,13 @@ import zlib
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from . import _core
 from ._sinks import DirSink, FakeS3, S3Sink, SubSink, SinkError  # noqa: F401
 
 __all__ = ['CheckpointWriter', 'CheckpointReader', 'finalize',
            'recover_directory', 'dead_after',
            'live_table', 'live_metadata', 'verify',
-           'CheckpointError', 'DirSink', 'FakeS3', 'S3Sink', 'SubSink', 'Shipper']
+           'CheckpointError', 'DirSink', 'FakeS3', 'S3Sink', 'SubSink', 'Uploader']
 
 MAGIC = b'PAR1'
 CKPT_MAGIC = b'PQC2'
@@ -103,49 +104,40 @@ def _encode_mini(table, schema=None, **writer_options):
 #: file's checkpoints (superseded when the ticket drops the file).
 SUPERSEDED_KEEP_S = 600.0
 
-_CKPT_RE = re.compile(r'^(?P<name>.+\.parquet)(?:\.(?P<seq>\d{6,}))?\.ckpt$')
+def _versions(keep_s):
+    """The rule for a file's checkpoint versions in one place (the C
+    core's, src/core/pqc.h: CHECKPOINT VERSIONS)."""
+    from . import _core
+    return _core.Versions(keep_s)
 
 
-def _supersede(sink, versions, new, keep_s, names=()):
-    """`new` (just stored; it names the objects `names`) supersedes the
-    newest of `versions`; delete every version superseded at least
-    keep_s ago, and with it each object that no kept version names. A
-    version is [object, when superseded or None, the objects it names].
-    Returns the list."""
-    now = time.monotonic()
-    if versions:
-        versions[-1][1] = now
-    kept, gone = [], []
-    for v in versions:
-        (gone if v[1] is not None and now - v[1] >= keep_s else kept).append(v)
-    kept.append([new, None, frozenset(names)])
-    named = set().union(*(v[2] for v in kept))
-    for obj, _at, its in gone:
-        sink.delete(obj)                # the claim first, then its objects
-        for name in sorted(its - named):
-            sink.delete(name)
-            named.add(name)             # once
-    return kept
-
-
-def _named_by(ckpt):
-    """The object names a checkpoint object's manifest lists."""
-    return [m[0] for m in CheckpointReader(ckpt).manifest]
+def _stored_version(versions, sink, obj, ckpt):
+    """The version `obj` (bytes `ckpt`) is stored on `sink`: it replaces
+    the newest, and what the rule says is due is deleted, a version
+    first and then the objects only it named."""
+    versions.stored(obj, ckpt)
+    for name in versions.due():
+        sink.delete(name)
+        versions.deleted(name)
 
 
 def ckpt_object(name, seq):
     """The object name of version `seq` of file `name`'s checkpoint."""
-    return f"{name}.{seq:06d}.ckpt"
+    from . import _core
+    return _core.ckpt_object(name, seq)
 
 
 def parse_ckpt_object(obj):
     """(name, seq) for a checkpoint object's name, else None. A
     checkpoint named without a version (x.parquet.ckpt, as written
-    before versions) is version 0."""
-    m = _CKPT_RE.match(obj)
-    if m is None:
+    before versions) is version 0. The rule is the C core's; a
+    directory in front of the name stays in front."""
+    from . import _core
+    head, slash, tail = obj.rpartition('/')
+    got = _core.ckpt_object_parse(tail)
+    if got is None:
         return None
-    return m.group('name'), int(m.group('seq') or 0)
+    return head + slash + got[0], got[1]
 
 
 def ckpt_versions(sink, name):
@@ -222,9 +214,9 @@ class CheckpointWriter:
         self._rows_checkpointed = 0
         self._seq = 0                # the newest checkpoint version's number
         self._keep_s = superseded_keep_s
-        # [object, when superseded (monotonic) or None, the objects it
-        # names], oldest first
-        self._versions = []
+        # the versions stored, and which are due for deletion
+        self._versions = _versions(superseded_keep_s)
+        self._ckpt_name = None      # the newest version's object name
         # what the newest version claims: (final rows, unfinished rows).
         # The same count of rows is not the same claim: a final row
         # group that replaces the unfinished objects is a new one.
@@ -311,9 +303,8 @@ class CheckpointWriter:
         self._seq += 1
         obj = ckpt_object(self.name, self._seq)
         self.sink.put(obj, ckpt)
-        self._versions = _supersede(self.sink, self._versions, obj,
-                                    self._keep_s,   # stored whole first
-                                    _named_by(ckpt))
+        _stored_version(self._versions, self.sink, obj, ckpt)  # stored whole first
+        self._ckpt_name = obj
         self._rows_checkpointed = total_rows
         self._claimed = (w.rows_final, w.rows_unfinished)
         return total_rows
@@ -322,7 +313,7 @@ class CheckpointWriter:
     def ckpt_name(self):
         """The newest checkpoint version's object name; None before the
         first checkpoint."""
-        return self._versions[-1][0] if self._versions else None
+        return self._ckpt_name
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -340,9 +331,9 @@ class CheckpointWriter:
             w.close()
             self.sink.put(self.name, buf.getvalue())
             if not keep_checkpoints:
-                for version in self._versions:
-                    self.sink.delete(version[0])
-                self._versions = []
+                for _seq, version in ckpt_versions(self.sink, self.name):
+                    self.sink.delete(version)
+                self._ckpt_name = None
         else:
             finalize(self.name, self.sink, keep_checkpoints=keep_checkpoints)
         self._closed = True
@@ -608,88 +599,90 @@ def finalize(name, sink, ckpt_bytes=None, ckpt_object=None,
     checkpoint versions are deleted last. Runnable by anyone, anywhere,
     anytime: it assembles from the newest version whose CRC holds.
     `ckpt_bytes`, `ckpt_object`: the newest version's bytes and object
-    name when the caller just put them there (a Shipper); the read-back
+    name when the caller just put them there (an Uploader); the read-back
     is then skipped. `keep_checkpoints`: leave the chunks and versions
-    for readers that were told of them; discard_checkpoints() later."""
+    for readers that were told of them; discard_checkpoints() later.
+
+    The rules are the C core's (src/core/pqc.h, THE ASSEMBLY OF A
+    FILE): which version, the checks, the sources and the order of the
+    deletes. This does each step the core asks, on `sink`."""
+    given = None if ckpt_bytes is None else (ckpt_object, bytes(ckpt_bytes))
+    assembled = _finish(name, sink, _core.FINISH_ASSEMBLE_FILE,
+                        keep_checkpoints, given)
+    return ('recovered' if assembled else 'done', name)
+
+
+def _finish(name, sink, mode, keep_checkpoints=False, given=None):
+    """The steps of one PqcFinish on `sink`. True when the file was
+    assembled now. CheckpointError for what the core refuses; a failure
+    of the sink is raised as it is: what was done stays done."""
     import logging as _logging
-    versions = ckpt_versions(sink, name)
-    if ckpt_bytes is None:
-        if not versions:
-            if sink.exists(name):
-                return ('done', name)
-            raise CheckpointError(f"finalize({name!r}): nothing there")
-        if sink.exists(name):
-            raise CheckpointError(
-                f"{name}: BOTH final and checkpoint exist -- refusing to guess")
-        r, refused = None, []
-        for _seq, obj in reversed(versions):
-            try:
-                r = CheckpointReader(obj, sink)
-                break
-            except CheckpointError as e:
-                refused.append(f"{obj}: {e}")
-        if r is None:
-            raise CheckpointError(
-                f"finalize({name!r}): no checkpoint version holds -- "
-                + "; ".join(refused))
-        if refused:
-            _logging.getLogger('parquet_checkpoint').warning(
-                f"finalize {name}: newer version(s) refused, assembling "
-                f"from {r._ckpt_name}: " + "; ".join(refused))
-    else:
-        r = CheckpointReader(bytes(ckpt_bytes), sink, ckpt_name=ckpt_object)
-    used = r._ckpt_name
-    if r.name != name.split('/')[-1]:
-        raise CheckpointError(
-            f"{used}: checkpoint names {r.name!r}, paired with "
-            f"{name!r} -- mispaired, refusing")
     import time as _time
-    t0 = _time.monotonic()
-    for cname, length, crc in r.manifest:
-        if not sink.exists(cname) or sink.size(cname) != length:
-            raise CheckpointError(f"{cname}: missing or wrong size -- "
-                                  f"cannot finalize")
-    t_verify = _time.monotonic() - t0
-    t0 = _time.monotonic()
-    sink.assemble(name, r.assembly_plan())
-    t_assemble = _time.monotonic() - t0
-    # Delete every chunk under the prefix, including any newer chunk a
-    # crash left unreferenced by this checkpoint (dead bytes).
-    t0 = _time.monotonic()
-    if not keep_checkpoints:
-        _delete_checkpoints(name, sink, versions, used)
-    t_cleanup = _time.monotonic() - t0
-    total = t_verify + t_assemble + t_cleanup
-    if total >= FINALIZE_SLOW_S or getattr(sink, 'trace', False):
-        _logging.getLogger('parquet_checkpoint').info(
+    log = _logging.getLogger('parquet_checkpoint')
+    spent = {'verify': 0.0, 'assemble': 0.0, 'cleanup': 0.0}
+    chunks = 0
+    try:
+        f = _core.Finish(name, mode, keep_checkpoints)
+    except _core.CoreError as e:
+        raise CheckpointError(str(e)) from None
+    try:
+        for _seq, obj in ckpt_versions(sink, name):
+            f.version(obj)
+        if given is not None:
+            f.given(*given)
+        while True:
+            action, obj, size, flag = f.next()
+            if action == _core.FINISH_DONE:
+                break
+            t0 = _time.monotonic()
+            if action == _core.FINISH_STAT:
+                exists = sink.exists(obj)
+                if flag:                # the finished file
+                    f.has(exists, 0)
+                    continue
+                chunks += 1
+                try:
+                    f.has(exists, sink.size(obj) if exists else 0)
+                finally:
+                    spent['verify'] += _time.monotonic() - t0
+                continue
+            if action == _core.FINISH_READ:
+                for level, text in f.read(sink.get(obj)):
+                    log.log(_logging.WARNING if level >= 2 else _logging.INFO,
+                            text)
+                continue
+            if action == _core.FINISH_ASSEMBLE:
+                sink.assemble(obj, f.sources(size))
+                spent['assemble'] += _time.monotonic() - t0
+            elif action == _core.FINISH_LIST:
+                for cname in sink.list(obj):
+                    f.listed(cname)
+                spent['cleanup'] += _time.monotonic() - t0
+            elif action == _core.FINISH_DELETE:
+                sink.delete(obj)
+                spent['cleanup'] += _time.monotonic() - t0
+            f.did()
+    except _core.CoreError as e:
+        raise CheckpointError(str(e)) from None
+    finally:
+        f.free()
+    total = sum(spent.values())
+    if flag and (total >= FINALIZE_SLOW_S or getattr(sink, 'trace', False)):
+        log.info(
             f"finalize {name} on {getattr(sink, 'uri', type(sink).__name__)}: "
-            f"{total:.3f}s (verify {t_verify:.3f}s, {len(r.manifest)} chunk(s); "
-            f"assemble {t_assemble:.3f}s; cleanup {t_cleanup:.3f}s)"
+            f"{total:.3f}s (verify {spent['verify']:.3f}s, {chunks} chunk(s); "
+            f"assemble {spent['assemble']:.3f}s; cleanup "
+            f"{spent['cleanup']:.3f}s)"
             f"{' SLOW' if total >= FINALIZE_SLOW_S else ''}")
-    return ('recovered', name)
-
-
-def _delete_checkpoints(name, sink, versions, last):
-    for cname in sink.list(name + '.chunks/'):
-        sink.delete(cname)
-    for _seq, obj in versions:
-        if obj != last:
-            sink.delete(obj)
-    if last is not None:
-        sink.delete(last)                # last act
+    return bool(flag)
 
 
 def discard_checkpoints(name, sink):
     """Delete a finished file's chunks and checkpoint versions, kept by
     finalize(keep_checkpoints=True) while readers were told of them.
-    Refuses unless the final file exists."""
-    if not sink.exists(name):
-        raise CheckpointError(
-            f"discard_checkpoints({name!r}): the final file does not "
-            f"exist -- the checkpoints are its only copy")
-    versions = ckpt_versions(sink, name)
-    _delete_checkpoints(name, sink, versions,
-                        versions[-1][1] if versions else None)
+    Refuses unless the final file exists. The order of the deletes is
+    the C core's, the same as finalize's."""
+    _finish(name, sink, _core.FINISH_DISCARD)
 
 
 #: A finalize at or over this many seconds logs its phase breakdown.
@@ -766,4 +759,4 @@ def verify(path):
     return r.verify()
 
 
-from ._shipper import Shipper  # noqa: E402  (needs the names above)
+from ._uploader import Uploader  # noqa: E402  (needs the names above)

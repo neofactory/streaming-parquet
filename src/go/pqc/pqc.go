@@ -22,10 +22,9 @@ import "C"
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -36,27 +35,39 @@ import (
 // ago still finds it.
 const SupersededKeep = 10 * time.Minute
 
-var ckptRe = regexp.MustCompile(`^(.+\.parquet)(?:\.(\d{6,}))?\.ckpt$`)
-
 // CkptObject is the object name of version seq of file name's
 // checkpoint: name.000017.ckpt. Each checkpoint is a new object,
-// written once and never changed.
+// written once and never changed. The name is the core's rule
+// (pqc.h: CHECKPOINT VERSIONS).
 func CkptObject(name string, seq int) string {
-	return fmt.Sprintf("%s.%06d.ckpt", name, seq)
+	cn := C.CString(name)
+	defer C.free(unsafe.Pointer(cn))
+	var out [C.PQC_OBJECT_MAX]C.char
+	var r C.Report
+	if C.pqc_ckpt_object(cn, C.int64_t(seq), &out[0], &r) != 0 {
+		// a name the core has no room for: no object of it is ever stored
+		return fmt.Sprintf("%s.%06d.ckpt", name, seq)
+	}
+	return C.GoString(&out[0])
 }
 
 // ParseCkptObject returns the file name and version of a checkpoint
 // object's name. A checkpoint named without a version (x.parquet.ckpt,
-// as written before versions) is version 0.
+// as written before versions) is version 0. The rule is the core's; a
+// directory in front of the name stays in front.
 func ParseCkptObject(obj string) (name string, seq int, ok bool) {
-	m := ckptRe.FindStringSubmatch(obj)
-	if m == nil {
+	head, tail := "", obj
+	if i := strings.LastIndexByte(obj, '/'); i >= 0 {
+		head, tail = obj[:i+1], obj[i+1:]
+	}
+	ct := C.CString(tail)
+	defer C.free(unsafe.Pointer(ct))
+	var out [C.PQC_OBJECT_MAX]C.char
+	var n C.int64_t
+	if C.pqc_ckpt_object_parse(ct, &out[0], &n) == 0 {
 		return "", 0, false
 	}
-	if m[2] != "" {
-		seq, _ = strconv.Atoi(m[2])
-	}
-	return m[1], seq, true
+	return head + C.GoString(&out[0]), int(n), true
 }
 
 // Version is one checkpoint version of a file.
@@ -88,6 +99,13 @@ func cerr(r *C.Report) error {
 	return fmt.Errorf("%s", C.GoString(&r.error[0]))
 }
 
+func cbool(b bool) C.int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func bytesPtr(b []byte) *C.uint8_t {
 	if len(b) == 0 {
 		return nil
@@ -103,22 +121,17 @@ func bytesPtr(b []byte) *C.uint8_t {
 // rows no object holds yet; Close finalizes into an ordinary .parquet.
 // One owner at a time, like a file handle.
 type Writer struct {
-	name     string
-	sink     Sink
-	w        *C.PqcWriter
-	auto     bool
-	rowsCk   uint64
-	minLeft  uint64    // sink part minimum, enforced at construction
-	seq      int       // the newest checkpoint version's number
-	versions []version // checkpoint objects stored, oldest first
-}
-
-// version is a stored checkpoint object, when a later one superseded
-// it (zero while it is the newest), and the objects it names.
-type version struct {
-	object     string
-	superseded time.Time
-	names      map[string]bool
+	name    string
+	sink    Sink
+	w       *C.PqcWriter
+	auto    bool
+	rowsCk  uint64
+	minLeft uint64 // sink part minimum, enforced at construction
+	seq     int    // the newest checkpoint version's number
+	// The versions stored, and which are due for deletion: the core's
+	// rule (pqc.h: CHECKPOINT VERSIONS).
+	versions *C.PqcVersions
+	ckptName string // the newest version's object name
 }
 
 // NewWriter refuses an existing final file or checkpoint (finalize
@@ -148,7 +161,13 @@ func NewWriter(name string, sink Sink, chunkBytes uint64, checkpointEveryWrite b
 	if C.pqc_writer_new(cname, C.uint64_t(chunkBytes), &w, &r) != 0 {
 		return nil, cerr(&r)
 	}
-	return &Writer{name: name, sink: sink, w: w, auto: checkpointEveryWrite}, nil
+	var versions *C.PqcVersions
+	if C.pqc_versions_new(C.double(SupersededKeep.Seconds()), &versions, &r) != 0 {
+		C.pqc_writer_free(w)
+		return nil, cerr(&r)
+	}
+	return &Writer{name: name, sink: sink, w: w, auto: checkpointEveryWrite,
+		versions: versions}, nil
 }
 
 // AddGroupMini appends the row group(s) of a complete mini parquet
@@ -281,53 +300,19 @@ func (w *Writer) checkpoint(emptyMini []byte) (watermark uint64, err error) {
 	}
 	ck := C.GoBytes(unsafe.Pointer(p), C.int(n))
 	C.pqc_free(unsafe.Pointer(p))
-	names, err := manifestNames(ck)
-	if err != nil {
-		return 0, err
-	}
 	w.seq++
 	obj := CkptObject(w.name, w.seq)
 	if err := w.sink.Put(obj, ck); err != nil {
 		w.seq--
 		return 0, err
 	}
-	// stored whole first: obj supersedes the newest; delete every
-	// version superseded at least SupersededKeep ago, and with it each
-	// object that no kept version names
-	now := time.Now()
-	if n := len(w.versions); n > 0 {
-		w.versions[n-1].superseded = now
+	// stored whole first: obj replaces the newest version; what the
+	// rule says is due is deleted, a version first and then the objects
+	// only it named
+	if err := storedVersion(w.versions, w.sink, obj, ck); err != nil {
+		return 0, err
 	}
-	var kept, gone []version
-	for _, v := range w.versions {
-		if !v.superseded.IsZero() && now.Sub(v.superseded) >= SupersededKeep {
-			gone = append(gone, v)
-		} else {
-			kept = append(kept, v)
-		}
-	}
-	kept = append(kept, version{object: obj, names: names})
-	named := map[string]bool{}
-	for _, v := range kept {
-		for name := range v.names {
-			named[name] = true
-		}
-	}
-	w.versions = kept
-	for _, v := range gone {
-		if err := w.sink.Delete(v.object); err != nil { // the claim first
-			return 0, err
-		}
-		for name := range v.names {
-			if named[name] {
-				continue
-			}
-			if err := w.sink.Delete(name); err != nil {
-				return 0, err
-			}
-			named[name] = true // once
-		}
-	}
+	w.ckptName = obj
 	w.rowsCk = uint64(wm)
 	return uint64(wm), nil
 }
@@ -354,12 +339,7 @@ func manifestNames(ck []byte) (map[string]bool, error) {
 
 // CkptName is the newest checkpoint version's object name; "" before
 // the first checkpoint.
-func (w *Writer) CkptName() string {
-	if len(w.versions) == 0 {
-		return ""
-	}
-	return w.versions[len(w.versions)-1].object
-}
+func (w *Writer) CkptName() string { return w.ckptName }
 
 // RowsFinal is the count of rows in added groups; RowsUnfinished the
 // rows CheckpointTail stored after them; RowsCheckpointed the
@@ -398,10 +378,55 @@ func (w *Writer) close(emptyMini []byte, keep bool) error {
 
 // Free releases the C writer without finalizing (a crash leaves the
 // checkpoint + objects for Finalize, from anywhere).
+// CheckpointFinal is the writer's last checkpoint of a file that an
+// upload ends: every final row claimed, no unfinished rows, and the
+// file left as its versions and objects. The upload assembles it, in
+// its order (THE END OF A FILE in the core's pqc.h). emptyMini is for a
+// file with no rows. The writer is not used after it.
+func (w *Writer) CheckpointFinal(emptyMini []byte) error {
+	defer w.Free()
+	w.DropUnfinished()
+	var empty []byte
+	if w.RowsFinal() == 0 && C.pqc_chunks_cut(w.w) == 0 {
+		empty = emptyMini
+	}
+	_, err := w.checkpoint(empty)
+	return err
+}
+
 func (w *Writer) Free() {
 	if w.w != nil {
 		C.pqc_writer_free(w.w)
 		w.w = nil
+	}
+	if w.versions != nil {
+		C.pqc_versions_free(w.versions)
+		w.versions = nil
+	}
+}
+
+// storedVersion: the version obj (bytes ck) is stored on sink. It
+// replaces the newest version v holds, and what the rule says is due is
+// deleted. A delete that fails stays due, and is tried at the next call.
+func storedVersion(v *C.PqcVersions, sink Sink, obj string, ck []byte) error {
+	co := C.CString(obj)
+	defer C.free(unsafe.Pointer(co))
+	var r C.Report
+	if C.pqc_versions_stored(v, co, bytesPtr(ck), C.size_t(len(ck)), &r) != 0 {
+		return cerr(&r)
+	}
+	for {
+		due := C.pqc_versions_due(v, 0)
+		if due == nil {
+			return nil
+		}
+		name := C.GoString(due)
+		if err := sink.Delete(name); err != nil {
+			return err
+		}
+		if C.pqc_versions_deleted(v, due, &r) != 0 {
+			return cerr(&r)
+		}
 	}
 }
 
@@ -428,6 +453,11 @@ func OpenReader(ckptName string, sink Sink) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readerOf(raw, sink)
+}
+
+// readerOf is the Reader of a checkpoint object's bytes.
+func readerOf(raw []byte, sink Sink) (*Reader, error) {
 	var rep C.Report
 	var r *C.PqcReader
 	if C.pqc_reader_open(bytesPtr(raw), C.size_t(len(raw)), &r, &rep) != 0 {
@@ -474,22 +504,13 @@ func (r *Reader) Compose() ([]byte, error) {
 	return append(out, r.raw[r.dataOff:r.dataOff+r.dataLen]...), nil
 }
 
-// AssemblyPlan lists (name, offset, length) sources for Sink.Assemble:
-// the chunks whole, then the checkpoint object's own data region.
-func (r *Reader) AssemblyPlan(ckptName string) []Source {
-	var plan []Source
-	for _, m := range r.Manifest {
-		plan = append(plan, Source{m.Name, 0, -1})
-	}
-	plan = append(plan, Source{ckptName, int64(r.dataOff), int64(r.dataLen)})
-	return plan
-}
-
-// Finalize turns a checkpoint into the ordinary .parquet file —
-// idempotent, assembled from the newest checkpoint version whose CRC
-// holds, versions deleted last, crash-orphaned chunks swept. Same
-// refusals as the Python finalize (both-exist, mispaired,
-// missing/wrong-size chunk).
+// Finalize turns a checkpoint into the ordinary .parquet file: it can
+// be run again, it assembles from the newest checkpoint version whose
+// CRC holds, and it deletes the versions last. "done": the file was
+// there already; "recovered": it was assembled now. The rules are the
+// core's (pqc.h: THE ASSEMBLY OF A FILE), the same ones the Python
+// finalize follows: which version, the checks, the sources, and the
+// order of the deletes.
 func Finalize(name string, sink Sink) (string, error) { return finalize(name, sink, false) }
 
 // FinalizeKeep is Finalize, but the chunks and checkpoint versions stay
@@ -499,100 +520,146 @@ func FinalizeKeep(name string, sink Sink) (string, error) { return finalize(name
 
 // DiscardCheckpoints deletes a finished file's chunks and checkpoint
 // versions, kept while readers were told of them. It refuses unless the
-// finished file exists: the checkpoints would be its only copy.
+// finished file exists: the checkpoints would be its only copy. The
+// order of the deletes is the core's, the same as Finalize's.
 func DiscardCheckpoints(name string, sink Sink) error {
-	if !sink.Exists(name) {
-		return fmt.Errorf("DiscardCheckpoints(%q): the final file does not "+
-			"exist -- the checkpoints are its only copy", name)
-	}
-	versions, err := CkptVersions(sink, name)
-	if err != nil {
-		return err
-	}
-	used := ""
-	if len(versions) > 0 {
-		used = versions[len(versions)-1].Object
-	}
-	return deleteCheckpoints(name, sink, versions, used)
-}
-
-// deleteCheckpoints: every chunk under the file's prefix, then every
-// version, the one named `used` last.
-func deleteCheckpoints(name string, sink Sink, versions []Version, used string) error {
-	chunks, err := sink.List(name + ".chunks/")
-	if err != nil {
-		return err
-	}
-	for _, c := range chunks {
-		if err := sink.Delete(c); err != nil {
-			return err
-		}
-	}
-	for _, v := range versions {
-		if v.Object != used {
-			if err := sink.Delete(v.Object); err != nil {
-				return err
-			}
-		}
-	}
-	if used != "" {
-		return sink.Delete(used) // last act
-	}
-	return nil
+	_, err := finish(name, sink, C.PQC_FINISH_DISCARD, false, nil, "")
+	return err
 }
 
 func finalize(name string, sink Sink, keep bool) (string, error) {
-	versions, err := CkptVersions(sink, name)
+	return finalizeFrom(name, sink, nil, "", keep)
+}
+
+// finalizeFrom is finalize; with ckpt, the bytes of the newest version
+// (object used) when the caller just put it there (an upload): the
+// read-back is then skipped.
+func finalizeFrom(name string, sink Sink, ckpt []byte, object string, keep bool) (string, error) {
+	assembled, err := finish(name, sink, C.PQC_FINISH_ASSEMBLE_FILE, keep, ckpt, object)
 	if err != nil {
 		return "", err
 	}
-	if len(versions) == 0 {
-		if sink.Exists(name) {
-			return "done", nil
-		}
-		return "", fmt.Errorf("finalize(%q): nothing there", name)
-	}
-	if sink.Exists(name) {
-		return "", fmt.Errorf("%s: BOTH final and checkpoint exist -- refusing to guess", name)
-	}
-	var r *Reader
-	var used string
-	var refused []string
-	for i := len(versions) - 1; i >= 0; i-- {
-		rr, err := OpenReader(versions[i].Object, sink)
-		if err != nil {
-			refused = append(refused, fmt.Sprintf("%s: %v", versions[i].Object, err))
-			continue
-		}
-		r, used = rr, versions[i].Object
-		break
-	}
-	if r == nil {
-		return "", fmt.Errorf("finalize(%q): no checkpoint version holds -- %s", name, strings.Join(refused, "; "))
-	}
-	base := name
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		base = name[i+1:]
-	}
-	if r.Name != base {
-		return "", fmt.Errorf("%s: checkpoint names %q, paired with %q -- mispaired, refusing", used, r.Name, name)
-	}
-	for _, m := range r.Manifest {
-		sz, err := sink.Size(m.Name)
-		if err != nil || uint64(sz) != m.Length {
-			return "", fmt.Errorf("%s: missing or wrong size -- cannot finalize", m.Name)
-		}
-	}
-	if err := sink.Assemble(name, r.AssemblyPlan(used)); err != nil {
-		return "", err
-	}
-	if keep {
+	if assembled {
 		return "recovered", nil
 	}
-	if err := deleteCheckpoints(name, sink, versions, used); err != nil {
-		return "", err
+	return "done", nil
+}
+
+// warn, when set, gets each line the core has for the log about an
+// assembly (a newer checkpoint version that was passed over). The
+// stream package sets it to its logger.
+var warn atomic.Pointer[func(text string)]
+
+// SetWarn says where those lines go.
+func SetWarn(f func(text string)) { warn.Store(&f) }
+
+// finish does the steps of one assembly (a PqcFinish) on sink: true
+// when the file was assembled now. An error of the sink ends it; what
+// was done stays done.
+func finish(name string, sink Sink, mode C.int, keep bool, given []byte, object string) (bool, error) {
+	versions, err := CkptVersions(sink, name)
+	if err != nil {
+		return false, err
 	}
-	return "recovered", nil
+	var r C.Report
+	var f *C.PqcFinish
+	cn := C.CString(name)
+	defer C.free(unsafe.Pointer(cn))
+	if C.pqc_finish_new(cn, mode, cbool(keep), &f, &r) != 0 {
+		return false, cerr(&r)
+	}
+	defer C.pqc_finish_free(f)
+	for _, v := range versions {
+		co := C.CString(v.Object)
+		rc := C.pqc_finish_version(f, co, &r)
+		C.free(unsafe.Pointer(co))
+		if rc != 0 {
+			return false, cerr(&r)
+		}
+	}
+	if given != nil {
+		co := C.CString(object)
+		rc := C.pqc_finish_given(f, co, bytesPtr(given), C.size_t(len(given)), &r)
+		C.free(unsafe.Pointer(co))
+		if rc != 0 {
+			return false, cerr(&r)
+		}
+	}
+	for {
+		var step C.PqcFinishStep
+		if C.pqc_finish_next(f, &step, &r) != 0 {
+			return false, cerr(&r)
+		}
+		obj := C.GoString(&step.name[0])
+		switch step.action {
+		case C.PQC_FINISH_DONE:
+			return step.flag != 0, nil
+		case C.PQC_FINISH_STAT:
+			var size int64
+			exists := sink.Exists(obj)
+			if exists && step.flag == 0 {
+				if size, err = sink.Size(obj); err != nil {
+					return false, err
+				}
+			}
+			if C.pqc_finish_has(f, cbool(exists), C.uint64_t(size), &r) != 0 {
+				return false, cerr(&r)
+			}
+			continue
+		case C.PQC_FINISH_READ:
+			raw, err := sink.Get(obj, 0, -1)
+			if err != nil {
+				// not read is not "not a checkpoint": an older version
+				// has fewer rows. The caller tries again later.
+				return false, fmt.Errorf("finalize(%q): reading %s: %w", name, obj, err)
+			}
+			if C.pqc_finish_read(f, bytesPtr(raw), C.size_t(len(raw)), &r) != 0 {
+				return false, cerr(&r)
+			}
+			if w := warn.Load(); w != nil {
+				for i := 0; i < int(r.lines); i++ {
+					(*w)(C.GoString(&r.line[i].text[0]))
+				}
+			}
+			continue
+		case C.PQC_FINISH_ASSEMBLE:
+			sources := make([]Source, 0, int(step.size))
+			for i := C.uint32_t(0); i < C.uint32_t(step.size); i++ {
+				var sn *C.char
+				var off, length C.int64_t
+				if C.pqc_finish_source(f, i, &sn, &off, &length) == 0 {
+					return false, fmt.Errorf("finalize(%q): the core has no source %d", name, int(i))
+				}
+				sources = append(sources, Source{C.GoString(sn), int64(off), int64(length)})
+			}
+			if err := sink.Assemble(obj, sources); err != nil {
+				return false, err
+			}
+		case C.PQC_FINISH_LIST:
+			listed, err := sink.List(obj)
+			if err != nil {
+				return false, err
+			}
+			for _, l := range listed {
+				cl := C.CString(l)
+				rc := C.pqc_finish_listed(f, cl, &r)
+				C.free(unsafe.Pointer(cl))
+				if rc != 0 {
+					return false, cerr(&r)
+				}
+			}
+		case C.PQC_FINISH_DELETE:
+			if err := sink.Delete(obj); err != nil {
+				return false, err
+			}
+		default:
+			return false, fmt.Errorf("finalize(%q): the core asked for step %d, "+
+				"which this host does not have", name, int(step.action))
+		}
+		if C.pqc_finish_did(f, &r) != 0 {
+			return false, cerr(&r)
+		}
+	}
 }
 
 // DeadAfter is how long a writer with this beat must be silent before
