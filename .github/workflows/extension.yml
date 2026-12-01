@@ -1,0 +1,53 @@
+# The DuckDB extension (src/duckdb), built by DuckDB's own workflow for
+# extensions: for each platform it compiles DuckDB with the extension
+# and keeps parquet_checkpoint.duckdb_extension as an artifact of the
+# run. A machine downloads that file; it does not compile DuckDB.
+#
+# DuckDB's workflow expects an extension at the top of its repository.
+# The Makefile, extension_config.cmake and vcpkg.json at the top of this
+# one are for it alone: they point at src/duckdb (vcpkg.json is a copy of
+# the one there).
+#
+# To take a new DuckDB: duckdb_version, and the branch of
+# extension-ci-tools made for it (three places below).
+name: DuckDB extension
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/duckdb/**'
+      - 'src/core/pqc.c'
+      - 'src/core/pqc.h'
+      - 'src/core/report.h'
+      - 'Makefile'
+      - 'extension_config.cmake'
+      - 'vcpkg.json'
+      - '.github/workflows/extension.yml'
+  pull_request:
+    paths:
+      - 'src/duckdb/**'
+      - 'src/core/pqc.c'
+      - 'src/core/pqc.h'
+      - 'src/core/report.h'
+      - 'Makefile'
+      - 'extension_config.cmake'
+      - 'vcpkg.json'
+      - '.github/workflows/extension.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the extension
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      duckdb_version: v2.0.0
+      ci_tools_version: v2.0-cyanoptera
+      extension_name: parquet_checkpoint
+      # Linux, macOS and Windows; not WebAssembly, musl or MinGW
+      exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads;linux_amd64_musl;linux_arm64_musl;windows_amd64_mingw'
+      # the extension's test is tests/duckdb/run_extension_tests.py (Python), not DuckDB's SQL tests
+      skip_tests: true

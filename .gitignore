@@ -27,3 +27,13 @@ dist/
 /src/go/ring-compat
 /src/go/stream-compat
 /src/go/torture-worker
+
+# GitHub's build of the DuckDB extension, at the top of the repository
+/duckdb/
+/extension-ci-tools/
+/build/
+/.ci/
+/ci-artifacts/
+/local_vcpkg_installation/
+/docker_env.txt
+/.ccache/
