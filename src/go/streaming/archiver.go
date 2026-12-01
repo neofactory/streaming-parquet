@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -56,7 +55,7 @@ type archiver struct {
 	w          *pqc.Writer
 	fileSchema *arrow.Schema
 	fileName   string
-	durable    int64 // first seq not yet in the archive: rows below it are in a chunk or the checkpoint
+	storedRow  int64 // the newest row in a written piece or a checkpoint; -1 for none
 }
 
 // recording reports whether rows are being planned into files.
@@ -65,22 +64,15 @@ func (a *archiver) recording() bool { return a.wp.on() }
 // lost is the count of rows the ring reused before they were written.
 func (a *archiver) lost() int64 { return a.lostBefore + a.wp.lost() }
 
-// ParquetOptions says how a stream's rows are written to parquet.
+// ParquetOptions says how a stream's rows are written to parquet. Where
+// is the stream's store: the files are at <store>/streams/<name>/.
 type ParquetOptions struct {
-	BaseDir           string   // parquet lands in <BaseDir>/parquet
-	Sink              pqc.Sink // where chunks, the checkpoint and finished files live; nil = a directory sink under BaseDir
 	RowGroupRows      int64    // rows per row group; see ringSizes for the default
 	RowGroupSeconds   float64  // also flush a partial group after this
 	CheckpointSeconds float64  // tail-checkpoint cadence between flushes
 	Compression       string   // "zstd" (default, level 9) | "snappy" | "none"
 	Dictionary        []string // top-level columns to dictionary-encode; default none
 }
-
-// ArchiveOptions is the old name of ParquetOptions.
-//
-// Deprecated: use ParquetOptions. Removed on or after 2027-02-11
-// (docs/deprecations.md).
-type ArchiveOptions = ParquetOptions
 
 // defaultRowGroupRows is DuckDB's row group, 60 of its 2,048-row
 // vectors: DuckDB, the archive's main reader, reads row groups in
@@ -118,25 +110,17 @@ func ringSizes(name string, ringRows, rowGroupRows int64) (int64, int64, error) 
 // catFor answers the catalog of the files in a folder; nil (a reader
 // that writes files) keeps none: a finished file's checkpoints are
 // deleted at once, and no ticket names the file after it.
-func newArchiver(r *ring.Ring, name, run string, o ParquetOptions, store *storeState,
+// files is the store the files go to: the stream's folder in it is
+// streams/<name>/.
+func newArchiver(r *ring.Ring, name, run string, o ParquetOptions, files pqc.Sink, store *storeState,
 	catFor func(sink pqc.Sink, folder string) *catalog, log *slog.Logger) (*archiver, error) {
 	if store == nil {
 		store = newStoreState(pqc.SupersededKeep)
 	}
 	// The layout, the same under a directory and under a bucket:
 	// <root>/streams/<name>/<files>, the ticket at <root>/tickets/<name>.json.
-	var sink pqc.Sink
-	var location string
-	if o.Sink == nil {
-		ds, err := pqc.NewDirSink(filepath.Join(o.BaseDir, "streams", filepath.FromSlash(name)))
-		if err != nil {
-			return nil, err
-		}
-		sink, location = ds, ds.URI()
-	} else {
-		sink = o.Sink.Sub("streams/" + name)
-		location = sink.URI()
-	}
+	sink := files.Sub("streams/" + name)
+	location := sink.URI()
 	comp := compress.Codecs.Zstd
 	switch o.Compression {
 	case "", "zstd":
@@ -152,6 +136,7 @@ func newArchiver(r *ring.Ring, name, run string, o ParquetOptions, store *storeS
 		return nil, err
 	}
 	a := &archiver{
+		storedRow:       -1,
 		wp:              wp,
 		log:             log,
 		store:           store,
@@ -450,7 +435,7 @@ func (a *archiver) write(w *work) error {
 			}
 		}
 		w.written = true
-		a.durable = w.hi
+		a.storedRow = w.hi - 1
 		a.noteStored()
 		if a.w.FileBytes() >= FileCutBytes {
 			// the file is large enough: the next row group begins a
@@ -473,7 +458,7 @@ func (a *archiver) write(w *work) error {
 	if err != nil {
 		return err
 	}
-	a.durable = w.hi
+	a.storedRow = w.hi - 1
 	a.noteStored()
 	return nil
 }
@@ -545,7 +530,12 @@ func sliceRecords(recs []arrow.RecordBatch, offset, rows int64) []arrow.RecordBa
 // start is the mark of a new file: rows committed from THIS moment land
 // in a fresh file labeled `label`. A file that is open ends here, with
 // every row committed before the mark in it.
-func (a *archiver) start(label string) error {
+func (a *archiver) start(label string) error { return a.startAt(label, -1) }
+
+// startAt is start with the mark at row number mark: for a ring whose
+// first row is still to come (a reader's). A negative mark is after the
+// newest committed row.
+func (a *archiver) startAt(label string, mark int64) error {
 	var err error
 	if a.wp.on() {
 		err = a.flushAll()
@@ -561,9 +551,10 @@ func (a *archiver) start(label string) error {
 	a.label = label
 	if !a.wp.on() {
 		// off until now: the rows before the mark are not planned
-		committed := a.ring.NewestSeq() + 1
-		a.wp.start(committed)
-		a.durable = committed
+		if mark < 0 {
+			mark = a.ring.NewestSeq() + 1
+		}
+		a.wp.start(mark)
 	}
 	return nil
 }

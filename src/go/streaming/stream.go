@@ -12,18 +12,21 @@ import (
 	"github.com/neofactory/streaming-parquet/src/go/ring"
 )
 
-// Stream is a stream this process writes: a ring, and behind it a
-// goroutine that writes the parquet files. Write rows through Ring()
-// and call Commit(): readers see the rows at once, and the goroutine
-// does everything slow. One writer goroutine, like the ring itself.
+// Stream is a stream this process writes: the rows in memory, and
+// behind them a goroutine that writes the parquet files. Begin a row
+// with MutableRow, set its columns, and call Commit(): readers see the
+// rows at once, and the goroutine does everything slow. ONE goroutine
+// writes a stream.
 //
-// A published stream (the default) has a ticket under the root, so
+// A published stream (the default) has a ticket in the store, so
 // other processes find it, and the Flight face serves it, so they read
 // it. An internal one has neither.
 type Stream struct {
 	Name string
 
-	tel      *Telemetry
+	proc     *process
+	root     string      // the stream's store, "" for none
+	tickets  ticketStore // where its ticket goes; nil with no store
 	ring     *ring.Ring
 	ringRows int64
 	run      string // the writer's start time; the ticket's run, every file's sp_run
@@ -41,7 +44,7 @@ type Stream struct {
 	errText  string
 	file     string       // the file open right now, "" when none is
 	location atomic.Value // string: where the files land, "" before any
-	durable  atomic.Int64 // first seq not yet in a file or a checkpoint
+	durable  atomic.Int64 // the newest row in a file or a checkpoint; -1 for none
 
 	wake     chan struct{} // a commit: the work goroutine has rows to look at
 	stopWork chan struct{}
@@ -82,7 +85,8 @@ func (s *Stream) own() error {
 	if s.owner != nil {
 		return nil
 	}
-	o, err := s.tel.claim(s.Name, s.run)
+	o, err := s.proc.claim(fmt.Sprintf("CreateStream(%q)", s.Name), lockDir(s.root),
+		s.Name, s.run, s.root, s.tickets)
 	if err != nil {
 		return err
 	}
@@ -90,27 +94,53 @@ func (s *Stream) own() error {
 	return nil
 }
 
+// MemoryOptions says how much a stream, or a reader, keeps in memory.
+type MemoryOptions struct {
+	Rows int64 // rows kept in memory; 0 = the default, two row groups
+}
+
+func (m *MemoryOptions) rows() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.Rows
+}
+
 // StreamOptions are given once, at CreateStream.
 //
-// Parquet says how the stream's rows are written to parquet, and with
-// its BaseDir or Sink where. With it, the stream writes files from its
-// first row. Nil means no files until a StartParquet that gives options.
+// Store is the stream's store: a directory, or a file:// or s3:// URI.
+// Its ticket is at <store>/tickets/<name>.json. With no store the
+// stream writes no ticket: this process reads it, and a reader that
+// has its Ticket.
+//
+// Memory says how many rows the stream keeps in memory.
+//
+// Parquet says how the stream's rows are written to parquet; the files
+// go to the store, at <store>/streams/<name>/. With it, the stream
+// writes files from its first row. Nil means no files until a
+// StartParquet that gives options. A stream with no store has no place
+// for files: parquet is refused.
 //
 // Internal makes a stream that other processes cannot find or read: no
 // ticket, not served. Publish and Unpublish change it later.
 type StreamOptions struct {
-	RingRows int64 // ring rows; see ringSizes for the default
+	Store    string         // the store; "" = $STREAMING_PARQUET_STORE, and with that not set none
+	Memory   *MemoryOptions // nil = the default: two row groups
 	Parquet  *ParquetOptions
 	Internal bool
 }
 
-func (t *Telemetry) CreateStream(name string, schema *arrow.Schema,
+func (t *process) CreateStream(name string, schema *arrow.Schema,
 	o StreamOptions) (*Stream, error) {
+	root, tickets, err := t.resolve(o.Store)
+	if err != nil {
+		return nil, err
+	}
 	var givenGroupRows int64
 	if o.Parquet != nil {
 		givenGroupRows = o.Parquet.RowGroupRows
 	}
-	ringRows, _, err := ringSizes(name, o.RingRows, givenGroupRows)
+	ringRows, _, err := ringSizes(name, o.Memory.rows(), givenGroupRows)
 	if err != nil {
 		return nil, err
 	}
@@ -127,11 +157,12 @@ func (t *Telemetry) CreateStream(name string, schema *arrow.Schema,
 	if err != nil {
 		return nil, err
 	}
-	s := &Stream{Name: name, tel: t, ring: r, ringRows: ringRows,
+	s := &Stream{Name: name, proc: t, root: root, tickets: tickets, ring: r, ringRows: ringRows,
 		run: runStart(), wake: make(chan struct{}, 1),
 		store: newStoreState(pqc.SupersededKeep), ticketNow: make(chan struct{}, 1),
 		stopWork: make(chan struct{})}
 	s.location.Store("")
+	s.durable.Store(-1)
 	// Own the stream before anything of it is written: one writer per
 	// stream. An internal stream with no files takes no lock.
 	if !o.Internal || o.Parquet != nil {
@@ -173,19 +204,20 @@ func (e *DupStreamError) Error() string {
 	return "stream '" + e.Name + "' already exists"
 }
 
-// Ring exposes the stream's ring: RowBegin and the setters to write a
-// row, getters and record sets to read. ONE writer goroutine. Commit
-// through the stream (Commit below), not through the ring.
-func (s *Stream) Ring() *ring.Ring { return s.ring }
-
 // Commit freezes the rows written since the last Commit and returns how
 // many. Readers see them at once. If a row group or a checkpoint is due,
 // Commit pins its rows and hands them to the stream's goroutine, which
-// writes them: nothing slow runs here. Call it also after a bulk append
-// on the ring, which commits by itself.
+// writes them: nothing slow runs here.
 func (s *Stream) Commit() (int64, error) {
 	n, err := s.ring.Commit()
-	s.tel.flight.notify(s.Name)
+	s.committed()
+	return n, err
+}
+
+// committed is what follows every commit: the waiting Flight readers
+// are told, and a write that is due is handed to the stream's goroutine.
+func (s *Stream) committed() {
+	s.proc.flight.notify(s.Name)
 	s.plan()
 	if s.ring.LinesHeld() { // the stream's goroutine logs them
 		select {
@@ -193,7 +225,6 @@ func (s *Stream) Commit() (int64, error) {
 		default:
 		}
 	}
-	return n, err
 }
 
 // plan hands the goroutine the rows of a write that is due, pinned.
@@ -228,7 +259,7 @@ func (s *Stream) work() {
 			return
 		case <-s.wake:
 		case <-timer.C:
-			s.tel.flight.notify(s.Name) // rows committed on the ring directly
+			s.proc.flight.notify(s.Name)
 			s.plan()
 		}
 		s.ring.LogLines() // what the ring's core said on the writer's goroutine
@@ -302,7 +333,9 @@ func (s *Stream) write() {
 // wrote records the outcome of a write. Caller holds io and mu.
 func (s *Stream) wrote(err error) {
 	if s.arch != nil {
-		s.durable.Store(s.arch.durable)
+		if s.arch.storedRow > s.durable.Load() {
+			s.durable.Store(s.arch.storedRow)
+		}
 		s.file = s.arch.fileName
 	}
 	if err != nil {
@@ -310,7 +343,7 @@ func (s *Stream) wrote(err error) {
 		return
 	}
 	if s.failing {
-		s.tel.log.Info(fmt.Sprintf("[%s] archive recovered", s.Name))
+		s.proc.log.Info(fmt.Sprintf("[%s] archive recovered", s.Name))
 		s.failing, s.errText = false, ""
 	}
 }
@@ -318,7 +351,7 @@ func (s *Stream) wrote(err error) {
 // fault records a failure on the parquet path. Caller holds mu.
 func (s *Stream) fault(err error) {
 	if !s.failing {
-		s.tel.log.Error(fmt.Sprintf("[%s] archive failing: %v", s.Name, err))
+		s.proc.log.Error(fmt.Sprintf("[%s] archive failing: %v", s.Name, err))
 	}
 	s.failing, s.errText = true, err.Error()
 }
@@ -377,14 +410,14 @@ func (s *Stream) Publish() error {
 		return err
 	}
 	s.published = true
-	s.tel.flight.register(s.Name, s.ring.Schema(), s)
-	if s.tel.tickets != nil {
+	s.proc.flight.register(s.Name, s.ring.Schema(), s)
+	if s.tickets != nil {
 		s.stopHB = make(chan struct{})
 		s.hbDone.Add(1)
 		go s.heartbeat(s.stopHB)
 	} else {
-		s.tel.log.Info(fmt.Sprintf("[%s] no discovery root configured "+
-			"(Config.Root / $STREAMING_PARQUET_ROOT) — no ticket; "+
+		s.proc.log.Info(fmt.Sprintf("[%s] no store configured "+
+			"(StreamOptions.Store / $STREAMING_PARQUET_STORE) — no ticket; "+
 			"the stream is local + direct-ticket only", s.Name))
 	}
 	return nil
@@ -405,15 +438,15 @@ func (s *Stream) unpublish() {
 		return
 	}
 	s.published = false
-	if s.tel.tickets != nil {
+	if s.tickets != nil {
 		close(s.stopHB)
 		s.hbDone.Wait()
-		if err := s.tel.tickets.delete(s.Name); err != nil {
-			s.tel.log.Warn(fmt.Sprintf("[%s] ticket delete failed: %v",
+		if err := s.tickets.delete(s.Name); err != nil {
+			s.proc.log.Warn(fmt.Sprintf("[%s] ticket delete failed: %v",
 				s.Name, err))
 		}
 	}
-	s.tel.flight.unregister(s.Name)
+	s.proc.flight.unregister(s.Name)
 }
 
 // catalogFor answers the catalog of the files in folder, made the first
@@ -422,7 +455,7 @@ func (s *Stream) catalogFor(sink pqc.Sink, folder string) *catalog {
 	if c := s.catalogs[folder]; c != nil {
 		return c
 	}
-	c := newCatalog(s.Name, folder, sink, s.store, s.ticketWritten, s.tel.log)
+	c := newCatalog(s.Name, folder, sink, s.store, s.ticketWritten, s.proc.log)
 	if c != nil {
 		if s.catalogs == nil {
 			s.catalogs = map[string]*catalog{}
@@ -440,7 +473,7 @@ func (s *Stream) ticketWritten() bool {
 	s.pubMu.Lock()
 	published := s.published
 	s.pubMu.Unlock()
-	if !published || s.tel.tickets == nil {
+	if !published || s.tickets == nil {
 		return true
 	}
 	begun := s.ticketBegun.Load()
@@ -466,7 +499,7 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 		revision := s.ticketRevision.Load() + 1
 		s.ticketBegun.Store(revision)
 		t := Ticket{
-			Name: s.Name, Host: localIP(), Port: s.tel.flight.port,
+			Name: s.Name, Host: localIP(), Port: s.proc.flight.port,
 			Ts:          float64(time.Now().UnixNano()) / 1e9,
 			Run:         s.run,
 			BeatSeconds: heartbeatInterval.Seconds(),
@@ -485,11 +518,11 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 		if where != "" {
 			// what a reader can take from the store: the core's record
 			if err := s.store.fill(&t, where); err != nil {
-				s.tel.log.Error(fmt.Sprintf("[%s] ticket: %v", s.Name, err))
+				s.proc.log.Error(fmt.Sprintf("[%s] ticket: %v", s.Name, err))
 			}
 		}
-		if err := s.tel.tickets.put(s.Name, t); err != nil {
-			s.tel.log.Error(fmt.Sprintf("[%s] ticket publish error: %v",
+		if err := s.tickets.put(s.Name, t); err != nil {
+			s.proc.log.Error(fmt.Sprintf("[%s] ticket publish error: %v",
 				s.Name, err))
 		} else {
 			s.ticketStored.Store(revision)
@@ -520,8 +553,8 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 // was off are in no file.
 //
 // o replaces the stream's parquet options whole, from this file on. Nil
-// means the options the stream has; a stream that never had any needs
-// them here, because they say where the files go. A row group the ring
+// means the options the stream has, or the defaults when it never had
+// any. A row group the ring
 // cannot hold is refused: the ring was sized at CreateStream.
 func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	s.io.Lock()
@@ -529,16 +562,16 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if o == nil {
-		if s.parquet == nil {
-			return fmt.Errorf("stream %s: StartParquet needs ParquetOptions: "+
-				"the stream has none, and they say where the files go", s.Name)
-		}
-		if s.arch != nil {
+		switch {
+		case s.parquet == nil:
+			o = &ParquetOptions{} // the defaults
+		case s.arch != nil:
 			err := s.arch.start(label)
 			s.wrote(err)
 			return err
+		default:
+			o = s.parquet
 		}
-		o = s.parquet
 	}
 	opts := *o
 	_, groupRows, err := ringSizes(s.Name, s.ringRows, opts.RowGroupRows)
@@ -557,7 +590,16 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 		}
 		lost = s.arch.lost()
 	}
-	arch, err := newArchiver(s.ring, s.Name, s.run, opts, s.store, s.catalogFor, s.tel.log)
+	if s.root == "" {
+		return fmt.Errorf("stream %s: StartParquet: the stream has no store, "+
+			"so there is no place for its files. Give StreamOptions.Store "+
+			"at CreateStream, or set $STREAMING_PARQUET_STORE", s.Name)
+	}
+	files, err := s.proc.files(s.root)
+	if err != nil {
+		return err
+	}
+	arch, err := newArchiver(s.ring, s.Name, s.run, opts, files, s.store, s.catalogFor, s.proc.log)
 	if err != nil {
 		return err
 	}
@@ -593,7 +635,7 @@ func (s *Stream) Cut() { s.cut(false, "") }
 func (s *Stream) CutLabel(label string) { s.cut(true, label) }
 
 func (s *Stream) cut(setLabel bool, label string) {
-	s.tel.flight.notify(s.Name)
+	s.proc.flight.notify(s.Name)
 	s.mu.Lock()
 	owed := false
 	if s.arch != nil {
@@ -626,15 +668,21 @@ func (s *Stream) StopParquet() error {
 	return err
 }
 
-// Durable answers the first seq not yet in the archive: every row below
-// it is in a written chunk or the checkpoint. A producer that must
-// acknowledge its input only once it is durable — a queue consumer —
-// compares the row's seq against this. It moves when the stream's
-// goroutine has written, a moment after the commit; a write fault shows
-// in ArchiveState. Meaningful while recording; equal to the recording's
-// first seq before anything landed, and 0 on a stream that never wrote
-// a file.
-func (s *Stream) Durable() int64 { return s.durable.Load() }
+// DurableRowNumber answers the number of the newest row that is in a
+// written piece of a file or in a checkpoint, and -1 when no row is
+// there yet. A program that must acknowledge its input only when the
+// row is safe (a queue consumer) notes NewestRowNumber after its
+// commit, and waits until this number reaches it. The number moves
+// when the stream's goroutine has written, a moment after the commit;
+// a write fault shows in ArchiveState. A row committed while parquet
+// was off is in no file: the number passes it when a later row is
+// written.
+func (s *Stream) DurableRowNumber() int64 { return s.durable.Load() }
+
+// NewestRowNumber answers the number of the newest committed row, and
+// -1 when there is none: after a Commit, the number of the last row
+// that commit held.
+func (s *Stream) NewestRowNumber() int64 { return s.ring.NewestSeq() }
 
 func (s *Stream) isClosed() bool {
 	s.pubMu.Lock()
@@ -657,7 +705,7 @@ func (s *Stream) Close() error {
 	close(s.stopWork)
 	s.workDone.Wait()
 	s.ring.LogLines() // the goroutine that logs them has stopped
-	s.tel.flight.notify(s.Name)
+	s.proc.flight.notify(s.Name)
 
 	s.io.Lock()
 	s.mu.Lock()
@@ -684,9 +732,9 @@ func (s *Stream) Close() error {
 	s.unpublish()
 	s.pubMu.Unlock()
 
-	s.tel.mu.Lock()
-	delete(s.tel.streams, s.Name)
-	s.tel.mu.Unlock()
+	s.proc.mu.Lock()
+	delete(s.proc.streams, s.Name)
+	s.proc.mu.Unlock()
 	s.ring.Close()
 	s.ownMu.Lock()
 	s.owner.release() // the next writer may start now

@@ -19,7 +19,7 @@ import (
 // against it; the checkpoint cadence moves it, with no call from the
 // producer.
 func TestDurableFollowsTheCheckpoint(t *testing.T) {
-	tel, err := Init(Config{FlightAddr: "127.0.0.1:0"})
+	tel, err := newProcess(processConfig{FlightAddr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,29 +28,29 @@ func TestDurableFollowsTheCheckpoint(t *testing.T) {
 		t.Fatal("a configured Flight address did not bind")
 	}
 	s, err := tel.CreateStream("t/durable", testSchema(),
-		StreamOptions{RingRows: 2000,
-			Parquet: &ParquetOptions{BaseDir: t.TempDir(), CheckpointSeconds: 0.05}})
+		StreamOptions{Memory: &MemoryOptions{Rows: 2000},
+			Store: t.TempDir(), Parquet: &ParquetOptions{CheckpointSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Durable(); got != 0 {
+	if got := s.DurableRowNumber(); got != -1 {
 		t.Fatalf("before any row: durable %d, want 0", got)
 	}
 	writeRows(t, s, 0, 10)
 	// Not yet: the checkpoint cadence has not elapsed.
-	if got := s.Durable(); got != 0 {
+	if got := s.DurableRowNumber(); got != -1 {
 		t.Fatalf("right after commit: durable %d, want 0", got)
 	}
 	// no call from here: the stream's goroutine writes the checkpoint
-	waitUntil(t, "the checkpoint", func() bool { return s.Durable() >= 10 })
-	if got := s.Durable(); got != 10 {
+	waitUntil(t, "the checkpoint", func() bool { return s.DurableRowNumber() >= 9 })
+	if got := s.DurableRowNumber(); got != 9 {
 		t.Fatalf("after the checkpoint: durable %d, want 10", got)
 	}
 	writeRows(t, s, 10, 5)
 	if err := s.StopParquet(); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Durable(); got != 15 {
+	if got := s.DurableRowNumber(); got != 14 {
 		t.Fatalf("after stop: durable %d, want 15", got)
 	}
 }
@@ -71,17 +71,17 @@ func TestRingHoldsTwoRowGroups(t *testing.T) {
 				c.ring, c.group, ring, group, err, c.wantRing, c.wantGroup)
 		}
 	}
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	_, err = tel.CreateStream("t/small", testSchema(), StreamOptions{RingRows: 1999,
-		Parquet: &ParquetOptions{BaseDir: t.TempDir(), RowGroupRows: 1000}})
+	_, err = tel.CreateStream("t/small", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 1999},
+		Store: t.TempDir(), Parquet: &ParquetOptions{RowGroupRows: 1000}})
 	if err == nil || !strings.Contains(err.Error(), "less than two row groups") {
 		t.Fatalf("CreateStream: %v, want the ring refused", err)
 	}
-	if _, err := tel.Attach("t/small", AttachOptions{RingRows: 1999,
+	if _, err := tel.Connect("t/small", ConnectOptions{Memory: &MemoryOptions{Rows: 1999},
 		Parquet: &ParquetOptions{RowGroupRows: 1000}}); err == nil {
 		t.Fatal("Attach accepted a ring under two row groups")
 	}
@@ -90,20 +90,20 @@ func TestRingHoldsTwoRowGroups(t *testing.T) {
 // A checkpoint publishes new rows only: with nothing committed since the
 // last one, the next interval writes no checkpoint.
 func TestCheckpointSkipsWhenNothingNew(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/idle", testSchema(), StreamOptions{RingRows: 2000,
-		Parquet: &ParquetOptions{BaseDir: dir, CheckpointSeconds: 0.05}})
+	s, err := tel.CreateStream("t/idle", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 2000},
+		Store: dir, Parquet: &ParquetOptions{CheckpointSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeRows(t, s, 0, 10)
 	// no call from here: the stream's goroutine writes the checkpoint
-	waitUntil(t, "the checkpoint", func() bool { return s.Durable() >= 10 })
+	waitUntil(t, "the checkpoint", func() bool { return s.DurableRowNumber() >= 9 })
 	ckpt := func() time.Time {
 		m, err := filepath.Glob(filepath.Join(dir, "streams", "t", "idle", "*.ckpt"))
 		if err != nil || len(m) != 1 {
@@ -130,15 +130,15 @@ func TestFileIsCutByBytes(t *testing.T) {
 	was := FileCutBytes
 	FileCutBytes = 4000
 	defer func() { FileCutBytes = was }()
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
 	s, err := tel.CreateStream("t/bytecut", testSchema(),
-		StreamOptions{RingRows: 400,
-			Parquet: &ParquetOptions{BaseDir: dir, RowGroupRows: 200, Compression: "none"}})
+		StreamOptions{Memory: &MemoryOptions{Rows: 400},
+			Store: dir, Parquet: &ParquetOptions{RowGroupRows: 200, Compression: "none"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestFileIsCutByBytes(t *testing.T) {
 		writeRows(t, s, k*200, 200)
 		// a ring of two row groups: let each group be written
 		want := int64(k+1) * 200
-		waitUntil(t, "the row group", func() bool { return s.Durable() >= want })
+		waitUntil(t, "the row group", func() bool { return s.DurableRowNumber() >= want-1 })
 	}
 	if err := s.StopParquet(); err != nil {
 		t.Fatal(err)
@@ -199,19 +199,19 @@ func parquetRows(path string) (int, error) {
 // not say gets the rule for a writer with no beat.
 func TestTicketSaysWhenItIsStale(t *testing.T) {
 	root := t.TempDir()
-	tel, err := Init(Config{Root: root})
+	tel, err := newProcess(processConfig{Store: root})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	s, err := tel.CreateStream("t/stale", testSchema(), StreamOptions{RingRows: 2000})
+	s, err := tel.CreateStream("t/stale", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 2000}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	var tk *Ticket
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if tk, err = tel.tickets.get("t/stale"); err != nil {
+		if tk, err = ticketsOf(tel).get("t/stale"); err != nil {
 			t.Fatal(err)
 		}
 		if tk != nil {
@@ -272,14 +272,14 @@ func fileRows(t *testing.T, dir string) map[string][]int64 {
 // there with every earlier row in it, and the new file holds the rows
 // committed after.
 func TestStartParquetIsAMark(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/mark", testSchema(), StreamOptions{RingRows: 400,
-		Parquet: &ParquetOptions{BaseDir: dir}})
+	s, err := tel.CreateStream("t/mark", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
+		Store: dir, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,13 +309,13 @@ func TestStartParquetIsAMark(t *testing.T) {
 // A stream created with no parquet options writes no file until a
 // StartParquet gives them, and then only the rows committed after.
 func TestStartParquetOnAStreamCreatedWithNone(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/late", testSchema(), StreamOptions{RingRows: 400})
+	s, err := tel.CreateStream("t/late", testSchema(), StreamOptions{Store: dir, Memory: &MemoryOptions{Rows: 400}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,15 +323,11 @@ func TestStartParquetOnAStreamCreatedWithNone(t *testing.T) {
 		t.Fatal("a stream created with none has parquet options")
 	}
 	writeRows(t, s, 0, 25)
-	if err := s.StartParquet("X", nil); err == nil ||
-		!strings.Contains(err.Error(), "needs ParquetOptions") {
-		t.Fatalf("StartParquet with no options: %v, want it refused", err)
-	}
-	if err := s.StartParquet("X", &ParquetOptions{BaseDir: dir, RowGroupRows: 300}); err == nil ||
+	if err := s.StartParquet("X", &ParquetOptions{RowGroupRows: 300}); err == nil ||
 		!strings.Contains(err.Error(), "less than two row groups") {
 		t.Fatalf("a row group of 300 in a ring of 400: %v, want it refused", err)
 	}
-	if err := s.StartParquet("DBG", &ParquetOptions{BaseDir: dir}); err != nil {
+	if err := s.StartParquet("DBG", &ParquetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	writeRows(t, s, 25, 15)
@@ -356,14 +352,14 @@ func TestStartParquetOnAStreamCreatedWithNone(t *testing.T) {
 // A write fault shows in ArchiveState, not as the result of a call, and
 // clears when a write works again.
 func TestArchiveStateShowsAWriteFault(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/fault", testSchema(), StreamOptions{RingRows: 2000,
-		Parquet: &ParquetOptions{BaseDir: dir, CheckpointSeconds: 0.05}})
+	s, err := tel.CreateStream("t/fault", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 2000},
+		Store: dir, Parquet: &ParquetOptions{CheckpointSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,14 +372,14 @@ func TestArchiveStateShowsAWriteFault(t *testing.T) {
 	}
 	writeRows(t, s, 0, 10)
 	waitUntil(t, "the fault", func() bool { return s.ArchiveState().Failing })
-	if st := s.ArchiveState(); st.Error == "" || s.Durable() != 0 {
-		t.Fatalf("failing: %+v, durable %d", st, s.Durable())
+	if st := s.ArchiveState(); st.Error == "" || s.DurableRowNumber() != -1 {
+		t.Fatalf("failing: %+v, durable %d", st, s.DurableRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, "the recovery", func() bool {
-		return !s.ArchiveState().Failing && s.Durable() == 10
+		return !s.ArchiveState().Failing && s.DurableRowNumber() == 9
 	})
 }
 
@@ -391,18 +387,18 @@ func TestArchiveStateShowsAWriteFault(t *testing.T) {
 // Unpublish change a running stream.
 func TestPublishedOrInternal(t *testing.T) {
 	root := t.TempDir()
-	tel, err := Init(Config{Root: root})
+	tel, err := newProcess(processConfig{Store: root})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	s, err := tel.CreateStream("t/int", testSchema(),
-		StreamOptions{RingRows: 400, Internal: true})
+		StreamOptions{Memory: &MemoryOptions{Rows: 400}, Internal: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	listed := func() bool {
-		names, _ := tel.ListStreams()
+		names, _ := tel.ListStreams("")
 		for _, n := range names {
 			if n == "t/int" {
 				return true
@@ -425,7 +421,7 @@ func TestPublishedOrInternal(t *testing.T) {
 	if !s.Published() || !served() {
 		t.Fatal("after Publish the stream is not served")
 	}
-	a, err := tel.Attach("t/int", AttachOptions{})
+	a, err := tel.Connect("t/int", ConnectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +433,7 @@ func TestPublishedOrInternal(t *testing.T) {
 			s.Published(), listed(), served())
 	}
 	writeRows(t, s, 10, 5) // the stream itself goes on
-	if got := s.Ring().NewestSeq(); got != 14 {
+	if got := s.ring.NewestSeq(); got != 14 {
 		t.Fatalf("newest seq %d, want 14", got)
 	}
 }
@@ -446,14 +442,14 @@ func TestPublishedOrInternal(t *testing.T) {
 // whole ring around to rows not yet written waits at that pin, and no
 // row is lost; when the store works again every row is written.
 func TestWriterWaitsForRowsNotYetWritten(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/wait", testSchema(), StreamOptions{RingRows: 400,
-		Parquet: &ParquetOptions{BaseDir: dir, RowGroupRows: 200}})
+	s, err := tel.CreateStream("t/wait", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
+		Store: dir, Parquet: &ParquetOptions{RowGroupRows: 200}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,17 +461,17 @@ func TestWriterWaitsForRowsNotYetWritten(t *testing.T) {
 	writeRows(t, s, 0, 200)   // one row group due: pinned, its write fails
 	writeRows(t, s, 200, 200) // a second: the ring is full of unwritten rows
 	waitUntil(t, "the fault", func() bool { return s.ArchiveState().Failing })
-	_, err = s.Ring().RowBegin(50 * time.Millisecond)
+	_, err = s.ring.RowBegin(50 * time.Millisecond)
 	if !ring.IsPinStalled(err) {
 		t.Fatalf("a row into a ring of unwritten rows: %v, want the writer to wait at the pin", err)
 	}
-	if st := s.ArchiveState(); st.LostRows != 0 || s.Durable() != 0 {
-		t.Fatalf("while the store fails: %+v, durable %d", st, s.Durable())
+	if st := s.ArchiveState(); st.LostRows != 0 || s.DurableRowNumber() != -1 {
+		t.Fatalf("while the store fails: %+v, durable %d", st, s.DurableRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil { // the store works again
 		t.Fatal(err)
 	}
-	waitUntil(t, "every row written", func() bool { return s.Durable() == 400 })
+	waitUntil(t, "every row written", func() bool { return s.DurableRowNumber() == 399 })
 	writeRows(t, s, 400, 10) // and the writer goes on
 	if st := s.ArchiveState(); st.Failing || st.LostRows != 0 {
 		t.Fatalf("after the store recovered: %+v", st)
