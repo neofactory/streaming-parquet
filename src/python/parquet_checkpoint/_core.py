@@ -68,6 +68,65 @@ uint32_t pqc_chunks_cut(const PqcWriter *w);
 uint64_t pqc_logical_end(const PqcWriter *w);
 double pqc_dead_after(double beat_seconds);
 void pqc_free(void *p);
+
+typedef struct PqcVersions PqcVersions;
+int pqc_ckpt_object(const char *name, int64_t seq, char out[320],
+                    Report *report);
+int pqc_ckpt_object_parse(const char *object, char name[320], int64_t *seq);
+int pqc_versions_new(double keep_seconds, PqcVersions **out, Report *report);
+void pqc_versions_free(PqcVersions *v);
+int pqc_versions_stored(PqcVersions *v, const char *object,
+                        const uint8_t *ckpt, size_t len, Report *report);
+const char *pqc_versions_due(const PqcVersions *v, int32_t index);
+int pqc_versions_deleted(PqcVersions *v, const char *object, Report *report);
+int pqc_versions_names(const PqcVersions *v, const char *object);
+
+typedef struct PqcUpload PqcUpload;
+typedef struct {
+    int32_t action;
+    int32_t flag;
+    uint64_t size;
+    char name[320];
+} PqcUploadStep;
+int pqc_upload_new(const char *name, double keep_seconds, PqcUpload **out,
+                   Report *report);
+void pqc_upload_free(PqcUpload *m);
+int pqc_upload_local(PqcUpload *m, const char *object, const uint8_t *ckpt,
+                     size_t len, int final_exists, int live, Report *report);
+int pqc_upload_next(PqcUpload *m, PqcUploadStep *step, Report *report);
+int pqc_upload_remote_has(PqcUpload *m, int exists, uint64_t size,
+                          Report *report);
+int pqc_upload_did(PqcUpload *m, Report *report);
+void pqc_upload_failed(PqcUpload *m);
+int pqc_upload_version(const PqcUpload *m, const uint8_t **ckpt, size_t *len,
+                       const char **object);
+const char *pqc_upload_doing(const PqcUpload *m);
+int pqc_sweep_local(int final_exists, int has_remote, int keeps_checkpoints);
+int pqc_sweep_remote(int final_exists, int keeps_checkpoints, int in_flight);
+void pqc_test_set_clock(int fixed, double wall, double mono);
+
+typedef struct PqcFinish PqcFinish;
+int pqc_finish_new(const char *name, int mode, int keep_checkpoints,
+                   PqcFinish **out, Report *report);
+void pqc_finish_free(PqcFinish *f);
+int pqc_finish_version(PqcFinish *f, const char *object, Report *report);
+int pqc_finish_given(PqcFinish *f, const char *object, const uint8_t *ckpt,
+                     size_t len, Report *report);
+int pqc_finish_next(PqcFinish *f, PqcUploadStep *step, Report *report);
+int pqc_finish_has(PqcFinish *f, int exists, uint64_t size, Report *report);
+int pqc_finish_read(PqcFinish *f, const uint8_t *ckpt, size_t len,
+                    Report *report);
+int pqc_finish_listed(PqcFinish *f, const char *object, Report *report);
+int pqc_finish_did(PqcFinish *f, Report *report);
+int pqc_finish_source(const PqcFinish *f, uint32_t index, const char **name,
+                      int64_t *offset, int64_t *length);
+
+typedef struct {
+    uint32_t first, count;
+    int32_t copy;
+} PqcPart;
+int pqc_plan_parts(const uint64_t *sizes, uint32_t n, uint64_t part_min,
+                   PqcPart **out, uint32_t *n_out, Report *report);
 """
 ffi.cdef(_CDEF)
 
@@ -76,7 +135,7 @@ def _build_if_stale():
     """In a checkout, build the library from src/core into this package
     when a source is newer than it. An installed package has the
     library and no sources: nothing to do."""
-    sources = [os.path.join(_CORE_DIR, n) for n in ('pqc.c', 'pqc.h', 'report.h')]
+    sources = [os.path.join(_CORE_DIR, n) for n in ('pqc.c', 'pqc_upload.c', 'pqc.h', 'report.h')]
     if not all(os.path.exists(s) for s in sources):
         if os.path.exists(_LIB_PATH):
             return
@@ -101,8 +160,10 @@ for _name in sorted(set(re.findall(r"\b(pqc_\w+)\s*\(", _CDEF))):
     getattr(lib, _name)
 for _type in ('Report *', 'PqcWriter **', f'char[{NAME_MAX}]',
               'const uint8_t **', 'uint8_t **', 'uint64_t *', 'int64_t *',
-              'uint32_t *', 'int *'):
-    ffi.new(_type)
+              'uint32_t *', 'int *', 'PqcVersions **', 'PqcUpload **',
+              'PqcUploadStep *', 'char[320]', 'size_t *', 'const char **',
+              'PqcFinish **', 'PqcPart **', 'uint64_t[]'):
+    ffi.new(_type, 1) if _type.endswith('[]') else ffi.new(_type)
 
 
 def dead_after(beat_seconds=0.0):
@@ -237,3 +298,286 @@ class Writer:
             self.free()
         except Exception:
             pass
+
+
+# ---- checkpoint versions, the upload, the sweep (src/core/pqc.h) -----------
+
+OBJECT_MAX = 320                # PQC_OBJECT_MAX
+_NO_MEMORY = 4
+
+_thread = __import__('threading').local()
+
+
+def _report():
+    """This thread's Report (src/core/report.h)."""
+    r = getattr(_thread, 'report', None)
+    if r is None:
+        r = _thread.report = ffi.new('Report *')
+    return r
+
+
+def _check(rc, r):
+    if rc == 0:
+        return
+    text = ffi.string(r.error).decode('utf-8', 'replace')
+    if rc == _NO_MEMORY:
+        raise MemoryError(text)
+    raise CoreError(text)
+
+
+def ckpt_object(name, seq):
+    """The object name of version `seq` of file `name`'s checkpoint."""
+    out = ffi.new(f'char[{OBJECT_MAX}]')
+    r = _report()
+    _check(lib.pqc_ckpt_object(name.encode('utf-8'), int(seq), out, r), r)
+    return ffi.string(out).decode('utf-8')
+
+
+def ckpt_object_parse(obj):
+    """(name, seq) for a checkpoint version's object name, else None."""
+    name = ffi.new(f'char[{OBJECT_MAX}]')
+    seq = ffi.new('int64_t *')
+    if not lib.pqc_ckpt_object_parse(obj.encode('utf-8'), name, seq):
+        return None
+    return ffi.string(name).decode('utf-8'), int(seq[0])
+
+
+class Versions:
+    """The checkpoint versions of one file in one place (PqcVersions):
+    which replaced versions, and which objects, are due for deletion.
+    The host stores and deletes."""
+
+    def __init__(self, keep_seconds):
+        self._v = ffi.NULL
+        out = ffi.new('PqcVersions **')
+        r = _report()
+        _check(lib.pqc_versions_new(float(keep_seconds), out, r), r)
+        self._v = out[0]
+
+    def stored(self, obj, ckpt):
+        """The version `obj` with the bytes `ckpt` is stored."""
+        r = _report()
+        _check(lib.pqc_versions_stored(self._v, obj.encode('utf-8'), ckpt,
+                                       len(ckpt), r), r)
+
+    def due(self):
+        """The objects to delete now, in order."""
+        out, i = [], 0
+        while True:
+            p = lib.pqc_versions_due(self._v, i)
+            if p == ffi.NULL:
+                return out
+            out.append(ffi.string(p).decode('utf-8'))
+            i += 1
+
+    def deleted(self, obj):
+        r = _report()
+        _check(lib.pqc_versions_deleted(self._v, obj.encode('utf-8'), r), r)
+
+    def free(self):
+        if self._v != ffi.NULL:
+            lib.pqc_versions_free(self._v)
+            self._v = ffi.NULL
+
+    def __del__(self):
+        self.free()
+
+
+# PqcUploadAction
+UPLOAD_NOTHING, UPLOAD_STAT, UPLOAD_OBJECT, UPLOAD_VERSION = 0, 1, 2, 3
+UPLOAD_STORED, UPLOAD_DELETE, UPLOAD_ASSEMBLE_LOCAL = 4, 5, 6
+UPLOAD_ASSEMBLE_REMOTE, UPLOAD_DONE = 7, 8
+
+
+class Upload:
+    """The upload of one file from a local copy to a remote one
+    (PqcUpload): the rules of what is sent, in which order, what is
+    deleted, and how a file ends. The host does each step."""
+
+    def __init__(self, name, keep_seconds):
+        self._m = ffi.NULL
+        out = ffi.new('PqcUpload **')
+        r = _report()
+        _check(lib.pqc_upload_new(name.encode('utf-8'), float(keep_seconds),
+                                  out, r), r)
+        self._m = out[0]
+        self._step = ffi.new('PqcUploadStep *')
+
+    def local(self, obj, ckpt, final_exists, live):
+        """A pass begins: the newest local version and its bytes (None,
+        None for none), whether the finished file is there, whether the
+        writer still has the file open."""
+        r = _report()
+        _check(lib.pqc_upload_local(
+            self._m, obj.encode('utf-8') if obj is not None else ffi.NULL,
+            ckpt if ckpt is not None else ffi.NULL,
+            len(ckpt) if ckpt is not None else 0,
+            1 if final_exists else 0, 1 if live else 0, r), r)
+
+    def next(self):
+        """(action, name, size, flag) of the next step."""
+        r = _report()
+        _check(lib.pqc_upload_next(self._m, self._step, r), r)
+        st = self._step
+        return (st.action, ffi.string(st.name).decode('utf-8'), int(st.size),
+                int(st.flag))
+
+    def remote_has(self, exists, size):
+        r = _report()
+        _check(lib.pqc_upload_remote_has(self._m, 1 if exists else 0,
+                                         int(size), r), r)
+
+    def did(self):
+        r = _report()
+        _check(lib.pqc_upload_did(self._m, r), r)
+
+    def failed(self):
+        lib.pqc_upload_failed(self._m)
+
+    def uploaded(self):
+        """(bytes, object) of the newest version stored on the remote,
+        or (None, None)."""
+        ck = ffi.new('const uint8_t **')
+        n = ffi.new('size_t *')
+        obj = ffi.new('const char **')
+        if not lib.pqc_upload_version(self._m, ck, n, obj):
+            return None, None
+        return bytes(ffi.buffer(ck[0], n[0])), ffi.string(obj[0]).decode('utf-8')
+
+    @property
+    def doing(self):
+        """What the upload is doing on the remote now, or None."""
+        text = ffi.string(lib.pqc_upload_doing(self._m)).decode('utf-8')
+        return text or None
+
+    def free(self):
+        if self._m != ffi.NULL:
+            lib.pqc_upload_free(self._m)
+            self._m = ffi.NULL
+
+    def __del__(self):
+        self.free()
+
+
+# PqcSweep
+SWEEP_NOTHING, SWEEP_FINISH, SWEEP_UPLOAD = 0, 1, 2
+SWEEP_AWAIT_CATALOG, SWEEP_DISCARD = 3, 4
+
+
+def sweep_local(final_exists, has_remote, keeps_checkpoints):
+    return lib.pqc_sweep_local(int(bool(final_exists)), int(bool(has_remote)),
+                               int(bool(keeps_checkpoints)))
+
+
+def sweep_remote(final_exists, keeps_checkpoints, in_flight):
+    return lib.pqc_sweep_remote(int(bool(final_exists)),
+                                int(bool(keeps_checkpoints)),
+                                int(bool(in_flight)))
+
+
+# pqc_finish_new's mode, and PqcFinishAction
+FINISH_ASSEMBLE_FILE, FINISH_DISCARD = 0, 1
+FINISH_READ, FINISH_STAT, FINISH_ASSEMBLE = 1, 2, 3
+FINISH_LIST, FINISH_DELETE, FINISH_DONE = 4, 5, 6
+
+
+class Finish:
+    """The assembly of one file from its checkpoint in one place
+    (PqcFinish): which version, the checks, the sources, and the
+    deletes in their order. The host does each step."""
+
+    def __init__(self, name, mode, keep_checkpoints):
+        self._f = ffi.NULL
+        out = ffi.new('PqcFinish **')
+        r = _report()
+        _check(lib.pqc_finish_new(name.encode('utf-8'), int(mode),
+                                  1 if keep_checkpoints else 0, out, r), r)
+        self._f = out[0]
+        self._step = ffi.new('PqcUploadStep *')
+
+    def version(self, obj):
+        """The place holds the checkpoint version `obj`."""
+        r = _report()
+        _check(lib.pqc_finish_version(self._f, obj.encode('utf-8'), r), r)
+
+    def given(self, obj, ckpt):
+        """The caller has the newest version's bytes in hand."""
+        r = _report()
+        _check(lib.pqc_finish_given(self._f, obj.encode('utf-8'), ckpt,
+                                    len(ckpt), r), r)
+
+    def next(self):
+        """(action, name, size, flag) of the next step."""
+        r = _report()
+        _check(lib.pqc_finish_next(self._f, self._step, r), r)
+        st = self._step
+        return (st.action, ffi.string(st.name).decode('utf-8'), int(st.size),
+                int(st.flag))
+
+    def has(self, exists, size):
+        r = _report()
+        _check(lib.pqc_finish_has(self._f, 1 if exists else 0, int(size), r), r)
+
+    def read(self, ckpt):
+        """The bytes of the version asked for. Returns the lines for
+        the log, each (level, text)."""
+        r = _report()
+        _check(lib.pqc_finish_read(self._f, ckpt, len(ckpt), r), r)
+        return [(int(r.line[i].level),
+                 ffi.string(r.line[i].text).decode('utf-8', 'replace'))
+                for i in range(r.lines)]
+
+    def listed(self, obj):
+        r = _report()
+        _check(lib.pqc_finish_listed(self._f, obj.encode('utf-8'), r), r)
+
+    def did(self):
+        r = _report()
+        _check(lib.pqc_finish_did(self._f, r), r)
+
+    def sources(self, count):
+        """The sources of the ASSEMBLE step: [(name, offset, length)],
+        offset and length -1 for a whole object."""
+        name = ffi.new('const char **')
+        off = ffi.new('int64_t *')
+        length = ffi.new('int64_t *')
+        out = []
+        for i in range(count):
+            if not lib.pqc_finish_source(self._f, i, name, off, length):
+                raise CoreError(f"the assembly has no source {i}")
+            out.append((ffi.string(name[0]).decode('utf-8'), int(off[0]),
+                        int(length[0])))
+        return out
+
+    def free(self):
+        if self._f != ffi.NULL:
+            lib.pqc_finish_free(self._f)
+            self._f = ffi.NULL
+
+    def __del__(self):
+        self.free()
+
+
+def plan_parts(sizes, part_min):
+    """The parts of a multipart assembly of sources of these sizes
+    (pqc_plan_parts): [(first, count, copy)]."""
+    n = len(sizes)
+    arr = ffi.new('uint64_t[]', [int(x) for x in sizes] or 1)
+    out = ffi.new('PqcPart **')
+    n_out = ffi.new('uint32_t *')
+    r = _report()
+    _check(lib.pqc_plan_parts(arr, n, int(part_min), out, n_out, r), r)
+    try:
+        return [(int(out[0][i].first), int(out[0][i].count),
+                 bool(out[0][i].copy)) for i in range(n_out[0])]
+    finally:
+        lib.pqc_free(out[0])
+
+
+def test_set_clock(wall, mono):
+    """For tests: the time the core sees."""
+    lib.pqc_test_set_clock(1, float(wall), float(mono))
+
+
+def test_system_clock():
+    lib.pqc_test_set_clock(0, 0.0, 0.0)

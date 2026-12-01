@@ -110,6 +110,7 @@ static void mutate(uint8_t *b, size_t n) {
 static void hit(const uint8_t *buf, size_t n) {
   char err[512];
   PqcReader *r = t_pqc_reader_open(buf, n, err, sizeof err);
+  int accepted = r != NULL;
   if (r) {
     (void)pqc_reader_name(r); (void)pqc_reader_watermark(r);
     uint32_t nc = pqc_reader_n_chunks(r);
@@ -119,6 +120,97 @@ static void hit(const uint8_t *buf, size_t n) {
     }
     uint64_t off, dl; pqc_reader_data(r, &off, &dl);
     pqc_reader_free(r);
+  }
+  /* the version rule and the upload read the same bytes */
+  {
+    Report rep;
+    PqcVersions *v = NULL;
+    if (pqc_versions_new(0, &v, &rep) == REPORT_OK) {
+      (void)pqc_versions_stored(v, "a.parquet.000001.ckpt", buf, n, &rep);
+      (void)pqc_versions_stored(v, "a.parquet.000002.ckpt", buf, n, &rep);
+      for (int32_t i = 0; pqc_versions_due(v, i); i++) {}
+      pqc_versions_free(v);
+    }
+    PqcUpload *m = NULL;
+    const char *file = "f.parquet";
+    char named[PQC_NAME_MAX + 16];
+    if (accepted) {                /* the name the bytes record, when it is one */
+      PqcReader *again = t_pqc_reader_open(buf, n, err, sizeof err);
+      if (again) {
+        snprintf(named, sizeof named, "%s", pqc_reader_name(again));
+        pqc_reader_free(again);
+        file = named;
+      }
+    }
+    if (pqc_upload_new(file, 0, &m, &rep) == REPORT_OK) {
+      if (pqc_upload_local(m, "v.parquet.000001.ckpt", buf, n, 0,
+                           (int)(xr() & 1), &rep) == REPORT_OK) {
+        PqcUploadStep st;
+        for (int k = 0; k < 4096; k++) {
+          if (pqc_upload_next(m, &st, &rep) != REPORT_OK) break;
+          if (st.action == PQC_UPLOAD_NOTHING || st.action == PQC_UPLOAD_DONE)
+            break;
+          if (st.action == PQC_UPLOAD_STAT)
+            (void)pqc_upload_remote_has(m, (int)(xr() & 1), st.size, &rep);
+          else if (xr() % 16 == 0) { pqc_upload_failed(m); break; }
+          else (void)pqc_upload_did(m, &rep);
+        }
+      }
+      pqc_upload_free(m);
+    }
+    /* the assembly of a file from the same bytes: read as a version,
+     * or given in hand; any answers */
+    PqcFinish *f = NULL;
+    char vobj[PQC_OBJECT_MAX];
+    if (pqc_ckpt_object(file, 1, vobj, &rep) == REPORT_OK &&
+        pqc_finish_new(file, (int)(xr() % 8 == 0), (int)(xr() & 1), &f,
+                       &rep) == REPORT_OK) {
+      (void)pqc_finish_version(f, vobj, &rep);
+      if (xr() & 1) (void)pqc_finish_given(f, vobj, buf, n, &rep);
+      PqcFinishStep st;
+      for (int k = 0; k < 4096; k++) {
+        if (pqc_finish_next(f, &st, &rep) != REPORT_OK) break;
+        if (st.action == PQC_FINISH_DONE) break;
+        int rc = REPORT_OK;
+        if (st.action == PQC_FINISH_STAT)
+          rc = pqc_finish_has(f, (int)(xr() % 8 != 0),
+                              xr() % 8 ? st.size : st.size + 1, &rep);
+        else if (st.action == PQC_FINISH_READ)
+          rc = pqc_finish_read(f, buf, n, &rep);
+        else {
+          if (st.action == PQC_FINISH_ASSEMBLE) {
+            const char *sn;
+            int64_t off, len;
+            for (uint32_t i = 0; pqc_finish_source(f, i, &sn, &off, &len); i++)
+              if (off >= 0 && (uint64_t)(off + len) > n) __builtin_trap();
+          }
+          if (st.action == PQC_FINISH_LIST && (xr() & 1))
+            (void)pqc_finish_listed(f, "v.parquet.chunks/000009", &rep);
+          rc = pqc_finish_did(f, &rep);
+        }
+        if (rc != REPORT_OK) break;
+      }
+      pqc_finish_free(f);
+    }
+    /* the parts of an assembly, with sizes from the bytes */
+    {
+      uint64_t sizes[64];
+      uint32_t ns = (uint32_t)(n < 64 ? n : 64), np = 0;
+      for (uint32_t i = 0; i < ns; i++) sizes[i] = (uint64_t)buf[i] * 97;
+      PqcPart *parts = NULL;
+      uint64_t part_min = xr() % 4096;
+      if (pqc_plan_parts(sizes, ns, part_min, &parts, &np, &rep) == REPORT_OK) {
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < np; i++) {
+          uint64_t bytes = 0;
+          if (parts[i].first != next || !parts[i].count) __builtin_trap();
+          for (uint32_t c = 0; c < parts[i].count; c++) bytes += sizes[next++];
+          if (i + 1 < np && bytes < part_min) __builtin_trap();
+        }
+        if (next != ns) __builtin_trap();
+        pqc_free(parts);
+      }
+    }
   }
   size_t ol = 0;
   uint8_t *o = t_pqc_shift_footer(buf, n, (int64_t)xr() - 1000, &ol,
