@@ -1953,6 +1953,69 @@ def _():
         assert 'duckdb.connect(config={"allow_unsigned_extensions": "true"})' in str(e), e
 
 
+@test("parquet_checkpoint extension: with no build in the checkout, load "
+      "names the install command; install takes the release's file for "
+      "this DuckDB and platform, checks its SHA-256 and that DuckDB loads "
+      "it, and load then finds it; a wrong sum or a missing platform "
+      "installs nothing")
+def _():
+    import hashlib
+    import shutil
+    import tempfile
+    from streaming_parquet import _extension
+    built = _extension.find()
+    assert built, "this test needs the extension on this machine"
+    saved = (_extension.PATH, _extension.INSTALLED)
+    with tempfile.TemporaryDirectory() as root:
+        try:
+            _extension.PATH = os.path.join(root, "no-build")
+            _extension.INSTALLED = os.path.join(root, "installed")
+            name = f"parquet_checkpoint.{_extension.platform()}.duckdb_extension"
+            release = os.path.join(root, "releases",
+                                   f"parquet_checkpoint-duckdb-v{duckdb.__version__}")
+            os.makedirs(release)
+            shutil.copyfile(built, os.path.join(release, name))
+            with open(built, "rb") as f:
+                right = hashlib.sha256(f.read()).hexdigest()
+
+            def sums(text):
+                with open(os.path.join(release, "SHA256SUMS"), "w") as f:
+                    f.write(text)
+
+            def unsigned():
+                return duckdb.connect(config={"allow_unsigned_extensions": "true"})
+
+            releases = "file://" + os.path.join(root, "releases")
+            assert _extension.find() is None
+            try:
+                _extension.load(unsigned(), "test")
+                raise AssertionError("loaded an extension that is not there")
+            except RuntimeError as e:
+                assert "python3 -m streaming_parquet.install_extension" in str(e), e
+            for text, said in ((f"{'0' * 64}  {name}\n", "SHA256SUMS says"),
+                               (f"{right}  parquet_checkpoint.other_arch.duckdb_extension\n",
+                                "has no build for")):
+                sums(text)
+                try:
+                    _extension.install(releases)
+                    raise AssertionError(f"installed with {text!r}")
+                except RuntimeError as e:
+                    assert said in str(e), e
+                assert _extension.find() is None, "a refused install left a file"
+                assert not os.path.isdir(_extension.INSTALLED) or not [
+                    f for _d, _s, fs in os.walk(_extension.INSTALLED) for f in fs]
+            sums(f"{right}  {name}\n")
+            path = _extension.install(releases)
+            assert path == _extension.installed_path() == _extension.find(), path
+            con = unsigned()
+            _extension.load(con, "test")
+            assert con.execute("SELECT loaded FROM duckdb_extensions() WHERE "
+                               "extension_name = 'parquet_checkpoint'").fetchall() == [(True,)]
+            con.close()
+        finally:
+            _extension.PATH, _extension.INSTALLED = saved
+
+
 @test("parquet_checkpoint extension: DuckDB reads the ticket's unfinished "
       "file, by its newest version's path, every stored row; an older kept "
       "version still reads its own rows (directory store)")
