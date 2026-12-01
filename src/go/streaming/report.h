@@ -64,6 +64,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
+#ifdef _WIN32               /* the clocks, where there is no clock_gettime */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -123,15 +132,26 @@ typedef struct {
 static inline double report_wall(const ReportClock *c) {
     if (c->fixed) return c->wall;
     struct timespec ts;
+#ifdef _WIN32
+    timespec_get(&ts, TIME_UTC);
+#else
     clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static inline double report_mono(const ReportClock *c) {
     if (c->fixed) return c->mono;
+#ifdef _WIN32
+    LARGE_INTEGER count, rate;
+    QueryPerformanceCounter(&count);
+    QueryPerformanceFrequency(&rate);
+    return (double)count.QuadPart / (double)rate.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
 }
 
 /* The start of every call that takes a Report: 0 when there is none. */
