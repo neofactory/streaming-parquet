@@ -4,8 +4,9 @@
 # run. A machine downloads that file; it does not compile DuckDB.
 #
 # DuckDB's workflow expects an extension at the top of its repository.
-# The Makefile and extension_config.cmake at the top of this one are for
-# it alone: they point at src/duckdb.
+# The Makefile, extension_config.cmake and vcpkg.json at the top of this
+# one are for it alone: they point at src/duckdb (vcpkg.json is a copy of
+# the one there).
 #
 # To take a new DuckDB: duckdb_version, and the branch of
 # extension-ci-tools made for it (three places below).
@@ -20,6 +21,7 @@ on:
       - 'src/core/report.h'
       - 'Makefile'
       - 'extension_config.cmake'
+      - 'vcpkg.json'
       - '.github/workflows/extension.yml'
   pull_request:
     paths:
@@ -29,6 +31,7 @@ on:
       - 'src/core/report.h'
       - 'Makefile'
       - 'extension_config.cmake'
+      - 'vcpkg.json'
       - '.github/workflows/extension.yml'
   workflow_dispatch:
 
