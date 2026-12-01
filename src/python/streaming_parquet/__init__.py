@@ -13,7 +13,7 @@ calls one of the reader verbs, and it all just works.
 
     # ---- writing ------------------------------------------------------
     s = sp.create_stream(name, arrow_schema, store=STORE,   # spool= for the local copy's place
-            memory=sp.MemoryOptions(lookback=rows),
+            memory=sp.MemoryOptions(rows=rows),
             parquet=sp.ParquetOptions(checkpoint_seconds=15, ship_seconds=15, compression={...}),   # None = no files until start_parquet
             publish=True)                                   # False = internal: this process only
     row = s.get_mutable_row(); row.x = 1.0; s.commit()      # one row
@@ -23,10 +23,12 @@ calls one of the reader verbs, and it all just works.
     s.start_parquet(label, options), s.stop_parquet()   # parquet on and off, stream live
     s.publish(), s.unpublish()           # found and read by other processes, or internal
     s.archive_state(), s.mirror_state(), s.memory_state()
+    s.get_newest_row_number()            # the last row committed
+    s.get_durable_row_number()           # the newest row safe in a file
     s.close()
 
     # ---- reading (a Stream reads the same way) -----------------------
-    a = sp.connect(name, store=STORE, memory=sp.MemoryOptions(lookback=rows))
+    a = sp.connect(name, store=STORE, memory=sp.MemoryOptions(rows=rows))
     a.newest_row()                       # one row: row.tv, row.x ...
     for row in a.cursor(): ...           # the rows this reader has not seen
     a.cursor().arrow_table()             #   the same rows as one table
@@ -34,7 +36,13 @@ calls one of the reader verbs, and it all just works.
     a.duckdb_live(con)                   # memory as a DuckDB view, current
     a.duckdb_archive(con)                # the files as a DuckDB view
     a.duckdb_all(con)                    # memory plus the files, exact
-    a.name, a.schema, a.state, a.standing(), a.memory_state(), a.close()
+    a.name, a.schema, a.state, a.reason, a.memory_state(), a.close()
+
+    # ---- a reader that writes files of its own ------------------------
+    a = sp.connect(name, store=STORE, parquet_store="/data/copies",
+            parquet=sp.ParquetOptions(...))      # None = no files until start_parquet
+    a.start_parquet(label, options), a.stop_parquet(), a.cut(label)
+    a.archive_state(), a.get_durable_row_number()
 
     # ---- module ---------------------------------------------------------
     sp.list_streams(store=STORE)
@@ -52,7 +60,7 @@ import threading
 
 import pyarrow as pa
 
-from ._diag import log_to_file, suppress_console, set_verbosity  # noqa: F401 -- public API
+from ._diag import log_to_file  # noqa: F401 -- public API
 from ._clock import set_clock  # noqa: F401 -- public API
 from ._clock import run_start
 from . import _catalog
@@ -63,10 +71,9 @@ from ._tickets import DEFAULT_PUBLIC_STORE, DEFAULT_SPOOL  # noqa: F401 -- publi
 from ._parquet_writer import ParquetWriter
 from ._options import (MemoryOptions, ParquetOptions, ArchiveState,  # noqa: F401
                        MirrorState, MemoryState, View)
-from ._options import Memory, Archive  # noqa: F401 -- old names, see _deprecations
-from ._deprecations import old_name as _old_name
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
-from ._attach import Attached, Cursor, _Feeder  # noqa: F401
+from ._attach import Attached, Cursor, _Feeder, _Copy  # noqa: F401
+from ._files import _ring_sizes
 from ._flight_server import start_flight_server
 
 from arrow_ring import StaleReadError, PinStalledError  # noqa: F401 -- public
@@ -100,7 +107,7 @@ def _ensure_flight_server():
 
 
 def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
-                  memory=None, parquet=None, *, archive=None, publish=True):
+                  memory=None, parquet=None, *, publish=True):
     """Create a stream this process writes.
 
     name:    the stream's whole path under the store
@@ -120,13 +127,12 @@ def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
              /var/tmp/streaming-parquet/<user>/. None = no local copy,
              the bucket is the first copy. Ignored for a directory
              store, which is written straight into.
-    memory:  MemoryOptions(lookback, maximum, segment_bytes). None =
+    memory:  MemoryOptions(rows, segment_bytes). None =
              the defaults: a ring of two parquet row groups.
     parquet: ParquetOptions(checkpoint_seconds, row_group_rows,
              row_group_seconds, ship_seconds, compression,
              catalog_copy_seconds): the tuning. None = no files until
              a start_parquet.
-    archive: the old name of `parquet` (docs/deprecations.md).
     publish: True = other processes can find the stream (its ticket in
              the store) and read it (the Flight server). False = an
              internal stream: no ticket, not served; code in this
@@ -147,12 +153,6 @@ def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
     if memory is not None and not isinstance(memory, MemoryOptions):
         raise TypeError(f"create_stream: memory must be a MemoryOptions, "
                         f"got {type(memory).__name__}")
-    if archive is not None:
-        _old_name("create_stream(archive=...)")
-        if parquet is not None:
-            raise TypeError("create_stream: archive is the old name of "
-                            "parquet; give parquet only")
-        parquet = archive
     if parquet is not None and not isinstance(parquet, ParquetOptions):
         raise TypeError(f"create_stream: parquet must be a ParquetOptions, "
                         f"got {type(parquet).__name__}")
@@ -279,7 +279,7 @@ def create_playback_stream(name, parquet_path, *,
 
     table = pq.read_table(parquet_path)
     if memory is None:
-        memory = MemoryOptions(lookback=max(1, table.num_rows))
+        memory = MemoryOptions(rows=max(1, table.num_rows))
 
     stream = create_stream(name, table.schema, store=store, memory=memory,
                            parquet=None)
@@ -300,7 +300,8 @@ def create_playback_stream(name, parquet_path, *,
     return stream
 
 
-def connect(name=None, store=None, memory=None, columns=None, ticket=None):
+def connect(name=None, store=None, memory=None, columns=None, ticket=None,
+            parquet=None, parquet_store=None):
     """Connect to a stream for reading (non-blocking).
 
     Dispatch:
@@ -310,7 +311,7 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None):
         is accepted and has no effect: the reader sees the publisher's
         ring, as the publisher sized it (so the same call works whether
         the stream is published here or elsewhere).
-      - Otherwise a Flight feeder fills a local ring: `memory.lookback`
+      - Otherwise a Flight feeder fills a local ring: `memory.rows`
         sizes it (default two DuckDB row groups, 245,760 rows), `columns`
         may request a top-level field subset. The feeder polls the
         ticket at <store>/tickets/<name> (store: the argument, else
@@ -320,9 +321,20 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None):
     `name` may be a fully-qualified stream URI
     ("s3://bucket/streams/air/dfw"): the store rides in the name.
 
+    A reader that writes files: `parquet_store` names a store of the
+    reader's own, and the rows it receives are written to
+    <parquet_store>/streams/<name>/ as a stream's are, with the row
+    numbers and the run the writer gave them. `parquet` (a
+    ParquetOptions) writes them from the first row received; without it
+    no file is written until `a.start_parquet(label, options)`. The
+    files are plain parquet files: no ticket and no catalog names them,
+    and they are written straight into the store (no spool). It cannot
+    be the store the stream is in: that folder is the writer's. Such a
+    reader has memory of its own, also for a stream of this process.
+
     Returns a Stream to read. Check `.state`: "streaming" means data
-    flows; "root-unreachable", "no-ticket", "waiting", "connecting",
-    "reconnecting" say why not, and `.standing()` says it in words.
+    flows; "store-unreachable", "no-ticket", "waiting", "connecting",
+    "reconnecting" say why not, and `.reason` says it in words.
     """
     if name is None and ticket is None:
         raise ValueError("connect() requires name or ticket")
@@ -334,10 +346,28 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None):
         store, name = _tickets.parse_stream_uri(name)
     if store is not None:
         _tickets.parse_store(store)      # refused now, not in the feeder thread
+    if parquet is not None and not isinstance(parquet, ParquetOptions):
+        raise TypeError(f"connect: parquet must be a ParquetOptions, got "
+                        f"{type(parquet).__name__}")
+    shown = name if name is not None else ticket.get("name")
+    if parquet is not None and parquet_store is None:
+        raise ValueError(
+            f"connect({shown!r}): a reader with parquet= needs "
+            f"parquet_store=: the store its files go to")
+    if parquet_store is not None:
+        _tickets.parse_store(parquet_store)
+        reads = store if store is not None else (
+            None if ticket is not None else _tickets.resolve_store())
+        if reads is not None and _same_store(parquet_store, reads):
+            raise ValueError(
+                f"connect({shown!r}): parquet_store {parquet_store!r} is "
+                f"the store the stream is in, and streams/{shown}/ there "
+                f"holds its writer's files. Give this reader a store of "
+                f"its own for its files")
 
     # Local fast path: the stream is published here, and the caller
     # names no other store.
-    if ticket is None and name is not None:
+    if ticket is None and name is not None and parquet_store is None:
         with _lock:
             local = _streams.get(name)
         if local is not None and (store is None or store == local._store):
@@ -372,19 +402,26 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None):
             s = _streams.get(name)
             in_folder = any(n.startswith(folder) for n in _streams)
         if s is not None and (s._closed or columns is not None
+                              or parquet_store is not None
                               or not (store is None or store == s._store)):
             s = None
         return s, in_folder
 
     memory = memory or MemoryOptions()
+    # the reader's ring: as a stream's, it holds two row groups of the
+    # files it writes
+    capacity = _ring_sizes(resolved_name, memory.rows,
+                           parquet.row_group_rows if parquet else None)[0]
+    copy = (None if parquet_store is None else
+            _Copy(resolved_name, parquet_store, parquet, capacity))
     feeder = _Feeder(resolved_name, ticket=ticket, store=feeder_store,
-                     capacity=(memory.lookback if memory.lookback is not None
-                               else 2 * DEFAULT_ROW_GROUP_ROWS),
+                     capacity=capacity, copy=copy,
                      columns=columns, segment_bytes=memory.segment_bytes,
                      local=local if ticket is None else None,
                      who=(f"connect({name!r})" if ticket is None
                           else f"connect(ticket={resolved_name!r})"))
-    a = Attached(data=None, feeder=feeder, on_close=_forget_attached)
+    a = Attached(data=None, feeder=feeder, on_close=_forget_attached,
+                 unarchived=copy.rows_unarchived if copy is not None else None)
     if feeder_store is not None:
         from ._views import TicketSource
 
@@ -397,6 +434,19 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None):
         _feeders[id(feeder)] = feeder
         _attached[id(a)] = a
     return a
+
+
+def _same_store(a, b):
+    """True when two store names are one place."""
+    def place(store):
+        kind, where = _tickets.parse_store(store)
+        if kind == "dir":
+            where = os.path.realpath(where)
+        return kind, where
+    try:
+        return place(a) == place(b)
+    except Exception:
+        return False
 
 
 def _forget_stream(stream):

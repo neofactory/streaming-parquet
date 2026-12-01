@@ -22,7 +22,7 @@ func testSchema() *arrow.Schema {
 
 func writeRows(t *testing.T, s *Stream, start, count int) {
 	t.Helper()
-	r := s.Ring()
+	r := s.ring
 	n, _ := r.Leaf("n")
 	x, _ := r.Leaf("x")
 	sl, _ := r.Leaf("s")
@@ -53,18 +53,18 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 
 // One process, no discovery: create a stream, attach by direct ticket, the
 // attached ring fills over real Flight on loopback.
-func TestLoopbackAttach(t *testing.T) {
-	tel, err := Init(Config{})
+func TestLoopbackConnect(t *testing.T) {
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	s, err := tel.CreateStream("t/loop", testSchema(),
-		StreamOptions{RingRows: 1000})
+		StreamOptions{Memory: &MemoryOptions{Rows: 1000}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := tel.Attach("t/loop", AttachOptions{
+	a, err := tel.Connect("t/loop", ConnectOptions{
 		Ticket: &Ticket{Name: "t/loop", Host: "127.0.0.1", Port: tel.FlightPort()},
 	})
 	if err != nil {
@@ -72,14 +72,14 @@ func TestLoopbackAttach(t *testing.T) {
 	}
 	defer a.Close()
 	// the ring appears at connect (schema learned via GetFlightInfo)
-	if _, err := a.WaitRing(5 * time.Second); err != nil {
+	if _, err := a.waitRing(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	for k := 0; k < 5; k++ {
 		writeRows(t, s, k*100, 100)
 		time.Sleep(20 * time.Millisecond)
 	}
-	r, err := a.WaitRing(5 * time.Second)
+	r, err := a.waitRing(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,27 +110,28 @@ func TestLoopbackAttach(t *testing.T) {
 // The symmetry Paul asked for: an ATTACHED process archives to
 // parquet, exactly as a creating process would.
 func TestAttachedArchivesParquet(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	subDir := t.TempDir()
 	s, err := tel.CreateStream("t/arch", testSchema(),
-		StreamOptions{RingRows: 2000})
+		StreamOptions{Memory: &MemoryOptions{Rows: 2000}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := tel.Attach("t/arch", AttachOptions{
-		Ticket: &Ticket{Name: "t/arch", Host: "127.0.0.1", Port: tel.FlightPort()},
-		Parquet: &ParquetOptions{BaseDir: subDir, RowGroupRows: 200,
+	a, err := tel.Connect("t/arch", ConnectOptions{
+		Ticket:       &Ticket{Name: "t/arch", Host: "127.0.0.1", Port: tel.FlightPort()},
+		ParquetStore: subDir,
+		Parquet: &ParquetOptions{RowGroupRows: 200,
 			CheckpointSeconds: 0.05},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if err := a.StartParquet("SYM"); err != nil { // pre-connect: arms
+	if err := a.StartParquet("SYM", nil); err != nil { // pre-connect: arms
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond) // let the subscriber connect
@@ -138,7 +139,7 @@ func TestAttachedArchivesParquet(t *testing.T) {
 		writeRows(t, s, k*150, 150)
 		time.Sleep(30 * time.Millisecond)
 	}
-	r, err := a.WaitRing(5 * time.Second)
+	r, err := a.waitRing(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

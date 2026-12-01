@@ -11,14 +11,14 @@ import (
 // begins a new one: every row is in one file, once. CutLabel names the
 // next file.
 func TestCut(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	dir := t.TempDir()
-	s, err := tel.CreateStream("t/cut", testSchema(), StreamOptions{RingRows: 400,
-		Parquet: &ParquetOptions{BaseDir: dir}})
+	s, err := tel.CreateStream("t/cut", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
+		Store: dir, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +64,12 @@ func TestCut(t *testing.T) {
 
 // Cut on a stream that writes no files does nothing.
 func TestCutWhenNotRecording(t *testing.T) {
-	tel, err := Init(Config{})
+	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	s, err := tel.CreateStream("t/nocut", testSchema(), StreamOptions{RingRows: 400})
+	s, err := tel.CreateStream("t/nocut", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400}})
 	if err != nil {
 		t.Fatal(err)
 	}

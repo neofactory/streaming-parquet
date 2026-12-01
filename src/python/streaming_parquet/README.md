@@ -96,7 +96,7 @@ tier or mode.
   must hold the unfinished row group and the rows written during the
   store's lag. The default ring, two row groups, does that below about
   3,000 rows per second; a view whose ring is too short says so
-  (`ring_note`) and names the `MemoryOptions(lookback=...)` to set.
+  (`ring_note`) and names the `MemoryOptions(rows=...)` to set.
 
 ## The margins
 
@@ -347,7 +347,7 @@ names and the checkpoint versions it names are one consistent picture.
 A live reader learns of each ticket write from the revision on its
 connection; a reader without one reads the ticket on the schedule its
 `ts` and `beat_seconds` give. Missing ticket = no publisher; `ts` older
-than `stale_after` = dead publisher, and `standing()` says which it was.
+than `stale_after` = dead publisher, and `reason` says which it was.
 There is no broker: discovery is the same kind of thing as the archive,
 objects at a location.
 
@@ -397,7 +397,7 @@ The Go writer keeps the same catalog in the same way (`go/streaming/catalog.go`)
 a Python view reads a Go writer's finished files through it, and a
 writer in either language adds to a catalog the other started. Both
 need the system's SQLite library (Ubuntu: `libsqlite3-dev` to build).
-A Go reader that writes files (`Attach` with parquet options) keeps no
+A Go reader that writes files (`Connect` with parquet options) keeps no
 catalog.
 
 ## Parquet encodings
@@ -440,8 +440,8 @@ prefix) or a whole directory, whose contents are the layout. A bucket
 store is written through the spool, the local write-behind copy at
 `/var/tmp/streaming-parquet/<user>/` unless `spool=` says where, or
 `spool=None` for the bucket as the only copy; a directory store is
-written straight into. The Go host's `ParquetOptions.Sink` is the same
-first-copy idea. Severity follows the shape: the first copy failing
+written straight into. The Go host writes straight into its store, a
+directory or a bucket: it has no spool yet. Severity follows the shape: the first copy failing
 means rows are durable nowhere but the ring, and `archive_state()`
 says so (`failing`, the last error, `lost_rows` for rows recycled
 before their flush, the location, the open `file`); the mirror failing
@@ -498,16 +498,23 @@ create_stream(name, schema, store=STORE, spool=DEFAULT_SPOOL, memory=MemoryOptio
     #       ticket at tickets/<name>.json)
     # spool: the local write-behind copy a bucket store writes through;
     #        default /var/tmp/streaming-parquet/<user>/, None for none
-    # MemoryOptions(lookback, maximum, segment_bytes): rows on this core
+    # MemoryOptions(rows, segment_bytes): the rows kept in memory
     # ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, ship_seconds,
     #         catalog_copy_seconds, compression): tuning; None = no files
     #         until a start_parquet
     # publish: False = an internal stream: no ticket, not served to other
     #         processes; this process reads it with connect(name)
-    # Memory, Archive, archive= and Archive(parquet=) are old names that
-    # still work: docs/deprecations.md
 create_playback_stream(name, parquet_path, timestamp_column, latency_s, memory)
-connect(name | ticket, store=STORE, memory=MemoryOptions(...), columns)
+connect(name | ticket, store=STORE, memory=MemoryOptions(...), columns,
+        parquet_store=..., parquet=ParquetOptions(...))
+    # parquet_store: a store of the reader's own; the rows it receives
+    #         are written to <parquet_store>/streams/<name>/ as a
+    #         stream's are, with the writer's run and row numbers. No
+    #         ticket, no catalog, no spool. Not the store the stream is in.
+    # parquet: files from the first row received; None = none until
+    #         a.start_parquet(label, options)
+    # the reader then has start_parquet, stop_parquet, cut,
+    #         archive_state and get_durable_row_number, as a stream has
 list_streams(store=STORE)
 cut(label) / start_parquet(label, options) / stop_parquet()   # the local streams
 streams ; close()
@@ -529,7 +536,7 @@ reading (a stream we write and one we connect to, alike):
                       the archive views follow the ticket; con opened with
                       allow_unsigned_extensions (the parquet_checkpoint extension)
                   memory_state() -> MemoryState
-                  .name .schema .state standing() is_connected() close()
+                  .name .schema .state .reason is_connected() close()
 
 results: ArchiveState(failing, error, lost_rows, location, file, catalog_error)
          MirrorState(failing, error, pending)   MemoryState(rows, rows_unarchived, capacity)
@@ -547,7 +554,7 @@ import pyarrow as pa
 import streaming_parquet as sp
 
 s = sp.create_stream(name, pa.schema([...]), store="s3://my-bucket",
-                     memory=sp.MemoryOptions(lookback=200_000),
+                     memory=sp.MemoryOptions(rows=200_000),
                      parquet=sp.ParquetOptions(checkpoint_seconds=15, ship_seconds=15))
 row = s.get_mutable_row()            # the ring vocabulary
 row.servo.pos = 100                  # struct leaves; strings; lists
@@ -604,11 +611,11 @@ does not exist is a wrong path, and `connect` raises `ValueError` at
 once; the error names the folder. A folder is made the first time a
 writer of a stream under it runs, so in a new store the writer starts
 before its readers. A reader that waits says so: one log line when the wait starts,
-one warning when it has waited 30 seconds, and `standing()` gives the
+one warning when it has waited 30 seconds, and `reason` gives the
 reason at any time. When the writer starts again (a new run in the
 ticket) the reader starts on a fresh ring, since row numbers start
-again at 0. Go has the same rules: `Attach` returns the error, and
-`Reason()` is `standing()`. These rules are in the stream core
+again at 0. Go has the same rules: `Connect` returns the error, and
+`Reason()` is `reason`. These rules are in the stream core
 (`src/core/sp.h`, THE READER), once, for both languages.
 
 **One writer per stream.** A stream takes its writer lock the first time
@@ -639,14 +646,14 @@ itself.
 | | Where the lines go | With nothing set up |
 |---|---|---|
 | Python | the loggers `streaming_parquet`, `parquet_checkpoint` and `arrow_ring` of `logging` | warnings and errors on standard error; no file |
-| Go | the `*slog.Logger` given in `Config.Logger` | warnings and errors on standard error, as text |
+| Go | the `*slog.Logger` given to `streaming.SetLogger` | warnings and errors on standard error, as text |
 | C cores | the host. A core writes nowhere: each line comes back, with its level and the time it was made, in the `Report` of the call that made it (`src/core/report.h`), and the host logs it | — |
 
     import logging
     logging.basicConfig(level=logging.INFO)        # the program's own setup
     sp.log_to_file("telemetry-diag.log")           # or: the library's lines in a file
 
-    tel, err := streaming.Init(streaming.Config{Logger: slog.Default()})
+    err := streaming.SetLogger(slog.Default())      // before the first stream or reader
 
 The levels mean the same in each language. An error is a fault that
 loses or delays data. A warning is a condition someone should look at.
@@ -659,40 +666,42 @@ its duration.
 Python loggers to the file, one line each with the time of day. Before
 2026-11-22 the Python library always wrote `telemetry-diag.log` in the
 working directory and printed its lines on standard error; a program
-that wants that file now calls `log_to_file`. `suppress_console()` and
-`set_verbosity()` are old names (docs/deprecations.md). The DuckDB
+that wants that file now calls `log_to_file`. The DuckDB
 extension writes no log lines: its faults are DuckDB errors.
 
 ## Go host (go/streaming)
 
-The Go host is on the OLD API (Init/Root/Attach) and has none
-of the store, catalog, ticket revision or ownership work; it writes
-versioned checkpoints and reads 8- or 16-byte side data. Bringing it
-up, or replacing it with the C core of V2B, is an open issue. One
-production service writes through it.
+The Go host binds the same C cores as this module, so the ticket,
+the ownership check, the write plan, the store state, a reader's rules
+and the catalog are the same code. What it does not have yet is in the
+repository README ("Not yet the same").
 
-A complete second implementation, wire-compatible with this module
-(same root tickets, same Flight contract) and symmetric by design:
-there is no server role, only the two verbs, and ANY ring can archive
-— an attached process may StartParquet exactly like a creating one,
-because the parquet path consumes a ring and does not care whose.
+It works with this module: the same tickets in the store, the same
+Flight requests, the same files. There is no server role, only the two
+calls, as here.
 
 ```go
-tel, _ := streaming.Init(streaming.Config{Root: "/data/streams"})
-s, _ := tel.CreateStream("press/fieldbus", schema,
+s, _ := streaming.CreateStream("press/fieldbus", schema,
         streaming.StreamOptions{
-            Parquet: &streaming.ParquetOptions{BaseDir: dir,
+            Store: "/data/streams",
+            Parquet: &streaming.ParquetOptions{
                 CheckpointSeconds: 2}})   // nil = no files until a StartParquet
-// The ring holds two row groups: RingRows and ParquetOptions.RowGroupRows
-// default to 245,760 and DuckDB's 122,880; give one and the other
-// follows; a ring under two row groups is refused.
-// Archive on S3 instead: ParquetOptions{Sink: pqc.NewS3Sink(s3client,
-// bucket, prefix), CheckpointSeconds: 2} — chunks are the 5 MiB part
-// minimum, the checkpoint is the durable tail between them.
-// write via s.Ring() (RowBegin/Set*/Commit, wire maps);
-// s.Commit() after your rows: readers see them at once, and the
-// stream's goroutine writes the files. A write fault shows in
-// s.ArchiveState(); s.Durable() is the first row not yet in a file.
+// The files go to the store, at <store>/streams/<name>/. A store is a
+// directory or a whole bucket ("s3://my-bucket", on the standard AWS
+// credential chain); a stream with no store is refused parquet.
+// Memory holds two row groups: MemoryOptions.Rows and
+// ParquetOptions.RowGroupRows default to 245,760 and DuckDB's 122,880;
+// give one and the other follows; memory under two row groups is refused.
+
+x, _ := s.Column("x")
+row, _ := s.MutableRow(0)       // ONE goroutine writes a stream
+row.SetF64(x, 1.0)
+s.Commit()                      // readers see the rows at once; the
+                                // stream's goroutine writes the files
+// s.Append(record) writes the rows of an Arrow record batch and commits.
+// A write fault shows in s.ArchiveState(); s.DurableRowNumber() is the
+// newest row safe in a file, to compare with s.NewestRowNumber() noted
+// after a commit; s.MemoryState() is what memory holds.
 // s.StartParquet("job-19", nil) is a mark: a new file from this row on.
 // Give options there to replace the stream's, or to start files on a
 // stream created with none.
@@ -701,30 +710,30 @@ s, _ := tel.CreateStream("press/fieldbus", schema,
 // StreamOptions{Internal: true} makes a stream no other process finds
 // or reads; s.Publish() and s.Unpublish() change it later.
 
-a, _ := tel.Attach("probe/voltages", streaming.AttachOptions{
-        Parquet: &streaming.ParquetOptions{BaseDir: dir}})
-r, _ := a.WaitRing(5 * time.Second)   // local ring fed by Flight
-a.StartParquet("cal-run")             // symmetric archival
+a, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
+        Store: "/data/streams",
+        Parquet: &streaming.ParquetOptions{},
+        ParquetStore: "/data/copies"})   // a reader's files: a store of its own
+a.WaitConnected(5 * time.Second)      // the columns are known from here
+newest, ok := a.NewestRow()           // newest.F64(column)
+cursor := a.Cursor()                  // cursor.Next(): the rows not yet seen
+table, _ := a.ArrowTable()            // every row in memory, no copy; Release it
+a.StartParquet("cal-run", nil)        // a reader with a ParquetStore writes files too
+
+streaming.Close()                     // every stream and reader of the process
 ```
 
-`ParquetOptions.Sink` is the root the archive lives under (a bucket,
-or nil for a directory at BaseDir); the stream places its files at
-`streams/<name>/` inside it (`Sink.Sub`), and the ticket's archive
-field is that location (`Sink.URI`). A caller that used to pass the
-stream's own prefix as the sink now passes the root.
+`streaming.SetLogger(logger)` and `streaming.SetFlightAddress(":8815")`
+are set before the first stream or reader.
 
-Composes the other two Go hosts: arrow-ring/go (the ring) and
-parquet-checkpoint/go (chunks + checkpoint via the shared C core;
-pqarrow encodes). Roots: file:// and s3://bucket[/prefix], the same
+It is built on the other two Go packages, `ring` and `pqc` (pqarrow
+encodes). Stores: a directory, file:// and s3://bucket[/prefix], the same
 ticket objects the Python module writes (tickets_s3.go, on the
 standard AWS credential chain). Cross-language gate:
 `run_go_streaming_compat.py` (hermetic file root) — Go publisher ->
 Python attach() exact; Python publisher -> Go attach exact, with the
 Go side archiving to a finalized parquet file while attached, read
 back exactly by pyarrow.
-
-Python does not have attached-side archival yet; porting that verb
-onto `Attached` is the symmetry-parity item on the list.
 
 ## Migration charter (binding)
 
@@ -753,7 +762,7 @@ onto `Attached` is the symmetry-parity item on the list.
   tests/duckdb/run_extension_tests.py (S3 with CKPT_TEST_STORE).
 - In production: a machine shop's CNC and probe daemons write
   through this library.
-- Open: the Go host (above); attached-side archival in Python; DuckDB's
+- Open: the Go host (above); DuckDB's
   signing of the extension (a community extension) to end per-platform
   builds and the unsigned flag; V2B (the SQLite catalog; the core asks,
   the host does).
