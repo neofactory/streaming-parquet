@@ -29,11 +29,12 @@ daemon must fail visibly, never publish somewhere surprising.
 """
 
 import getpass
-import json
 import os
 import threading
 
 import parquet_checkpoint
+
+from . import _core
 
 DEFAULT_PUBLIC_STORE = "s3://streaming-parquet"
 
@@ -145,10 +146,21 @@ def stale_after(ticket):
     writer: three of its beats, at least 30 seconds
     (parquet_checkpoint.dead_after). A ticket that does not say gets
     the rule for a writer with no beat."""
-    promised = ticket.get("stale_after")
-    if promised is None:
-        return parquet_checkpoint.dead_after()
-    return float(promised)
+    return _core.ticket_stale_after(ticket, parquet_checkpoint.dead_after())
+
+
+def _text(ticket):
+    """A ticket dict as the bytes the store holds: the stream core
+    writes the text (core/sp.h is the ticket's spec)."""
+    return _core.ticket_text(ticket).encode()
+
+
+def _ticket(raw):
+    """The ticket dict of the bytes the store holds: the stream core
+    reads them. It has every member the core knows, None for one the
+    writer did not say; a member of the wrong kind is refused, by name
+    (_core.TicketError)."""
+    return _core.ticket_from_text(raw)
 
 
 def put_ticket(store, name, ticket):
@@ -170,18 +182,26 @@ def list_streams(store):
     return sorted(_store_for(store).list())
 
 
+def has_folder(store, folder):
+    """True when the store holds anything in the folder: a ticket under
+    tickets/<folder>/ or a file under streams/<folder>/. What a reader
+    asks before it waits for a name in that folder (_core.Reader)."""
+    return _store_for(store).has_folder(folder)
+
+
 class _SinkStore:
     """Tickets as objects in a parquet_checkpoint sink (tests: FakeS3)."""
 
     def __init__(self, sink):
         self._sink = sink.sub("tickets")
+        self._streams = sink.sub("streams")
 
     def put(self, name, ticket):
-        self._sink.put(name + ".json", json.dumps(ticket).encode())
+        self._sink.put(name + ".json", _text(ticket))
 
     def get(self, name):
         try:
-            return json.loads(self._sink.get(name + ".json"))
+            return _ticket(self._sink.get(name + ".json"))
         except Exception:
             return None
 
@@ -194,6 +214,10 @@ class _SinkStore:
     def list(self):
         return [n[:-len(".json")] for n in self._sink.list("") if n.endswith(".json")]
 
+    def has_folder(self, folder):
+        return bool(self._sink.list(folder + "/")
+                    or self._streams.list(folder + "/"))
+
 
 # ---- backends ---------------------------------------------------------
 
@@ -203,6 +227,7 @@ class _FileStore:
 
     def __init__(self, base):
         self._base = os.path.join(base, "tickets")
+        self._streams = os.path.join(base, "streams")
 
     def _path(self, name):
         return os.path.join(self._base, name + ".json")
@@ -211,14 +236,14 @@ class _FileStore:
         path = self._path(name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(ticket, f)
+        with open(tmp, "wb") as f:
+            f.write(_text(ticket))
         os.replace(tmp, path)
 
     def get(self, name):
         try:
-            with open(self._path(name)) as f:
-                return json.load(f)
+            with open(self._path(name), "rb") as f:
+                return _ticket(f.read())
         except FileNotFoundError:
             return None
 
@@ -227,6 +252,10 @@ class _FileStore:
             os.remove(self._path(name))
         except FileNotFoundError:
             pass
+
+    def has_folder(self, folder):
+        return (os.path.isdir(os.path.join(self._base, folder))
+                or os.path.isdir(os.path.join(self._streams, folder)))
 
     def list(self):
         names = []
@@ -263,7 +292,7 @@ class _S3Store:
     def put(self, name, ticket):
         key = self._key(name)
         self._timed("put", key, lambda: self._s3.put_object(
-            Bucket=self._bucket, Key=key, Body=json.dumps(ticket).encode(),
+            Bucket=self._bucket, Key=key, Body=_text(ticket),
             ContentType="application/json"))
 
     def get(self, name):
@@ -275,12 +304,23 @@ class _S3Store:
             if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
                 return None
             raise
-        return json.loads(obj["Body"].read())
+        return _ticket(obj["Body"].read())
 
     def delete(self, name):
         key = self._key(name)
         self._timed("delete", key, lambda: self._s3.delete_object(
             Bucket=self._bucket, Key=key))
+
+    def has_folder(self, folder):
+        # one key is enough: at most two small list requests
+        base = self._prefix[:-len("tickets/")]
+        for prefix in (self._prefix + folder + "/",
+                       base + "streams/" + folder + "/"):
+            got = self._timed("list", prefix, lambda: self._s3.list_objects_v2(
+                Bucket=self._bucket, Prefix=prefix, MaxKeys=1))
+            if got.get("KeyCount", 0):
+                return True
+        return False
 
     def list(self):
         return [key[len(self._prefix):-len(".json")]
