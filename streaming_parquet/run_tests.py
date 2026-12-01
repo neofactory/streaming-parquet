@@ -1543,7 +1543,7 @@ def _():
 
 def _catalog_rows(folder, sql="SELECT count(*), min(n), max(n) FROM b.data"):
     c = duckdb.connect()
-    c.execute(f"ATTACH 'ducklake:{os.path.join(folder, 'catalog.ducklake')}' "
+    c.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(folder, 'catalog.sqlite')}' "
               f"AS b (READ_ONLY)")
     try:
         return c.execute(sql).fetchall()
@@ -1601,7 +1601,7 @@ def _():
         _catalog_writer_run(root, flat, [[pa.array(range(0, 10))],
                                          [pa.array(range(10, 25))]])
         d = os.path.join(root, "streams", "v2test", "cat")
-        os.remove(os.path.join(d, "catalog.ducklake"))
+        os.remove(os.path.join(d, "catalog.sqlite"))
         s = sp.create_stream("v2test/cat", flat, store=root,
                                     memory=MemoryOptions(lookback=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
@@ -1653,7 +1653,7 @@ def _():
             s.append(pa.record_batch([pa.array(range(10))], schema=flat))
             s.cut()
             wait_for(lambda: s._parquet.catalog.files == 1, what="first file")
-            pub = os.path.join(d, "catalog.ducklake")
+            pub = os.path.join(d, "catalog.sqlite")
             shutil.copyfile(pub, pub + ".x")
             time.sleep(0.01)
             os.replace(pub + ".x", pub)         # someone else's upload: a new ETag
@@ -1671,7 +1671,7 @@ def _():
 def _():
     import re
     flat = pa.schema([("n", pa.int64())])
-    copy_name = re.compile(r"^catalog\.\d{8}-\d{6}\.ducklake$")
+    copy_name = re.compile(r"^catalog\.\d{8}-\d{6}\.sqlite$")
     with tempfile.TemporaryDirectory() as root:
         d = os.path.join(root, "streams", "v2test", "copy")
         def copies():
@@ -1697,7 +1697,7 @@ def _():
         finally:
             s.close()
         c = duckdb.connect()
-        c.execute(f"ATTACH 'ducklake:{os.path.join(d, copies()[-1])}' AS b (READ_ONLY)")
+        c.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(d, copies()[-1])}' AS b (READ_ONLY)")
         assert c.sql("SELECT count(*) FROM b.data").fetchall()[0] == (20,)
     with tempfile.TemporaryDirectory() as root:
         _catalog_writer_run(root, flat, [[pa.array([1])]], name="v2test/nocopy")
@@ -1720,9 +1720,9 @@ def _slow_catalog(seconds_per_file):
     from streaming_parquet import _catalog
     orig = _catalog.Catalog._register
 
-    def slow(self, con, path):
+    def slow(self, cat, path):
         time.sleep(seconds_per_file)
-        return orig(self, con, path)
+        return orig(self, cat, path)
     _catalog.Catalog._register = slow
 
     def undo():
@@ -1745,8 +1745,7 @@ def _():
             undo()
         d = os.path.join(root, "streams", "v2test", "cstop")
         os.remove(os.path.join(d, _catalog.CATALOG))    # as if never published
-        work = os.path.join(root, "work.ducklake")
-        cat = _catalog.Catalog("v2test/cstop", d + "/", work, 1.0, None)
+        cat = _catalog.Catalog("v2test/cstop", d + "/", 1.0, None)
         undo = _slow_catalog(0.1)                       # 20 files: about 2 s
         try:
             cat.poke()
@@ -1763,56 +1762,53 @@ def _():
         assert not os.path.exists(os.path.join(d, _catalog.CATALOG)), \
             "a stopped pass published"
         # the next start: a fresh catalog reconciles all 20
-        cat2 = _catalog.Catalog("v2test/cstop", d + "/", work, 1.0, None)
+        cat2 = _catalog.Catalog("v2test/cstop", d + "/", 1.0, None)
         cat2.poke()
         assert cat2.wait(30.0) and cat2.error is None, cat2.error
         c = _duckdb.connect()
-        c.execute(f"ATTACH 'ducklake:{os.path.join(d, _catalog.CATALOG)}' "
+        c.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(d, _catalog.CATALOG)}' "
                   f"AS b (READ_ONLY)")
         assert c.sql("SELECT count(*) FROM b.data").fetchall()[0] == (20,)
 
 
-def _block_size(path):
-    c = duckdb.connect()
-    try:
-        c.execute(f"ATTACH '{path}' AS f (READ_ONLY)")
-        return c.execute("SELECT block_size FROM pragma_database_size() "
-                         "WHERE database_name = 'f'").fetchone()[0]
-    finally:
-        c.close()
-
-
-@test("catalog: the catalog has 16 KB blocks; one published with 256 KB "
-      "blocks is copied into them once and published")
+@test("catalog: a SQLite file DuckDB attaches as DuckLake 1.0; the writer "
+      "leaves no other file; a folder with a catalog of the earlier kind "
+      "gets a new one from its files, and the earlier one stays as it is")
 def _():
+    import sqlite3
     from streaming_parquet import _catalog
     flat = pa.schema([("n", pa.int64())])
     with tempfile.TemporaryDirectory() as root:
         _catalog_writer_run(root, flat, [[pa.array(range(0, 10))],
                                          [pa.array(range(10, 25))]],
-                            name="v2test/blocks")
-        d = os.path.join(root, "streams", "v2test", "blocks")
+                            name="v2test/lite", )
+        d = os.path.join(root, "streams", "v2test", "lite")
         pub = os.path.join(d, _catalog.CATALOG)
-        assert _block_size(pub) == 16384, _block_size(pub)
-        # as a writer before 2026-11-03 published it: DuckDB's default blocks
-        old = os.path.join(root, "old.ducklake")
-        c = duckdb.connect()
-        c.execute(f"ATTACH '{pub}' AS a (READ_ONLY)")
-        c.execute(f"ATTACH '{old}' AS b (BLOCK_SIZE 262144)")
-        c.execute("COPY FROM DATABASE a TO b")
-        c.close()
-        os.replace(old, pub)
-        assert _block_size(pub) == 262144
-        work = os.path.join(root, "work.ducklake")
-        cat = _catalog.Catalog("v2test/blocks", d + "/", work, 1.0, None)
+        db = sqlite3.connect(pub)
+        assert db.execute("select value from ducklake_metadata where key = "
+                          "'version'").fetchall() == [("1.0",)]
+        runs = db.execute("select run, first_row from sp_file order by "
+                          "first_row").fetchall()
+        db.close()
+        assert [r[1] for r in runs] == [0, 10], runs
+        assert runs[0][0] and runs[0][0] == runs[1][0], runs
+        assert sorted(n for n in os.listdir(d) if n.startswith("catalog")
+                      and "." + n.split(".")[1] != ".sqlite"
+                      and not n.endswith(".sqlite")) == [], os.listdir(d)
+        # as a writer of the earlier library left the folder
+        os.remove(pub)
+        old = os.path.join(d, "catalog.ducklake")
+        with open(old, "wb") as f:
+            f.write(b"an earlier catalog")
+        cat = _catalog.Catalog("v2test/lite", d + "/", 1.0, None)
         cat.poke()
         assert cat.wait(10.0) and cat.error is None, cat.error
-        assert _block_size(pub) == 16384, _block_size(pub)
         assert cat.files == 2, cat.files
         assert _catalog_rows(d) == [(25, 0, 24)]
-        # copied once: the next writer's pass leaves it alone
+        assert open(old, "rb").read() == b"an earlier catalog"
+        # a second writer's pass with nothing new publishes nothing
         etag = cat.etag
-        cat2 = _catalog.Catalog("v2test/blocks", d + "/", work, 1.0, None)
+        cat2 = _catalog.Catalog("v2test/lite", d + "/", 1.0, None)
         cat2.poke()
         assert cat2.wait(10.0) and cat2.error is None, cat2.error
         assert cat2.etag == etag, (cat2.etag, etag)
@@ -1829,8 +1825,7 @@ def _():
                                 name=name)
             d = os.path.join(root, "streams", *name.split("/"))
             os.remove(os.path.join(d, _catalog.CATALOG))
-            cats.append(_catalog.Catalog(name, d + "/", os.path.join(
-                root, name.replace("/", "-") + ".ducklake"), 1.0, None))
+            cats.append(_catalog.Catalog(name, d + "/", 1.0, None))
         undo = _slow_catalog(0.3)                       # 5 files: 1.5 s a pass
         try:
             t0 = time.monotonic()
@@ -2096,7 +2091,7 @@ def _():
                 what="its checkpoints deleted")
             assert ticket()["catalog_etag"] is not None
             c = duckdb.connect()
-            c.execute(f"ATTACH 'ducklake:{os.path.join(d, _catalog.CATALOG)}' "
+            c.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(d, _catalog.CATALOG)}' "
                       f"AS b (READ_ONLY)")
             assert c.sql("SELECT count(*) FROM b.data").fetchall()[0] == (20,)
         finally:
@@ -2129,7 +2124,7 @@ def _():
             wait_for(lambda: not parquet_checkpoint.ckpt_versions(
                 sink, "20260101-000000.parquet"), what="the kept checkpoints cleared")
             c = duckdb.connect()
-            c.execute(f"ATTACH 'ducklake:{os.path.join(d, _catalog.CATALOG)}' "
+            c.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(d, _catalog.CATALOG)}' "
                       f"AS b (READ_ONLY)")
             assert c.sql("SELECT count(*) FROM b.data").fetchall()[0] == (7,)
         finally:
@@ -2196,7 +2191,13 @@ print("\n--- views and the ring ---")
 @test("the seam: the oldest row boundary the store has that is above the "
       "ring's oldest quarter")
 def _():
-    from streaming_parquet._views import choose_seam, _ticket_files
+    from streaming_parquet import _core
+
+    def choose_seam(stored_row, files, window):
+        return _core.view_seam(
+            {"stored_row": stored_row,
+             "files": [dict(f, checkpoint=f"d/{k}.parquet.000001.ckpt")
+                       for k, f in enumerate(files)]}, window)
     one = [{"first_row": 500, "final_rows": 250, "rows": 480}]
     full = (600, 999, 400)               # a full ring: rows 600 to 999
     # above the oldest quarter: row 700 and up
@@ -2221,11 +2222,10 @@ def _():
     # unfinished file comes from the ring, nothing of it from the store
     young = [{"first_row": 0, "final_rows": 0, "rows": 90}]
     assert choose_seam(90, young, (0, 100, 400)) == (-1, True, None)
-    # a ticket from a writer before `files`: paths alone, stored_row only
-    old = _ticket_files({"unfinished": ["d/x.parquet.000003.ckpt"]})
-    assert old == [{"checkpoint": "d/x.parquet.000003.ckpt",
-                    "first_row": None, "final_rows": None, "rows": None}]
+    # a file whose place on the row numbers is not known: stored_row only
+    old = [{"first_row": None, "final_rows": None, "rows": None}]
     assert choose_seam(990, old, full) == (990, True, None)
+    assert _core.view_seam(None, full) == (-1, False, 'short'), "no ticket"
 
 
 @test("the ticket says where each unfinished file is: its first row, the "
@@ -2378,14 +2378,248 @@ def _():
             v = s.duckdb_all(con)
             wait_for(lambda: v.seam == 599,
                      what="the seam at the end of the third row group")
-            with v._lock:
-                v._note_ring('short', 10)
-                assert "too short for the store's lag" in v.ring_note, v.ring_note
-                assert "MemoryOptions(lookback=" in v.ring_note, v.ring_note
-            wait_for(lambda: v.ring_note is None, what="the note cleared")
+            assert v.ring_note is None, v.ring_note
             v.close()
         finally:
             s.close()
+    # the rule, with a ring that begins 190 rows after the store ends
+    from streaming_parquet import _core
+    rules = _core.View("sp_x", "v2test/ringshort", "__mem", "__empty")
+    t = {"name": "v2test/ringshort", "run": "r1", "revision": 3,
+         "ts": 1000.0, "stale_after": 45.0, "stored_row": 10, "files": []}
+
+    def look(window):
+        rules.plan(t, [], "r1", window, 1001.0, 5.0, 30.0, 600.0)
+        return rules.messages()
+    said = look((200, 599, 400))
+    assert "too short for the store's lag of 589 rows" in rules.ring_note, rules.ring_note
+    assert "MemoryOptions(lookback=786)" in rules.ring_note, rules.ring_note
+    assert [lv for lv, _ in said] == [_core.LOG_WARNING] and \
+        said[0][1] == f"[v2test/ringshort] view sp_x: {rules.ring_note}", said
+    assert look((200, 599, 400)) == [], "said once"
+    said = look((0, 20, 400))
+    assert rules.ring_note is None and [lv for lv, _ in said] == [_core.LOG_INFO] \
+        and "the ring is in use again" in said[0][1], said
+
+
+@test("row_ids=True: sp_run_start_time and sp_run_row_number name every "
+      "row once, across two runs, finished files, the unfinished file and "
+      "memory; the same from the writer and a reader, in all three views; "
+      "off by default")
+def _():
+    from datetime import datetime, timezone
+    flat = pa.schema([("n", pa.int64())])
+
+    def started(run):
+        return datetime.strptime(run, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=timezone.utc)
+    with tempfile.TemporaryDirectory() as root:
+        # run 1: three finished files; n = the row number
+        s = _catalog_writer_run(root, flat, [[pa.array(range(k * 10, k * 10 + 10))]
+                                             for k in range(3)], name="v2test/rid")
+        run1 = s._run
+        # run 2: two finished files, then rows in the unfinished file
+        # and in memory; n = 1000 + the row number
+        s = sp.create_stream("v2test/rid", flat, store=root,
+                             memory=MemoryOptions(lookback=500),
+                             parquet=ParquetOptions(checkpoint_seconds=0.05))
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        views = []
+        try:
+            run2 = s._run
+            assert run1 != run2
+            for k in range(2):
+                s.append(pa.record_batch(
+                    [pa.array(range(1000 + k * 10, 1010 + k * 10))], schema=flat))
+                s.cut()
+            wait_for(lambda: s._parquet.catalog.files == 5, what="5 files listed")
+            for k in range(3):
+                s.append(pa.record_batch(
+                    [pa.array(range(1020 + k * 5, 1025 + k * 5))], schema=flat))
+                time.sleep(0.2)
+            a = sp.connect("v2test/rid", store=root,
+                           memory=MemoryOptions(lookback=500))
+            wait_for(lambda: a.state == "streaming" and a.newest_row() is not None
+                     and a.newest_row().n == 1034, what="the reader has every row")
+
+            def check(view, rows, runs):
+                got = con.sql(
+                    f"SELECT sp_run_start_time, count(*), "
+                    f"count(DISTINCT sp_run_row_number), min(sp_run_row_number), "
+                    f"max(sp_run_row_number), min(n - sp_run_row_number), "
+                    f"max(n - sp_run_row_number) FROM {view.name} "
+                    f"GROUP BY 1 ORDER BY 1").fetchall()
+                assert got == [(started(r), c, c, lo, lo + c - 1, off, off)
+                               for r, c, lo, off in runs], (view.name, got)
+                types = dict((r[0], r[1]) for r in con.sql(
+                    f"DESCRIBE SELECT * FROM {view.name}").fetchall())
+                assert types["sp_run_start_time"] == "TIMESTAMP WITH TIME ZONE", types
+                assert types["sp_run_row_number"] == "BIGINT", types
+                assert list(types)[0] == "n" and len(types) == 3, types
+                assert con.sql(f"SELECT count(*) FROM {view.name}").fetchall() \
+                    == [(rows,)]
+
+            for who, tag in ((s, "w"), (a, "r")):
+                both = [(run1, 30, 0, 0), (run2, 35, 0, 1000)]
+                v = who.duckdb_all(con, name=f"all_{tag}", row_ids=True)
+                views.append(v)
+                wait_for(lambda: con.sql(f"SELECT count(*) FROM all_{tag}"
+                                         ).fetchall() == [(65,)],
+                         what="every row in the view")
+                check(v, 65, both)
+                v = who.duckdb_archive(con, name=f"arch_{tag}", row_ids=True)
+                views.append(v)
+                wait_for(lambda: con.sql(f"SELECT count(*) FROM arch_{tag}"
+                                         ).fetchall() == [(65,)],
+                         what="every row in the store")
+                check(v, 65, both)
+                v = who.duckdb_live(con, name=f"live_{tag}", row_ids=True)
+                views.append(v)
+                check(v, 35, [(run2, 35, 0, 1000)])
+            # one row, by its id
+            assert con.sql(
+                "SELECT n FROM all_r WHERE sp_run_row_number = 7 ORDER BY "
+                "sp_run_start_time").fetchall() == [(7,), (1007,)]
+            # off by default: the stream's columns alone
+            for make in (a.duckdb_all, a.duckdb_archive, a.duckdb_live):
+                v = make(con, name="plain")
+                try:
+                    assert [r[0] for r in con.sql(
+                        "DESCRIBE SELECT * FROM plain").fetchall()] == ["n"]
+                finally:
+                    v.close()
+        finally:
+            for v in views:
+                v.close()
+            try:
+                a.close()
+            except NameError:
+                pass
+            con.close()
+            s.close()
+
+
+@test("a view never reads a finished file's rows twice: the ticket "
+      "names a catalog version only together with dropping the files "
+      "that version lists")
+def _():
+    import json as _json
+    flat = pa.schema([("n", pa.int64())])
+    with tempfile.TemporaryDirectory() as root:
+        s = sp.create_stream("v2test/twice", flat, store=root,
+                             memory=MemoryOptions(lookback=500),
+                             parquet=ParquetOptions(checkpoint_seconds=0.05))
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        a = w = r = None
+        try:
+            s.append(pa.record_batch([pa.array(range(10))], schema=flat))
+            s.cut()
+            cat = s._parquet.catalog
+            wait_for(lambda: cat.files == 1, what="the first file listed")
+            a = sp.connect("v2test/twice", store=root,
+                           memory=MemoryOptions(lookback=500))
+            w = s.duckdb_all(con, name="tw_w")
+            r = a.duckdb_archive(con, name="tw_r")
+            # hold the moment after the catalog is published and before
+            # the writer hears of it
+            real, held = cat.on_listed, []
+
+            def slow(names):
+                held.append(cat.etag)
+                time.sleep(1.0)
+                return real(names)
+            cat.on_listed = slow
+            s.append(pa.record_batch([pa.array(range(10, 30))], schema=flat))
+            s.cut()
+            tpath = os.path.join(root, "tickets", "v2test", "twice.json")
+            wait_for(lambda: held, what="the second catalog published")
+            t = _json.load(open(tpath))
+            assert t["files"] and t["catalog_etag"] != held[0], \
+                "the ticket names the new catalog and still lists its file"
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 1.5:
+                for name in ("tw_w", "tw_r"):
+                    n, distinct = con.sql(f"SELECT count(*), count(DISTINCT n) "
+                                          f"FROM {name}").fetchall()[0]
+                    assert n == distinct, f"{name}: {n} rows, {distinct} distinct"
+                time.sleep(0.02)
+            wait_for(lambda: not _json.load(open(tpath))["files"]
+                     and _json.load(open(tpath))["catalog_etag"] == cat.etag,
+                     what="the ticket names the new catalog without the file")
+            for name in ("tw_w", "tw_r"):
+                wait_for(lambda: con.sql(f"SELECT count(*), count(DISTINCT n) FROM "
+                                         f"{name}").fetchall() == [(30, 30)],
+                         what=f"{name} has every row once")
+        finally:
+            for v in (w, r):
+                if v is not None:
+                    v.close()
+            if a is not None:
+                a.close()
+            con.close()
+            s.close()
+
+
+@test("view.close() returns at once and ends the view's thread, also "
+      "when the stream has no live writer and the view's next look is "
+      "15 seconds away")
+def _():
+    flat = pa.schema([("n", pa.int64())])
+    with tempfile.TemporaryDirectory() as root:
+        _catalog_writer_run(root, flat, [[pa.array(range(10))]],
+                            name="v2test/vclose")
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        a = sp.connect("v2test/vclose", store=root)
+        view = a.duckdb_archive(con)
+        try:
+            assert con.sql(f"SELECT count(*) FROM {view.name}").fetchall() == [(10,)]
+            time.sleep(0.3)             # the thread is in its wait
+            t0 = time.monotonic()
+        finally:
+            view.close()
+        took = time.monotonic() - t0
+        a.close()
+        con.close()
+        assert took < 1.0, f"view.close() took {took:.1f} s"
+        assert not view._thread.is_alive(), "the view's thread is still alive"
+
+
+@test("a view lives until view.close(): after its stream closes it still "
+      "answers every row, and its thread waits")
+def _():
+    flat = pa.schema([F('n', pa.int64(), nullable=False)])
+    with tempfile.TemporaryDirectory() as tmp:
+        s = sp.create_stream("v2test/outlive", flat, store=tmp,
+                             memory=MemoryOptions(lookback=400),
+                             parquet=ParquetOptions(checkpoint_seconds=0.05,
+                                             row_group_rows=200))
+        con = view_con()
+        views = []
+        try:
+            for k in range(0, 450, 10):
+                s.append(pa.record_batch([pa.array(range(k, k + 10))],
+                                         schema=flat))
+                time.sleep(0.01)
+            views = [s.duckdb_all(con), s.duckdb_archive(con), s.duckdb_live(con)]
+        finally:
+            s.close()
+        try:
+            cpu = time.process_time()
+            time.sleep(1.5)
+            cpu = time.process_time() - cpu
+            for v in views:
+                n = con.sql(f"SELECT count(*), count(DISTINCT n) FROM {v.name}").fetchall()[0]
+                # memory alone holds the ring's 400 rows
+                want = 400 if v is views[2] else 450
+                assert n == (want, want), (v.name, n)
+            assert cpu < 0.5, f"{cpu:.2f} s of CPU in 1.5 s after the close"
+            assert views[0].error is None and views[1].error is None
+        finally:
+            for v in views:
+                v.close()
+        names = {r[0] for r in con.sql("SELECT view_name FROM duckdb_views() "
+                                       "WHERE NOT internal").fetchall()}
+        assert not names & {v.name for v in views[:2]}, names
 
 
 @test("a file is cut when its row groups reach FILE_CUT_BYTES: the next "
@@ -2817,6 +3051,144 @@ def _():
     want = {old: (new, _deprecations.DEPRECATED_ON, _deprecations.REMOVED_AFTER)
             for old, new in _deprecations.OLD_NAMES.items()}
     assert rows == want, (rows, want)
+
+
+print("\n--- the stream core, side by side ---")
+
+@test("the ticket in the store is the core's text, with every member")
+def _():
+    from streaming_parquet import _core
+    with tempfile.TemporaryDirectory() as tmp:
+        s = sp.create_stream("v2test/coretk", SCHEMA, store=tmp,
+                             memory=MemoryOptions(lookback=500),
+                             parquet=ParquetOptions(checkpoint_seconds=0.1))
+        fill(s, 10)
+        path = os.path.join(tmp, "tickets", "v2test", "coretk.json")
+        wait_for(lambda: os.path.exists(path) and
+                 sp._tickets.get_ticket(tmp, "v2test/coretk")["files"],
+                 what="a ticket that names the unfinished file")
+        text = open(path).read()
+        t = _core.ticket_from_text(text)
+        assert _core.ticket_text(t) == text
+        assert set(t) == set(_core.TICKET_FIELDS) - {"archive"} | {"files", "unfinished"}, sorted(t)
+        assert t["unfinished"] == [f["checkpoint"] for f in t["files"]]
+
+
+@test("the core refuses a ticket with a member of the wrong kind, naming it")
+def _():
+    from streaming_parquet import _core
+    for text, reason in (('{"port": "8815"}', "port is not a number"),
+                         ('{"name": 5}', "name is not text"),
+                         ('[1]', "not a JSON object"),
+                         ('{"files": [{"rows": 1}]}', "no checkpoint")):
+        try:
+            _core.ticket_from_text(text)
+        except _core.TicketError as e:
+            assert reason in str(e), (text, e)
+        else:
+            raise AssertionError(f"{text} was read")
+    old = _core.ticket_from_text('{"name": "a", "host": "h", "port": 1, '
+                                 '"ts": 5.0, "archive": "s3://b/x", "new": [1]}')
+    assert old["archive"] == "s3://b/x" and old["run"] is None
+    assert _core.ticket_is_stale(old, 35.0, 30.0)
+    assert not _core.ticket_is_stale(old, 34.9, 30.0)
+
+
+print("\n--- the reader's rules (core/sp.h: THE READER) ---")
+
+
+class _Lines:
+    """The log lines of the library while the block runs."""
+
+    def __enter__(self):
+        import logging
+        self.lines = []
+        outer = self
+
+        class H(logging.Handler):
+            def emit(self, record):
+                outer.lines.append((record.levelname, record.getMessage()))
+        self._h = H()
+        logging.getLogger("telemetry.diag").addHandler(self._h)
+        return self.lines
+
+    def __exit__(self, *exc):
+        import logging
+        logging.getLogger("telemetry.diag").removeHandler(self._h)
+
+
+@test("connect: a name whose folder does not exist is an error at once")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        t0 = time.monotonic()
+        try:
+            sp.connect("no/such/place", store=tmp)
+        except ValueError as e:
+            assert "connect('no/such/place'): the folder no/such does not exist in the store " in str(e), e
+            assert "made the first time a writer of a stream under no/such runs" in str(e), e
+            assert "the folder no/such" in str(e) and "check the path" in str(e), e
+        else:
+            raise AssertionError("connect waited for a name in no folder")
+        assert time.monotonic() - t0 < 1.0
+        # a name with no folder is in the store itself: it waits
+        a = sp.connect("alone", store=tmp)
+        assert a.state == "no-ticket", a.state
+        a.close()
+
+
+@test("connect: a name in a folder that exists waits, and says so once")
+def _():
+    flat = pa.schema([F('n', pa.int64(), nullable=False)])
+    with tempfile.TemporaryDirectory() as tmp:
+        s = sp.create_stream("rd/shop/one", flat, store=tmp)
+        try:
+            with _Lines() as lines:
+                # the folder rd/shop has a ticket: a wrong last part waits
+                a = sp.connect("rd/shop/two", store=tmp + "/")      # another store text: not the local path
+                assert a.state == "no-ticket", a.state
+                assert "no ticket for rd/shop/two" in a.standing()[0], a.standing()
+                time.sleep(2.3)                                     # two more polls
+                said = [m for _lvl, m in lines if "rd/shop/two" in m]
+                assert len(said) == 1 and said[0].endswith("no writer is up: waiting for a writer"), said
+                a.close()
+        finally:
+            s.close()
+        # the folder has files and no ticket now: still waits
+        os.makedirs(os.path.join(tmp, "streams", "rd", "old", "x"))
+        a = sp.connect("rd/old/y", store=tmp)
+        assert a.state == "no-ticket"
+        a.close()
+
+
+@test("connect: a waiting reader finds a stream this process creates later, and waits again when it closes")
+def _():
+    flat = pa.schema([F('n', pa.int64(), nullable=False)])
+    with tempfile.TemporaryDirectory() as tmp:
+        other = sp.create_stream("rd/late/other", flat, publish=False)    # the folder exists in this process alone
+        a = sp.connect("rd/late/s", store=tmp)
+        assert a.state == "no-ticket", a.state
+        s = sp.create_stream("rd/late/s", flat, store=tmp, publish=False) # internal: no ticket, no Flight
+        s.append(pa.record_batch([pa.array(range(10))], schema=flat))
+        s.commit()
+        wait_for(lambda: a.state == "streaming", what="the reader finds the local stream")
+        assert a.standing() == []
+        assert a.arrow_table().num_rows == 10
+        cur = a.cursor()
+        s.append(pa.record_batch([pa.array(range(10, 15))], schema=flat))
+        s.commit()
+        assert [r.n for r in cur] == [10, 11, 12, 13, 14]
+        s.close()
+        wait_for(lambda: a.state == "no-ticket", what="the reader waits again")
+        # a new stream of the name: found again, a fresh ring
+        s = sp.create_stream("rd/late/s", flat, store=tmp, publish=False)
+        s.append(pa.record_batch([pa.array(range(3))], schema=flat))
+        s.commit()
+        wait_for(lambda: a.state == "streaming" and a.arrow_table().num_rows == 3,
+                 what="the reader finds the new local stream")
+        a.close()
+        assert s.arrow_table().num_rows == 3            # the reader's close leaves the writer's ring
+        s.close()
+        other.close()
 
 
 # ---------------------------------------------------------------------------

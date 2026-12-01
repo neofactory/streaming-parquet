@@ -104,8 +104,8 @@ One margin for each hazard:
 
 | What it guards | Margin | Where |
 |---|---|---|
-| A reader and the ring | A quarter of the ring | `_views.RING_MARGIN_SHARE` |
-| A reader and the store | 10 minutes: the store keeps an object that long after the list stops naming it, and a view looks again every 5 | `parquet_checkpoint.SUPERSEDED_KEEP_S`, `_views.REPOINT_SHARE` |
+| A reader and the ring | A quarter of the ring | `SP_VIEW_RING_MARGIN_SHARE` (core/sp.h) |
+| A reader and the store | 10 minutes: the store keeps an object that long after the list stops naming it, and a view looks again every 5 | `parquet_checkpoint.SUPERSEDED_KEEP_S`, `SP_VIEW_REPOINT_SHARE` (core/sp.h) |
 | A dead writer | Three beats, at least 30 seconds | `pqc_dead_after` in the C core (`parquet_checkpoint.dead_after`, Go `pqc.DeadAfter`) |
 
 A beat is the longest time between two writes of the writer's ticket
@@ -226,6 +226,36 @@ extension, so the connection is opened with
 seam, same run only. `duckdb_archive(con)` is the files alone;
 `duckdb_live(con)` is memory alone.
 
+**Row ids.** `row_ids=True` on any of the three calls adds two
+columns that together name a row of the stream for good:
+
+| Column | Type | What it is |
+|---|---|---|
+| `sp_run_start_time` | `TIMESTAMPTZ` | when the writer that wrote the row started (the ticket's `run`) |
+| `sp_run_row_number` | `BIGINT` | the row's number in that run, from 0 |
+
+    view = a.duckdb_all(con, row_ids=True)
+    con.sql(f"select * from {view.name} "
+            f"where sp_run_start_time = ? and sp_run_row_number = ?", params=[t, n])
+
+Row numbers start again at 0 with each run, so one number alone does
+not name a row. A finished file's rows get the two values from the
+catalog (its table `sp_file`: each file's run and first row), an
+unfinished file's rows from the file itself, memory's rows from the
+ring. Rows of a file that does not record its run (written by a library
+from before files did) read as null in both. The default is off, and a
+view without row ids has the stream's columns alone. A filter on
+`sp_run_row_number` opens every finished file; a filter on a column of
+the stream opens only the files that can hold it, as without row ids.
+
+**How long a view lives.** Until `view.close()`, or the end of the
+process. Closing the stream or the reader it was made from does not
+close it: the view goes on answering from what is there (the store's
+files; for `duckdb_live`, the rows the ring held), and with no live
+writer it looks at the store every 15 seconds. The rules of the view
+(the seam, the versions its text names, the text, when it looks again)
+are in the stream core (`core/sp.h`, THE VIEW).
+
 **The seam.** To the extent that rows are in the ring, the view uses
 them. The seam is the oldest row boundary the store has that is above
 the ring's oldest quarter; the boundaries are the start of each
@@ -276,8 +306,8 @@ stream's name as the path inside:
   streams/<name>/<stamp>[-<label>].parquet          finished files
   streams/<name>/<stamp>[-<label>].parquet.<v>.ckpt checkpoint versions (each kept 10 minutes once superseded)
   streams/<name>/<stamp>[-<label>].parquet.chunks/  chunks while open
-  streams/<name>/catalog.ducklake                   the catalog of finished files
-  streams/<name>/catalog.<YYYYMMDD-HHMMSS>.ducklake dated copies
+  streams/<name>/catalog.sqlite                     the catalog of finished files
+  streams/<name>/catalog.<YYYYMMDD-HHMMSS>.sqlite   dated copies
 ```
 
 A name may carry a hierarchy (`plant/line-1/probe/voltages`),
@@ -335,7 +365,7 @@ chain applies; the public bucket needs none.
 |---|---|---|
 | `connect()` + `duckdb_all` on the publisher's network | the store + Flight | the catalog, the unfinished files, memory: every row, the live edge in its own ring |
 | `connect()` + `duckdb_archive` anywhere | the store, read-only credentials | every row the store holds, current within a beat |
-| plain DuckDB | the store | finished files, through `ATTACH 'ducklake:<store>/streams/<name>/catalog.ducklake'` |
+| plain DuckDB | the store | finished files, through `ATTACH 'ducklake:sqlite:<store>/streams/<name>/catalog.sqlite'` |
 | `live_table()` on the writer's machine | local disk | everything up to the local checkpoint |
 | any parquet tool | the store | finished files |
 
@@ -345,25 +375,30 @@ reader lists the store.
 
 ## The catalog
 
-One DuckLake catalog per stream, `streams/<name>/catalog.ducklake`, a
-DuckDB database with one table, `data`, listing the stream's finished
+One DuckLake 1.0 catalog per stream, `streams/<name>/catalog.sqlite`, a
+SQLite database with one table, `data`, listing the stream's finished
 files by full path with each file's row count and each column's minimum
-and maximum, so DuckDB reads only the files a query needs. The writer
-keeps a working copy on local disk, registers each finished file (on
-a thread of the stream's own, never the worker pool; streams' passes
-run at the same time) and uploads the whole file conditioned on the
-ETag it last saw. The working copy has 16 KB blocks, DuckDB's
-smallest: the catalog is a fraction of a MB where DuckDB's default
-256 KB blocks made it several MB; a catalog published with other
-blocks is copied into 16 KB blocks once and published. Every pass reconciles
-against the files in the store, so a crash, a leftover or files from
-before the catalog all come out the same way. A long pass reports its
-progress; a stream's close stops it between two files. Dated copies,
-`catalog.<YYYYMMDD-HHMMSS>.ducklake`, are made at
-`ParquetOptions(catalog_copy_seconds)` (a day) only when the catalog changed.
-DuckDB reads the store with boto3's credentials (an assumed role
-included). The files are the source of truth; the catalog can be
-rebuilt from their footers.
+and maximum, so DuckDB reads only the files a query needs. The C core
+writes it: the writer needs no DuckDB. A pass (on a thread of the
+stream's own, never the worker pool; streams' passes run at the same
+time) reads the footer of each finished file the catalog lacks and
+uploads the whole catalog conditioned on the ETag it last saw. Every
+pass reconciles against the files in the store, so a crash, a leftover
+or files from before the catalog all come out the same way. A long pass
+reports its progress; a stream's close stops it between two files.
+Dated copies, `catalog.<YYYYMMDD-HHMMSS>.sqlite`, are made at
+`ParquetOptions(catalog_copy_seconds)` (a day) only when the catalog
+changed. A view's DuckDB reads the files with boto3's credentials (an
+assumed role included). The files are the source of truth; the catalog
+can be rebuilt from their footers. A catalog of the earlier kind
+(`catalog.ducklake`, a DuckDB file) is not read and not changed.
+
+The Go writer keeps the same catalog in the same way (`go/streaming/catalog.go`):
+a Python view reads a Go writer's finished files through it, and a
+writer in either language adds to a catalog the other started. Both
+need the system's SQLite library (Ubuntu: `libsqlite3-dev` to build).
+A Go reader that writes files (`Attach` with parquet options) keeps no
+catalog.
 
 ## Parquet encodings
 
@@ -490,6 +525,7 @@ reading (a stream we write and one we connect to, alike):
                       for row in cursor ; cursor.arrow_table() ; cursor.lost
                   arrow_table(columns=None, rows=None, since=None) -> pyarrow.Table
                   duckdb_live(con) duckdb_archive(con, store=) duckdb_all(con, store=) -> View
+                  (each takes row_ids=True: sp_run_start_time, sp_run_row_number)
                       the archive views follow the ticket; con opened with
                       allow_unsigned_extensions (the parquet_checkpoint extension)
                   memory_state() -> MemoryState
@@ -556,6 +592,25 @@ reader connected at an `unpublish()` sees what it sees when a writer
 closes. In `connect(name)` a stream this process writes is found first,
 so a local name wins over the same name in the store.
 
+**Where a reader looks, and when it waits.** `connect(name)` returns at
+once, and the reader looks for its writer once a second until it has
+one: first among this process's own streams, then in the store. So a
+reader may start before its writer, and it finds a stream this process
+creates later. It waits for a name only when the folder above the name
+exists: `connect("plant/line-1/press")` waits when the store holds anything
+under `plant/line-1` (a ticket or a file) or this process has a stream
+there, and a name with no folder always waits. A name in a folder that
+does not exist is a wrong path, and `connect` raises `ValueError` at
+once; the error names the folder. A folder is made the first time a
+writer of a stream under it runs, so in a new store the writer starts
+before its readers. A reader that waits says so: one log line when the wait starts,
+one warning when it has waited 30 seconds, and `standing()` gives the
+reason at any time. When the writer starts again (a new run in the
+ticket) the reader starts on a fresh ring, since row numbers start
+again at 0. Go has the same rules: `Attach` returns the error, and
+`Reason()` is `standing()`. These rules are in the stream core
+(`core/sp.h`, THE READER), once, for both languages.
+
 **One writer per stream.** A stream takes its writer lock the first time
 it is published or starts a file, and holds it until it closes. An
 internal stream with no parquet holds none, so several processes can
@@ -609,6 +664,8 @@ s, _ := tel.CreateStream("press/fieldbus", schema,
 // s.StartParquet("job-19", nil) is a mark: a new file from this row on.
 // Give options there to replace the stream's, or to start files on a
 // stream created with none.
+// s.Cut() ends the open file at the last committed row; the next row
+// begins a new one. s.CutLabel("job-20") also names the next file.
 // StreamOptions{Internal: true} makes a stream no other process finds
 // or reads; s.Publish() and s.Unpublish() change it later.
 

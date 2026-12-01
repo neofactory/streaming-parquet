@@ -10,7 +10,6 @@ package streaming
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -62,7 +61,7 @@ func newDefaultS3Store(bucket, prefix string) (*s3Store, error) {
 func (s *s3Store) key(name string) string { return s.prefix + "tickets/" + name + ".json" }
 
 func (s *s3Store) put(name string, t Ticket) error {
-	b, err := json.Marshal(t)
+	b, err := ticketText(&t)
 	if err != nil {
 		return err
 	}
@@ -86,17 +85,35 @@ func (s *s3Store) get(name string) (*Ticket, error) {
 	if err != nil {
 		return nil, err
 	}
-	var t Ticket
-	if err := json.Unmarshal(b, &t); err != nil {
+	t, err := ticketFromText(b)
+	if err != nil {
 		return nil, fmt.Errorf("ticket %s: %w", name, err)
 	}
-	return &t, nil
+	return t, nil
 }
 
 func (s *s3Store) delete(name string) error {
 	_, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket), Key: aws.String(s.key(name))})
 	return err
+}
+
+// hasFolder asks for one key under each of the folder's two prefixes:
+// at most two small list requests.
+func (s *s3Store) hasFolder(folder string) (bool, error) {
+	for _, prefix := range []string{s.prefix + "tickets/" + folder + "/",
+		s.prefix + "streams/" + folder + "/"} {
+		out, err := s.client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+			Bucket: aws.String(s.bucket), Prefix: aws.String(prefix),
+			MaxKeys: aws.Int32(1)})
+		if err != nil {
+			return false, err
+		}
+		if len(out.Contents) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *s3Store) list() ([]string, error) {

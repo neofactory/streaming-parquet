@@ -3,6 +3,7 @@ package streaming
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,7 +54,41 @@ type Stream struct {
 	stopHB    chan struct{}
 	hbDone    sync.WaitGroup
 
+	// What the store holds of this run, for the ticket; ticketNow asks
+	// the ticket's goroutine to write it at once: the store changed.
+	store     *storeState
+	ticketNow chan struct{}
+	// counts this run's writes of the ticket; every Flight answer carries it
+	ticketRevision atomic.Int64
+	ticketBegun    atomic.Int64 // the revision of the newest write begun
+	ticketStored   atomic.Int64 // the revision of the newest write that worked
+
+	// The catalogs of the stream's finished files, one for each folder
+	// it wrote files to (catalog.go). Under mu.
+	catalogs map[string]*catalog
+
+	// The writer lock (owner.go): taken the first time the stream is
+	// published or starts a file, held until Close.
+	ownMu sync.Mutex
+	owner *ownership
+
 	closed bool
+}
+
+// own holds the stream's writer lock, or returns an error that names
+// the writer that has it.
+func (s *Stream) own() error {
+	s.ownMu.Lock()
+	defer s.ownMu.Unlock()
+	if s.owner != nil {
+		return nil
+	}
+	o, err := s.tel.claim(s.Name, s.run)
+	if err != nil {
+		return err
+	}
+	s.owner = o
+	return nil
 }
 
 // StreamOptions are given once, at CreateStream.
@@ -80,16 +115,32 @@ func (t *Telemetry) CreateStream(name string, schema *arrow.Schema,
 	if err != nil {
 		return nil, err
 	}
+	t.mu.Lock()
+	_, dup := t.streams[name]
+	t.mu.Unlock()
+	if dup {
+		return nil, &DupStreamError{name}
+	}
 	r, err := ring.NewRing(schema, ringRows, nil)
 	if err != nil {
 		return nil, err
 	}
 	s := &Stream{Name: name, tel: t, ring: r, ringRows: ringRows,
 		run: runStart(), wake: make(chan struct{}, 1),
+		store: newStoreState(pqc.SupersededKeep), ticketNow: make(chan struct{}, 1),
 		stopWork: make(chan struct{})}
 	s.location.Store("")
+	// Own the stream before anything of it is written: one writer per
+	// stream. An internal stream with no files takes no lock.
+	if !o.Internal || o.Parquet != nil {
+		if err := s.own(); err != nil {
+			r.Close()
+			return nil, err
+		}
+	}
 	if o.Parquet != nil {
 		if err := s.StartParquet("", o.Parquet); err != nil {
+			s.owner.release()
 			r.Close()
 			return nil, err
 		}
@@ -97,6 +148,7 @@ func (t *Telemetry) CreateStream(name string, schema *arrow.Schema,
 	t.mu.Lock()
 	if _, dup := t.streams[name]; dup {
 		t.mu.Unlock()
+		s.owner.release()
 		r.Close()
 		return nil, &DupStreamError{name}
 	}
@@ -105,7 +157,10 @@ func (t *Telemetry) CreateStream(name string, schema *arrow.Schema,
 	s.workDone.Add(1)
 	go s.work()
 	if !o.Internal {
-		s.Publish()
+		if err := s.Publish(); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -186,7 +241,7 @@ func (s *Stream) workWait() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wait := waitFor
-	if s.arch != nil && s.arch.recording {
+	if s.arch != nil && s.arch.recording() {
 		for _, seconds := range []float64{s.arch.ckptSeconds, s.arch.rowGroupSeconds} {
 			if seconds > 0 {
 				if d := time.Duration(seconds * float64(time.Second) / 2); d < wait {
@@ -225,6 +280,10 @@ func (s *Stream) write() {
 		}
 		s.wrote(err)
 		s.mu.Unlock()
+		select { // the ticket says what the store holds: write it now
+		case s.ticketNow <- struct{}{}:
+		default:
+		}
 		if err != nil {
 			return
 		}
@@ -265,6 +324,10 @@ type ArchiveState struct {
 	LostRows int64
 	Location string
 	File     string
+	// The catalog of the finished files: how many the published one
+	// lists, and its last pass's failure ("" when fine).
+	CatalogFiles int
+	CatalogError string
 }
 
 // ArchiveState answers the standing of the stream's parquet files: a
@@ -275,7 +338,10 @@ func (s *Stream) ArchiveState() ArchiveState {
 	st := ArchiveState{Failing: s.failing, Error: s.errText,
 		Location: s.location.Load().(string), File: s.file}
 	if s.arch != nil {
-		st.LostRows = s.arch.lost
+		st.LostRows = s.arch.lost()
+		if s.arch.cat != nil {
+			st.CatalogFiles, st.CatalogError = s.arch.cat.state()
+		}
 	}
 	return st
 }
@@ -290,12 +356,16 @@ func (s *Stream) Published() bool {
 }
 
 // Publish lets other processes find the stream (its ticket under the
-// root) and read it (the Flight face).
-func (s *Stream) Publish() {
+// root) and read it (the Flight face). It takes the stream's writer
+// lock: the error names the holder when another writer has it.
+func (s *Stream) Publish() error {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	if s.published || s.closed {
-		return
+		return nil
+	}
+	if err := s.own(); err != nil {
+		return err
 	}
 	s.published = true
 	s.tel.flight.register(s.Name, s.ring.Schema(), s)
@@ -308,6 +378,7 @@ func (s *Stream) Publish() {
 			"(Config.Root / $STREAMING_PARQUET_ROOT) — no ticket; "+
 			"the stream is local + direct-ticket only\n", s.Name)
 	}
+	return nil
 }
 
 // Unpublish makes the stream internal: its ticket is deleted and the
@@ -336,26 +407,93 @@ func (s *Stream) unpublish() {
 	s.tel.flight.unregister(s.Name)
 }
 
+// catalogFor answers the catalog of the files in folder, made the first
+// time the stream writes there. The caller holds mu.
+func (s *Stream) catalogFor(sink pqc.Sink, folder string) *catalog {
+	if c := s.catalogs[folder]; c != nil {
+		return c
+	}
+	c := newCatalog(s.Name, folder, sink, s.store, s.ticketWritten)
+	if c != nil {
+		if s.catalogs == nil {
+			s.catalogs = map[string]*catalog{}
+		}
+		s.catalogs[folder] = c
+	}
+	return c
+}
+
+// ticketWritten has the ticket written now, and answers true once a
+// write that began after this call is in the store. A stream that is
+// not published, or that has no store for tickets, has no ticket: true
+// at once. False after 5 seconds.
+func (s *Stream) ticketWritten() bool {
+	s.pubMu.Lock()
+	published := s.published
+	s.pubMu.Unlock()
+	if !published || s.tel.tickets == nil {
+		return true
+	}
+	begun := s.ticketBegun.Load()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.ticketStored.Load() <= begun {
+		select {
+		case s.ticketNow <- struct{}{}:
+		default:
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return true
+}
+
 func (s *Stream) heartbeat(stop chan struct{}) {
 	defer s.hbDone.Done()
 	tick := time.NewTicker(heartbeatInterval)
 	defer tick.Stop()
 	pub := func() {
-		err := s.tel.tickets.put(s.Name, Ticket{
+		revision := s.ticketRevision.Load() + 1
+		s.ticketBegun.Store(revision)
+		t := Ticket{
 			Name: s.Name, Host: localIP(), Port: s.tel.flight.port,
-			Ts:         float64(time.Now().UnixNano()) / 1e9,
-			Run:        s.run,
-			Archive:    s.location.Load().(string),
-			StaleAfter: pqc.DeadAfter(heartbeatInterval).Seconds()})
-		if err != nil {
+			Ts:          float64(time.Now().UnixNano()) / 1e9,
+			Run:         s.run,
+			BeatSeconds: heartbeatInterval.Seconds(),
+			StaleAfter:  pqc.DeadAfter(heartbeatInterval).Seconds(),
+			Revision:    revision,
+			Archive:     s.location.Load().(string)}
+		s.mu.Lock()
+		where := ""
+		if s.arch != nil {
+			where = strings.TrimSuffix(s.arch.location, "/") + "/"
+			if s.arch.recording() {
+				t.CheckpointSeconds = s.arch.ckptSeconds
+			}
+		}
+		s.mu.Unlock()
+		if where != "" {
+			// what a reader can take from the store: the core's record
+			if err := s.store.fill(&t, where); err != nil {
+				fmt.Fprintf(os.Stderr, "[%s] ticket: %v\n", s.Name, err)
+			}
+		}
+		if err := s.tel.tickets.put(s.Name, t); err != nil {
 			fmt.Fprintf(os.Stderr, "[%s] ticket publish error: %v\n",
 				s.Name, err)
+		} else {
+			s.ticketStored.Store(revision)
 		}
+		// after the write: a reader told of a revision finds it in the store
+		s.ticketRevision.Store(revision)
 	}
 	pub()
 	for {
 		select {
 		case <-tick.C:
+			pub()
+		case <-s.ticketNow:
 			pub()
 		case <-stop:
 			return
@@ -398,6 +536,9 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := s.own(); err != nil {
+		return err
+	}
 	opts.RowGroupRows = groupRows
 	var lost int64
 	if s.arch != nil {
@@ -405,13 +546,13 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 		if err := s.arch.stop(); err != nil {
 			return err
 		}
-		lost = s.arch.lost
+		lost = s.arch.lost()
 	}
-	arch, err := newArchiver(s.ring, s.Name, s.run, opts)
+	arch, err := newArchiver(s.ring, s.Name, s.run, opts, s.store, s.catalogFor)
 	if err != nil {
 		return err
 	}
-	arch.lost = lost
+	arch.lostBefore = lost
 	s.arch, s.parquet = arch, &opts
 	s.location.Store(arch.location)
 	err = arch.start(label)
@@ -429,6 +570,36 @@ func (s *Stream) ParquetOptions() *ParquetOptions {
 	}
 	o := *s.parquet
 	return &o
+}
+
+// Cut ends the open file at the last committed row; the next committed
+// row begins a new file with the same label. No committed row is
+// skipped or written twice. The boundary call for a stream that records
+// all the time. It returns at once: the stream's goroutine writes the
+// rows and ends the file. A stream that is not recording does nothing.
+func (s *Stream) Cut() { s.cut(false, "") }
+
+// CutLabel is Cut, and the next file carries label in its name ("" for
+// no label).
+func (s *Stream) CutLabel(label string) { s.cut(true, label) }
+
+func (s *Stream) cut(setLabel bool, label string) {
+	s.tel.flight.notify(s.Name)
+	s.mu.Lock()
+	owed := false
+	if s.arch != nil {
+		if err := s.arch.cut(setLabel, label); err != nil {
+			s.fault(err)
+		}
+		owed = len(s.arch.queue) > 0
+	}
+	s.mu.Unlock()
+	if owed {
+		select {
+		case s.wake <- struct{}{}:
+		default: // a wake is already waiting
+		}
+	}
 }
 
 // StopParquet ends the open file, with every row committed up to now in
@@ -456,6 +627,12 @@ func (s *Stream) StopParquet() error {
 // a file.
 func (s *Stream) Durable() int64 { return s.durable.Load() }
 
+func (s *Stream) isClosed() bool {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	return s.closed
+}
+
 // Close ends the stream: the goroutine stops, the open parquet file is
 // finished with every committed row in it, the ticket is cleared, and
 // the ring is freed.
@@ -480,8 +657,18 @@ func (s *Stream) Close() error {
 		s.wrote(err)
 		s.arch.abandon() // a store that is failing: the pins go with the ring
 	}
+	var cats []*catalog
+	for _, c := range s.catalogs {
+		cats = append(cats, c)
+	}
 	s.mu.Unlock()
 	s.io.Unlock()
+
+	// The catalog lists the last file before the stream goes, when it
+	// can in a few seconds; the ticket must still be there for it.
+	for _, c := range cats {
+		c.finish(catalogCloseWait)
+	}
 
 	s.pubMu.Lock()
 	s.unpublish()
@@ -491,5 +678,9 @@ func (s *Stream) Close() error {
 	delete(s.tel.streams, s.Name)
 	s.tel.mu.Unlock()
 	s.ring.Close()
+	s.ownMu.Lock()
+	s.owner.release() // the next writer may start now
+	s.owner = nil
+	s.ownMu.Unlock()
 	return err
 }

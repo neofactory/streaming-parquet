@@ -37,6 +37,17 @@ atexit.register(lambda: shutil.rmtree(ROOT, ignore_errors=True))
 
 import streaming_parquet as sp
 
+# The Go package compiles checked-in copies of the stream core (the Go
+# build cache needs in-package files). Refresh them; the last test
+# fails if they differ.
+import filecmp
+CORE_COPIES = [(os.path.join(PKG, 'core', 'sp.c'), os.path.join(GO, 'streaming', 'sp_core.c')),
+               (os.path.join(PKG, 'core', 'sp_catalog.c'), os.path.join(GO, 'streaming', 'sp_catalog.c')),
+               (os.path.join(PKG, 'core', 'sp.h'), os.path.join(GO, 'streaming', 'sp.h'))]
+for src, dst in CORE_COPIES:
+    if not os.path.exists(dst) or not filecmp.cmp(src, dst, shallow=False):
+        shutil.copyfile(src, dst)
+
 BIN = os.path.join(tempfile.gettempdir(), 'stream-compat-bin')
 r = subprocess.run(['go', 'build', '-o', BIN, './cmd/stream-compat'],
                    cwd=GO, capture_output=True, text=True)
@@ -74,6 +85,13 @@ def _():
         [BIN, 'serve', ROOT, 'x/gopub', '3000', '4'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
+        # The store is new: nothing is in the folder x until this
+        # writer's ticket is. A reader of a name in a folder that does
+        # not exist is refused (core/sp.h: THE READER), so wait for it.
+        deadline = time.monotonic() + 20
+        while 'x/gopub' not in sp.list_streams(ROOT):
+            assert time.monotonic() < deadline, "no ticket from the Go writer"
+            time.sleep(0.05)
         a = sp.connect('x/gopub', store=ROOT)
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -226,6 +244,186 @@ def _():
         if child.poll() is None:
             child.kill()
     s.close()
+
+@test("a Go writer's ticket is the new ticket: the core reads it with its members")
+def _():
+    from streaming_parquet import _core
+    child = subprocess.Popen(
+        [BIN, 'serve', ROOT, 'x/goticket', '200', '3'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        path = os.path.join(ROOT, 'tickets', 'x', 'goticket.json')
+        deadline = time.time() + 20
+        while not os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.05)
+        text = open(path).read()
+        t = _core.ticket_from_text(text)
+        assert t["name"] == 'x/goticket' and t["port"] > 0 and t["run"], t
+        assert t["beat_seconds"] == 60 and t["stale_after"] == 180, t
+        assert t["revision"] == 1, t
+        assert t["files"] == [] and t["unfinished"] == [], t
+        assert t["stored_row"] is None, t      # Go does not say yet
+        # and it is the text the core writes: Python's core writes the same
+        assert _core.ticket_text(t) == text, (_core.ticket_text(t), text)
+        assert not _core.ticket_is_stale(t, t["ts"] + 179, 30.0)
+        assert _core.ticket_is_stale(t, t["ts"] + 180, 30.0)
+    finally:
+        child.wait(timeout=30)
+        assert child.returncode == 0, child.stderr.read()
+
+
+@test("one writer per stream across languages: a Go writer is refused "
+      "while a Python writer holds the stream, and a Python writer while "
+      "a Go writer does; each refusal is the core's and names the holder")
+def _():
+    s = sp.create_stream('x/own', pa.schema([('n', pa.int64())]), store=ROOT)
+    try:
+        r = subprocess.run([BIN, 'serve', ROOT, 'x/own', '10', '0'],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0, "the Go writer was not refused"
+        assert ('CreateStream("x/own"): another process on this server '
+                f'writes this stream: pid {os.getpid()}, run {s._run} holds'
+                in r.stderr), r.stderr
+    finally:
+        s.close()
+    child = subprocess.Popen(
+        [BIN, 'serve', ROOT, 'x/own', '10', '4'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        path = os.path.join(ROOT, 'tickets', 'x', 'own.json')
+        deadline = time.time() + 20
+        while not os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.05)
+        try:
+            sp.create_stream('x/own', pa.schema([('n', pa.int64())]),
+                             store=ROOT).close()
+            raise AssertionError("the Python writer was not refused")
+        except RuntimeError as e:
+            assert ("create_stream('x/own'): another process on this server "
+                    f"writes this stream: pid {child.pid}, run ") in str(e), e
+    finally:
+        child.wait(timeout=30)
+        assert child.returncode == 0, child.stderr.read()
+
+
+@test("a Python reader's exact view of a Go writer's stream: the Go "
+      "ticket says what the store holds (stored row, the unfinished file "
+      "with its checkpoint), and the view joins that file to memory with "
+      "every row there once")
+def _():
+    import duckdb
+    from streaming_parquet import _core
+    child = subprocess.Popen(
+        [BIN, 'serve', ROOT, 'x/gopq', '3000', '6', 'pq'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    a = rel = con = None
+    try:
+        path = os.path.join(ROOT, 'tickets', 'x', 'gopq.json')
+        deadline = time.time() + 30
+        def ticket():
+            try:
+                return _core.ticket_from_text(open(path).read())
+            except (OSError, _core.TicketError):
+                return None
+        # the writer is 1,000 rows in before the reader connects: those
+        # rows reach the view from the store alone
+        while time.time() < deadline:
+            t = ticket()
+            if t and (t["stored_row"] or -1) >= 999:
+                break
+            time.sleep(0.05)
+        t = ticket()
+        assert t and t["stored_row"] >= 999 and t["stored_at"], t
+        assert t["keep_seconds"] == 600 and len(t["files"]) == 1, t
+        f = t["files"][0]
+        assert f["first_row"] == 0 and f["rows"] == t["stored_row"] + 1, t
+        assert f["final_rows"] % 500 == 0 and os.path.exists(f["checkpoint"]), t
+        a = sp.connect('x/gopq', store=ROOT)
+        while a.state != 'streaming' and time.time() < deadline:
+            time.sleep(0.05)
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        rel = a.duckdb_all(con)
+        seen = []
+        while time.time() < deadline:
+            n, distinct, lo, hi = con.sql(
+                f"SELECT count(*), count(DISTINCT n), min(n), max(n) "
+                f"FROM {rel.name}").fetchall()[0]
+            assert n == distinct and lo == 0 and hi == n - 1, (n, distinct, lo, hi)
+            seen.append(n)
+            if n == 3000:
+                break
+            time.sleep(0.1)
+        assert seen[-1] == 3000 and seen[0] >= 1000, seen
+        assert len(set(seen)) > 2, f"the view did not follow the writer: {seen}"
+    finally:
+        if rel is not None:
+            rel.close()
+        if a is not None:
+            a.close()
+        if con is not None:
+            con.close()
+        child.wait(timeout=40)
+        assert child.returncode == 0, child.stderr.read()
+
+
+@test("a Go writer's finished files reach a Python view through the "
+      "catalog the Go writer published: every row once, each file's run "
+      "and first row in it, and a Python writer then adds its file to "
+      "the same catalog")
+def _():
+    import duckdb
+    import sqlite3
+    d = os.path.join(ROOT, 'streams', 'x', 'gocat')
+    child = subprocess.run([BIN, 'serve', ROOT, 'x/gocat', '3000', '1', 'pq'],
+                           capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert 'catalog: listed' in child.stderr, child.stderr
+    files = sorted(n for n in os.listdir(d) if n.endswith('.parquet'))
+    assert files, os.listdir(d)
+    db = sqlite3.connect(os.path.join(d, 'catalog.sqlite'))
+    listed = db.execute("select path from ducklake_data_file order by path").fetchall()
+    runs = db.execute("select run, first_row from sp_file order by first_row").fetchall()
+    db.close()
+    assert [os.path.basename(p[0]) for p in listed] == files, (listed, files)
+    assert runs[0][1] == 0 and len({r[0] for r in runs}) == 1 and runs[0][0], runs
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    a = sp.connect('x/gocat', store=ROOT)       # no writer: the store alone
+    rel = a.duckdb_archive(con)
+    try:
+        got = con.sql(f"SELECT count(*), count(DISTINCT n), min(n), max(n) "
+                      f"FROM {rel.name}").fetchall()[0]
+        assert got == (3000, 3000, 0, 2999), got
+    finally:
+        rel.close()
+        a.close()
+    # a Python writer takes the stream over: its file joins the Go catalog
+    s = sp.create_stream('x/gocat', SCHEMA, store=ROOT,
+                         memory=sp.MemoryOptions(lookback=500),
+                         parquet=sp.ParquetOptions(checkpoint_seconds=0.05))
+    try:
+        s.append(pa.record_batch([pa.array([3000, 3001]), pa.array([0.5, 1.5]),
+                                  pa.array(['a', 'b'])], schema=SCHEMA))
+        s.cut()
+        deadline = time.time() + 20
+        while s._parquet.catalog.files != len(files) + 1:
+            assert s.archive_state().catalog_error is None, \
+                s.archive_state().catalog_error
+            assert time.time() < deadline, s._parquet.catalog.files
+            time.sleep(0.05)
+    finally:
+        s.close()
+    con.execute(f"ATTACH 'ducklake:sqlite:{os.path.join(d, 'catalog.sqlite')}' "
+                f"AS lk (READ_ONLY)")
+    got = con.sql("SELECT count(*), count(DISTINCT n), max(n) FROM lk.data").fetchall()[0]
+    con.close()
+    assert got == (3002, 3002, 3001), got
+
+
+@test("the Go package's copies of the stream core are the core")
+def _():
+    for src, dst in CORE_COPIES:
+        assert filecmp.cmp(src, dst, shallow=False), f"{dst} differs from core/"
+
 
 sp.close()
 print(f"\n{'=' * 50}")
