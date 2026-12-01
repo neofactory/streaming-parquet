@@ -48,6 +48,21 @@ DuckDB reads one file from all of its scan threads at once. The chunks
 are opened on first touch, each under its own lock, and read through the
 cache with no lock of ours.
 
+## Getting it
+
+GitHub builds the extension for Linux, macOS and Windows
+(`.github/workflows/extension.yml`, DuckDB's own workflow for
+extensions) and attaches the files to the repository's release
+`parquet_checkpoint-duckdb-<DuckDB version>`. To put the one for this
+machine's DuckDB and platform where the Python library finds it:
+
+    python3 -m streaming_parquet.install_extension
+
+It checks the file against the release's `SHA256SUMS` and that DuckDB
+loads it, and puts it under `~/.cache/streaming-parquet/duckdb-extension/`.
+The library fetches nothing unless that command is run. A build in this
+folder (below) is taken first when there is one.
+
 ## Loading
 
 DuckDB has not signed the extension, so it loads only on a connection

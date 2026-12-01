@@ -239,7 +239,7 @@ Go: module `github.com/neofactory/streaming-parquet/src/go`, packages `ring`, `p
 - `src/core/` — the three C cores, `report.h`, their C tests and one Makefile
 - `src/python/` — the Python packages, each with its own README: [`arrow_ring`](src/python/arrow_ring/README.md), [`parquet_checkpoint`](src/python/parquet_checkpoint/README.md), [`streaming_parquet`](src/python/streaming_parquet/README.md)
 - `src/go/` — the Go module (`src/go/sync_core.py` copies the cores into it)
-- `src/duckdb/` — the [DuckDB extension](src/duckdb/README.md) that reads unfinished files
+- `src/duckdb/` — the [DuckDB extension](src/duckdb/README.md) that reads unfinished files; `python3 -m streaming_parquet.install_extension` puts GitHub's build of it on a machine
 - `tests/` — the Python test scripts: unit, stress, and each language against the other
 - `docs/` — [what a checkpoint costs](docs/checkpoint-cost.md), [failure modes](docs/failure-modes.md)
 

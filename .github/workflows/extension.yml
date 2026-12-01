@@ -8,8 +8,13 @@
 # one are for it alone: they point at src/duckdb (vcpkg.json is a copy of
 # the one there).
 #
-# To take a new DuckDB: duckdb_version, and the branch of
-# extension-ci-tools made for it (three places below).
+# On main, the files are then attached to the release
+# parquet_checkpoint-duckdb-<DuckDB version>, one for each platform, with
+# a SHA256SUMS: the newest build for that DuckDB replaces the one before.
+# `python3 -m streaming_parquet.install_extension` takes them from there.
+#
+# To take a new DuckDB: duckdb_version, the branch of extension-ci-tools
+# made for it, and DUCKDB_VERSION in the release job (four places below).
 name: DuckDB extension
 on:
   push:
@@ -51,3 +56,38 @@ jobs:
       exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads;linux_amd64_musl;linux_arm64_musl;windows_amd64_mingw'
       # the extension's test is tests/duckdb/run_extension_tests.py (Python), not DuckDB's SQL tests
       skip_tests: true
+
+  release:
+    name: Attach the files to the release
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      DUCKDB_VERSION: v2.0.0
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: parquet_checkpoint-*-extension-*
+          path: artifacts
+      - name: One file for each platform, and their sums
+        run: |
+          mkdir out
+          for d in artifacts/*; do
+            arch="${d##*-extension-}"
+            cp "$d/parquet_checkpoint.duckdb_extension" "out/parquet_checkpoint.$arch.duckdb_extension"
+          done
+          (cd out && sha256sum parquet_checkpoint.*.duckdb_extension > SHA256SUMS && cat SHA256SUMS)
+      - name: Attach them
+        run: |
+          tag="parquet_checkpoint-duckdb-$DUCKDB_VERSION"
+          notes="The parquet_checkpoint DuckDB extension for DuckDB $DUCKDB_VERSION, built from $GITHUB_SHA. Install: python3 -m streaming_parquet.install_extension"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release edit "$tag" --notes "$notes"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "parquet_checkpoint for DuckDB $DUCKDB_VERSION" --notes "$notes"
+          fi
+          gh release upload "$tag" out/* --clobber
