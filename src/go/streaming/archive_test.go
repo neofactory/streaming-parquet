@@ -104,7 +104,7 @@ func TestFilesGoToTheArchive(t *testing.T) {
 			t.Fatalf("%s: %v, want it refused with %q", what, err, part)
 		}
 	}
-	_, err = tel.CreateStream("t/noarchive", testSchema(), StreamOptions{NoLocalDir: true,
+	_, err = tel.CreateStream("t/noarchive", testSchema(), StreamOptions{
 		Parquet: &ParquetOptions{}})
 	refused("parquet with no archive and no local dir", err, "no archive and no local dir")
 	_, err = tel.CreateStream("t/prefix", testSchema(), StreamOptions{Archive: "s3://bucket/some/prefix"})
@@ -160,23 +160,23 @@ func TestAReaderWritesFilesOfItsOwn(t *testing.T) {
 	}
 	writeRows(t, s, 0, 10)
 	waitUntil(t, "10 rows received", received(9))
-	if st := a.ArchiveState(); st.File != "" || a.DurableRowNumber() != -1 {
-		t.Fatalf("before StartParquet: %+v, durable %d", st, a.DurableRowNumber())
+	if st := a.ArchiveState(); a.InProgressParquetFile() != "" || a.ArchiveRowNumber() != -1 {
+		t.Fatalf("before StartParquet: %+v, durable %d", st, a.ArchiveRowNumber())
 	}
 	// the mark: rows 10 and later, with the label, by the default options
 	if err := a.StartParquet("job", &ParquetOptions{CheckpointSeconds: 0.05}); err != nil {
 		t.Fatal(err)
 	}
 	writeRows(t, s, 10, 10)
-	waitUntil(t, "row 19 archived", func() bool { return a.DurableRowNumber() == 19 })
-	if st := a.ArchiveState(); st.Failing || st.File == "" || !strings.Contains(st.Location, copies) {
+	waitUntil(t, "row 19 archived", func() bool { return a.ArchiveRowNumber() == 19 })
+	if st := a.ArchiveState(); st.Failing || a.InProgressParquetFile() == "" || !strings.Contains(st.Location, copies) {
 		t.Fatalf("while it writes: %+v", st)
 	}
 	if err := a.CutLabel("next"); err != nil {
 		t.Fatal(err)
 	}
 	writeRows(t, s, 20, 5)
-	waitUntil(t, "row 24 archived", func() bool { return a.DurableRowNumber() == 24 })
+	waitUntil(t, "row 24 archived", func() bool { return a.ArchiveRowNumber() == 24 })
 
 	// a second reader of the same folder is refused, and says who has it
 	b, err := tel.Connect("t/copy", ConnectOptions{Archive: archive, OwnArchive: copies,

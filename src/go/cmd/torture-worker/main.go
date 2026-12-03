@@ -174,7 +174,7 @@ func runPub(archive, name, kind string, rate int,
 		if _, err := s.Commit(); err != nil {
 			die(err)
 		}
-		if as := s.ArchiveState(); as.Failing {
+		if as := s.ArchiveState(); as != nil && as.Failing {
 			st.Errors++
 			st.Note = as.Error
 		}

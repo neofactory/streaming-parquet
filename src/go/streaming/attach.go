@@ -50,7 +50,7 @@ type Attached struct {
 	writeFailing bool       // the last write failed, or a start was refused
 	writeError   string
 	refused      bool  // a start was refused: tried again at the next StartParquet
-	durable      int64 // the newest row in a file or a checkpoint; -1 for none
+	written      int64 // the newest row in a file or a checkpoint of its own archive; -1 for none
 
 	capacity int64
 	columns  []string
@@ -132,18 +132,18 @@ func (t *process) Connect(name string, o ConnectOptions) (*Attached, error) {
 	}
 	a := &Attached{Name: name, capacity: ringRows, columns: o.Columns,
 		parquetOpt: parquetOpt, files: files, ownArchive: o.OwnArchive,
-		copyTickets: copyTickets, durable: -1,
+		copyTickets: copyTickets, written: -1,
 		closed: make(chan struct{}), log: t.log,
 		proc: t, root: root, tickets: tickets}
-	a.armed.Archive(o.Parquet != nil)
+	a.armed.Store(o.Parquet != nil)
 	rules, err := newReaderRules(fmt.Sprintf("Connect(%q)", name), name, root,
 		o.Ticket != nil)
 	if err != nil {
 		return nil, err
 	}
 	a.rules, a.direct = rules, o.Ticket
-	a.state.Archive("no-ticket")
-	a.reason.Archive("")
+	a.state.Store("no-ticket")
+	a.reason.Store("")
 	// The first poll is made here: a name whose folder does not exist
 	// is refused now, not waited for.
 	a.first = a.poll(t)
@@ -188,9 +188,9 @@ func (a *Attached) took(st readerStep) readerStep {
 	if st.action != doLocal {
 		// a local stream's state shows once its ring is in place
 		// (run): "streaming" with no ring would be a state to trip on
-		a.state.Archive(st.state)
+		a.state.Store(st.state)
 	}
-	a.reason.Archive(a.rules.reason())
+	a.reason.Store(a.rules.reason())
 	for _, line := range a.rules.messages() {
 		a.log.Log(context.Background(), line.level, line.text)
 	}
@@ -234,10 +234,10 @@ func (a *Attached) poll(t *process) readerStep {
 	var st readerStep
 	switch {
 	case a.direct != nil:
-		a.lastTicket.Archive(a.direct)
+		a.lastTicket.Store(a.direct)
 		st = a.rules.poll(foundTicket, a.direct, nil)
 	case a.tickets == nil:
-		a.lastTicket.Archive(nil)
+		a.lastTicket.Store(nil)
 		st = a.rules.poll(foundNone, nil, nil) // no archive: this process alone
 	default:
 		tk, err := a.tickets.get(a.Name)
@@ -245,10 +245,10 @@ func (a *Attached) poll(t *process) readerStep {
 		case err != nil:
 			st = a.rules.poll(foundUnreadable, nil, err)
 		case tk == nil:
-			a.lastTicket.Archive(nil)
+			a.lastTicket.Store(nil)
 			st = a.rules.poll(foundNone, nil, nil)
 		default:
-			a.lastTicket.Archive(tk)
+			a.lastTicket.Store(tk)
 			st = a.rules.poll(foundTicket, tk, nil)
 		}
 	}
@@ -326,8 +326,8 @@ func (a *Attached) beginFile(mark int64) error {
 // wroteFiles notes the outcome of a write of this reader's files.
 // Caller holds mu.
 func (a *Attached) wroteFiles(err error) {
-	if a.pw != nil && a.pw.archivedRow > a.durable {
-		a.durable = a.pw.archivedRow
+	if a.pw != nil && a.pw.writtenRow > a.written {
+		a.written = a.pw.writtenRow
 	}
 	if err != nil {
 		if !a.writeFailing {
@@ -381,7 +381,7 @@ func (a *Attached) StartParquet(label string, o *ParquetOptions) error {
 		a.parquetOpt = &opts
 	}
 	a.label = label
-	a.armed.Archive(true)
+	a.armed.Store(true)
 	a.refused = false
 	if a.ring == nil || !a.ownRing {
 		return nil // noted: the files begin with the first row received
@@ -399,7 +399,7 @@ func (a *Attached) StopParquet() error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.armed.Archive(false)
+	a.armed.Store(false)
 	if a.pw == nil {
 		return nil
 	}
@@ -436,26 +436,40 @@ func (a *Attached) cut(setLabel bool, label string) error {
 	return err
 }
 
-// ArchiveState answers the standing of this reader's own files.
-func (a *Attached) ArchiveState() ArchiveState {
+// ArchiveState answers the standing of this reader's own archive: its
+// writes go straight to it, so a failure means the rows it receives are
+// in no file. Nil for a reader with no archive of its own.
+func (a *Attached) ArchiveState() *ArchiveState {
+	if a.ownArchive == "" {
+		return nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := ArchiveState{Failing: a.writeFailing, Error: a.writeError}
+	st := &ArchiveState{Failing: a.writeFailing, Error: a.writeError}
 	if a.pw != nil {
-		st.LostRows = a.pw.lost()
 		st.Location = a.pw.location
-		st.File = a.pw.fileName
 	}
 	return st
 }
 
-// DurableRowNumber answers the number of the newest row that is in a
-// written piece of one of this reader's files or in a checkpoint, and
-// -1 when no row is there yet.
-func (a *Attached) DurableRowNumber() int64 {
+// InProgressParquetFile answers the name of the Parquet file of this
+// reader's own that is open right now, "" when none is.
+func (a *Attached) InProgressParquetFile() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.durable
+	if a.pw == nil {
+		return ""
+	}
+	return a.pw.fileName
+}
+
+// ArchiveRowNumber answers the number of the newest row that is in this
+// reader's own archive, in a written piece of a file or in a
+// checkpoint, and -1 when no row is there yet.
+func (a *Attached) ArchiveRowNumber() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.written
 }
 
 // dropRing: the ring in hand goes (the writer started again, or the
@@ -465,8 +479,8 @@ func (a *Attached) DurableRowNumber() int64 {
 func (a *Attached) dropRing(own bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.pw != nil && a.pw.archivedRow > a.durable {
-		a.durable = a.pw.archivedRow
+	if a.pw != nil && a.pw.writtenRow > a.written {
+		a.written = a.pw.writtenRow
 	}
 	if own {
 		if a.pw != nil && a.pw.recording() {
@@ -490,7 +504,7 @@ func (a *Attached) lifecycle(t *process) {
 		case <-time.After(d):
 			return true
 		case <-a.closed:
-			a.state.Archive("closed")
+			a.state.Store("closed")
 			return false
 		}
 	}
@@ -498,7 +512,7 @@ func (a *Attached) lifecycle(t *process) {
 	for {
 		select {
 		case <-a.closed:
-			a.state.Archive("closed")
+			a.state.Store("closed")
 			return
 		default:
 		}
@@ -521,7 +535,7 @@ func (a *Attached) lifecycle(t *process) {
 			a.mu.Lock()
 			a.ring = local.ring
 			a.mu.Unlock()
-			a.state.Archive(st.state)
+			a.state.Store(st.state)
 			for !local.isClosed() {
 				if !wait(ticketPollInterval) {
 					return
@@ -537,7 +551,7 @@ func (a *Attached) lifecycle(t *process) {
 			err := a.receive(a.lastTicket.Load())
 			select {
 			case <-a.closed:
-				a.state.Archive("closed")
+				a.state.Store("closed")
 				return
 			default:
 			}
@@ -620,7 +634,7 @@ func (a *Attached) receive(tk *Ticket) error {
 	name, colsCSV, hasCols := strings.Cut(ticketStr, ":")
 	from := info.TotalRecords
 	a.rules.connected()
-	a.state.Archive("streaming")
+	a.state.Store("streaming")
 	for ctx.Err() == nil {
 		tk := fmt.Sprintf("%s@%d", name, from)
 		if hasCols {
@@ -718,8 +732,8 @@ func (a *Attached) Close() error {
 	} else if a.pw != nil {
 		err = a.pw.rotate()
 	}
-	if a.pw != nil && a.pw.archivedRow > a.durable {
-		a.durable = a.pw.archivedRow
+	if a.pw != nil && a.pw.writtenRow > a.written {
+		a.written = a.pw.writtenRow
 	}
 	if a.ring != nil && a.ownRing {
 		a.ring.Close()

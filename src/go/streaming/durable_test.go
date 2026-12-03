@@ -18,7 +18,7 @@ import (
 // acknowledge its input only once it is durable compares a row's seq
 // against it; the checkpoint interval moves it, with no call from the
 // producer.
-func TestDurableFollowsTheCheckpoint(t *testing.T) {
+func TestRowNumberFollowsTheCheckpoint(t *testing.T) {
 	tel, err := newProcess(processConfig{FlightAddr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
@@ -33,24 +33,24 @@ func TestDurableFollowsTheCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.DurableRowNumber(); got != -1 {
+	if got := s.ArchiveRowNumber(); got != -1 {
 		t.Fatalf("before any row: durable %d, want 0", got)
 	}
 	writeRows(t, s, 0, 10)
 	// Not yet: the checkpoint interval has not elapsed.
-	if got := s.DurableRowNumber(); got != -1 {
+	if got := s.ArchiveRowNumber(); got != -1 {
 		t.Fatalf("right after commit: durable %d, want 0", got)
 	}
 	// no call from here: the stream's goroutine writes the checkpoint
-	waitUntil(t, "the checkpoint", func() bool { return s.DurableRowNumber() >= 9 })
-	if got := s.DurableRowNumber(); got != 9 {
+	waitUntil(t, "the checkpoint", func() bool { return s.ArchiveRowNumber() >= 9 })
+	if got := s.ArchiveRowNumber(); got != 9 {
 		t.Fatalf("after the checkpoint: durable %d, want 10", got)
 	}
 	writeRows(t, s, 10, 5)
 	if err := s.StopParquet(); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.DurableRowNumber(); got != 14 {
+	if got := s.ArchiveRowNumber(); got != 14 {
 		t.Fatalf("after stop: durable %d, want 15", got)
 	}
 }
@@ -103,7 +103,7 @@ func TestCheckpointSkipsWhenNothingNew(t *testing.T) {
 	}
 	writeRows(t, s, 0, 10)
 	// no call from here: the stream's goroutine writes the checkpoint
-	waitUntil(t, "the checkpoint", func() bool { return s.DurableRowNumber() >= 9 })
+	waitUntil(t, "the checkpoint", func() bool { return s.ArchiveRowNumber() >= 9 })
 	ckpt := func() time.Time {
 		m, err := filepath.Glob(filepath.Join(dir, "streams", "t", "idle", "*.ckpt"))
 		if err != nil || len(m) != 1 {
@@ -146,7 +146,7 @@ func TestFileIsCutByBytes(t *testing.T) {
 		writeRows(t, s, k*200, 200)
 		// a ring of two row groups: let each group be written
 		want := int64(k+1) * 200
-		waitUntil(t, "the row group", func() bool { return s.DurableRowNumber() >= want-1 })
+		waitUntil(t, "the row group", func() bool { return s.ArchiveRowNumber() >= want-1 })
 	}
 	if err := s.StopParquet(); err != nil {
 		t.Fatal(err)
@@ -372,14 +372,14 @@ func TestArchiveStateShowsAWriteFault(t *testing.T) {
 	}
 	writeRows(t, s, 0, 10)
 	waitUntil(t, "the fault", func() bool { return s.ArchiveState().Failing })
-	if st := s.ArchiveState(); st.Error == "" || s.DurableRowNumber() != -1 {
-		t.Fatalf("failing: %+v, durable %d", st, s.DurableRowNumber())
+	if st := s.ArchiveState(); st.Error == "" || s.ArchiveRowNumber() != -1 {
+		t.Fatalf("failing: %+v, durable %d", st, s.ArchiveRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, "the recovery", func() bool {
-		return !s.ArchiveState().Failing && s.DurableRowNumber() == 9
+		return !s.ArchiveState().Failing && s.ArchiveRowNumber() == 9
 	})
 }
 
@@ -465,15 +465,15 @@ func TestWriterWaitsForRowsNotYetWritten(t *testing.T) {
 	if !ring.IsPinStalled(err) {
 		t.Fatalf("a row into a ring of unwritten rows: %v, want the writer to wait at the pin", err)
 	}
-	if st := s.ArchiveState(); st.LostRows != 0 || s.DurableRowNumber() != -1 {
-		t.Fatalf("while the archive fails: %+v, durable %d", st, s.DurableRowNumber())
+	if st := s.MemoryState(); st.LostRows != 0 || s.ArchiveRowNumber() != -1 {
+		t.Fatalf("while the archive fails: %+v, durable %d", st, s.ArchiveRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil { // the archive works again
 		t.Fatal(err)
 	}
-	waitUntil(t, "every row written", func() bool { return s.DurableRowNumber() == 399 })
+	waitUntil(t, "every row written", func() bool { return s.ArchiveRowNumber() == 399 })
 	writeRows(t, s, 400, 10) // and the writer goes on
-	if st := s.ArchiveState(); st.Failing || st.LostRows != 0 {
+	if st := s.ArchiveState(); st.Failing || s.MemoryState().LostRows != 0 {
 		t.Fatalf("after the archive recovered: %+v", st)
 	}
 	if err := s.Close(); err != nil {

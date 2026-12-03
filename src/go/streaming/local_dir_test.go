@@ -108,7 +108,7 @@ func parquetFiles(t *testing.T, folder string) []string {
 // while the bucket is away the writer goes on, a file ends locally and
 // waits, the ticket says only what the bucket holds; when the bucket is
 // back the upload catches up, and both copies end with the same files.
-func TestLocalDirAndUpload(t *testing.T) {
+func TestLocalDirAndArchive(t *testing.T) {
 	tel, bucket, bucketDir := withFakeBucket(t)
 	defer tel.Close()
 	localDir := t.TempDir()
@@ -125,48 +125,48 @@ func TestLocalDirAndUpload(t *testing.T) {
 		}
 		return *tk.ArchivedRow
 	}
-	if st := s.UploadState(); st == nil || st.Failing {
+	if st := s.ArchiveState(); st == nil || st.Failing {
 		t.Fatalf("upload state at start: %+v", st)
 	}
 	writeRows(t, s, 0, 10)
-	waitUntil(t, "row 9 in the local dir", func() bool { return s.DurableRowNumber() == 9 })
+	waitUntil(t, "row 9 in the local dir", func() bool { return s.LocalDirRowNumber() == 9 })
 	waitUntil(t, "row 9 in the bucket, by the ticket", func() bool { return archived() == 9 })
 	if tk, _ := ticketsOf2(tel).get("t/localdir"); tk.ArchiveSeconds != 0.05 ||
 		len(tk.Files) != 1 || !strings.HasPrefix(tk.Files[0].Checkpoint, "s3://fake-bucket/") {
 		t.Fatalf("the ticket of an uploaded stream: %+v", tk)
 	}
-	if st := s.ArchiveState(); !strings.HasPrefix(st.Location, "file://"+local dir) &&
+	if st := s.LocalDirState(); !strings.HasPrefix(st.Location, "file://"+localDir) &&
 		!strings.HasPrefix(st.Location, localDir) {
 		t.Fatalf("the first copy is the local dir; state says %q", st.Location)
 	}
 
 	// the bucket goes away
-	bucket.down.Archive(true)
+	bucket.down.Store(true)
 	writeRows(t, s, 10, 10)
-	waitUntil(t, "row 19 in the local dir", func() bool { return s.DurableRowNumber() == 19 })
-	waitUntil(t, "the upload says it fails", func() bool { return s.UploadState().Failing })
-	if st := s.ArchiveState(); st.Failing {
+	waitUntil(t, "row 19 in the local dir", func() bool { return s.LocalDirRowNumber() == 19 })
+	waitUntil(t, "the archive says it fails", func() bool { return s.ArchiveState().Failing })
+	if st := s.LocalDirState(); st.Failing {
 		t.Fatalf("the files fail while only the bucket is away: %+v", st)
 	}
-	bucket.down.Archive(false) // to read the ticket: its archive is the same directory
+	bucket.down.Store(false) // to read the ticket: its archive is the same directory
 	if got := archived(); got != 9 {
-		bucket.down.Archive(true)
+		bucket.down.Store(true)
 		t.Fatalf("the ticket's archived row while the bucket was away: %d, want 9", got)
 	}
-	bucket.down.Archive(true)
+	bucket.down.Store(true)
 	s.Cut() // the file ends locally, and waits for the bucket
 	writeRows(t, s, 20, 5)
-	waitUntil(t, "row 24 in the local dir", func() bool { return s.DurableRowNumber() == 24 })
-	waitUntil(t, "one file pending", func() bool { return len(s.UploadState().Pending) == 1 })
-	if st := s.UploadState(); !st.Failing || st.Error == "" {
+	waitUntil(t, "row 24 in the local dir", func() bool { return s.LocalDirRowNumber() == 24 })
+	waitUntil(t, "one file pending", func() bool { return len(s.ArchiveState().NotArchived) == 1 })
+	if st := s.ArchiveState(); !st.Failing || st.Error == "" {
 		t.Fatalf("upload state during the outage: %+v", st)
 	}
 
 	// the bucket is back
-	bucket.down.Archive(false)
+	bucket.down.Store(false)
 	waitUntil(t, "the upload recovered and nothing is pending", func() bool {
-		st := s.UploadState()
-		return !st.Failing && len(st.Pending) == 0
+		st := s.ArchiveState()
+		return !st.Failing && len(st.NotArchived) == 0
 	})
 	waitUntil(t, "row 24 in the bucket, by the ticket", func() bool { return archived() == 24 })
 	waitCatalog(t, s, 1)
@@ -223,7 +223,7 @@ func leftover(t *testing.T, sink pqc.Sink, name string) {
 // local dir is sent and ended by the first passes. A file whose local copy
 // was assembled, and whose bucket copy was not, is ended from the
 // bucket's own objects.
-func TestLocalDirSweepAtStart(t *testing.T) {
+func TestLocalDirRecoveryAtStart(t *testing.T) {
 	tel, _, bucketDir := withFakeBucket(t)
 	defer tel.Close()
 	localDir := t.TempDir()
@@ -253,7 +253,7 @@ func TestLocalDirSweepAtStart(t *testing.T) {
 	}
 	waitUntil(t, "both leftovers finished in the bucket", func() bool {
 		return far.Exists("20260101-000000.parquet") && far.Exists("20260101-000001.parquet") &&
-			len(s.UploadState().Pending) == 0
+			len(s.ArchiveState().NotArchived) == 0
 	})
 	for _, name := range []string{"20260101-000000.parquet", "20260101-000001.parquet"} {
 		a, _ := local.Get(name, 0, -1)
@@ -288,8 +288,8 @@ func TestNoArchiveWritesToTheLocalDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.UploadState() != nil {
-		t.Fatal("a stream with no archive has an upload")
+	if s.ArchiveState() != nil {
+		t.Fatal("a stream with no archive has an archive state")
 	}
 	writeRows(t, s, 0, 10)
 	if err := s.Close(); err != nil {
@@ -305,4 +305,85 @@ func TestNoArchiveWritesToTheLocalDir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(localDir, "tickets")); err == nil {
 		t.Fatal("a stream with no archive wrote a ticket")
 	}
+}
+
+// A cut archives at once: the finished file is in the archive long
+// before the archive interval, and the two row numbers say where the
+// rows are.
+func TestCutArchivesAtOnce(t *testing.T) {
+	tel, _, bucketDir := withFakeBucket(t)
+	defer tel.Close()
+	s, err := tel.CreateStream("t/cutnow", testSchema(), StreamOptions{Archive: fakeArchive, LocalDir: t.TempDir(),
+		Memory:  &MemoryOptions{Rows: 400},
+		Parquet: &ParquetOptions{CheckpointSeconds: 0.05, ArchiveSeconds: 3600}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.LocalDirRowNumber() != -1 || s.ArchiveRowNumber() != -1 {
+		t.Fatalf("before a row: local dir %d, archive %d", s.LocalDirRowNumber(), s.ArchiveRowNumber())
+	}
+	writeRows(t, s, 0, 30)
+	waitUntil(t, "row 29 in the local dir", func() bool { return s.LocalDirRowNumber() == 29 })
+	if got := s.ArchiveRowNumber(); got >= 29 {
+		t.Fatalf("the archive has row %d: the next pass is an hour away", got)
+	}
+	s.Cut()
+	waitUntil(t, "row 29 in the archive, at once after the cut", func() bool { return s.ArchiveRowNumber() == 29 })
+	waitUntil(t, "no finished file is left to archive", func() bool { return len(s.ArchiveState().NotArchived) == 0 })
+	if far := parquetFiles(t, filepath.Join(bucketDir, "streams", "t", "cutnow")); len(far) != 1 {
+		t.Fatalf("the archive's finished files: %v", far)
+	}
+	if s.InProgressParquetFile() != "" {
+		t.Fatalf("a file is open after the cut: %s", s.InProgressParquetFile())
+	}
+}
+
+// An archive in a directory behind a local dir: written in the local
+// dir, archived to the directory. One rule for every kind of archive.
+func TestDirectoryArchiveBehindALocalDir(t *testing.T) {
+	tel, err := newProcess(processConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tel.Close()
+	archive, localDir := t.TempDir(), t.TempDir()
+	s, err := tel.CreateStream("t/dirdir", testSchema(), StreamOptions{Archive: archive, LocalDir: localDir,
+		Memory:  &MemoryOptions{Rows: 400},
+		Parquet: &ParquetOptions{CheckpointSeconds: 0.05, ArchiveSeconds: 0.05}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.LocalDirState(); st == nil || st.Failing || st.Location != filepath.Join(localDir, "streams", "t", "dirdir") {
+		t.Fatalf("the local dir's state: %+v", st)
+	}
+	writeRows(t, s, 0, 20)
+	waitUntil(t, "row 19 in the archive", func() bool { return s.ArchiveRowNumber() == 19 })
+	s.Cut()
+	waitUntil(t, "the finished file in the archive directory", func() bool {
+		return len(parquetFiles(t, filepath.Join(archive, "streams", "t", "dirdir"))) == 1
+	})
+	if st := s.ArchiveState(); st.Failing || st.Location != archive+"/streams/t/dirdir" {
+		t.Fatalf("the archive's state: %+v", st)
+	}
+}
+
+// With no local dir a stream has no local dir state, and its rows go
+// straight to the archive.
+func TestNoLocalDir(t *testing.T) {
+	tel, err := newProcess(processConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tel.Close()
+	s, err := tel.CreateStream("t/nolocal", testSchema(), StreamOptions{Archive: t.TempDir(),
+		Memory:  &MemoryOptions{Rows: 400},
+		Parquet: &ParquetOptions{CheckpointSeconds: 0.05}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.LocalDirState() != nil || s.LocalDirRowNumber() != -1 {
+		t.Fatalf("a stream with no local dir: state %+v, row %d", s.LocalDirState(), s.LocalDirRowNumber())
+	}
+	writeRows(t, s, 0, 10)
+	waitUntil(t, "row 9 in the archive", func() bool { return s.ArchiveRowNumber() == 9 })
 }

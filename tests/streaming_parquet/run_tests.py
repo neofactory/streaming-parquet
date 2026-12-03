@@ -1507,6 +1507,77 @@ def _():
         assert ticket() is None, "close deletes the ticket"
 
 
+@test("a cut archives at once: the finished file is in the archive long before the archive interval, and the two row numbers say where the rows are")
+def _():
+    from parquet_checkpoint import FakeS3
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = FakeS3(part_min=4096)
+        s = sp.create_stream("v2test/cutnow", SCHEMA, memory=MemoryOptions(rows=500),
+                             archive=archive, local_dir=tmp,
+                             parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=3600))
+        assert s.get_local_dir_row_number() == -1 and s.get_archive_row_number() == -1
+        fill(s, 30)                      # the first pass goes with the first commit
+        wait_for(lambda: s.get_local_dir_row_number() == 29, what="row 29 in the local dir")
+        time.sleep(0.3)                  # the next pass is an hour away
+        fill(s, 12, start=30)
+        wait_for(lambda: s.get_local_dir_row_number() == 41, what="row 41 in the local dir")
+        assert s.get_archive_row_number() < 41, "the archive is behind by the interval"
+        s.cut()
+        wait_for(lambda: s.get_archive_row_number() == 41, timeout=5.0,
+                 what="row 41 in the archive, at once after the cut")
+        wait_for(lambda: s.archive_state().not_archived == [], timeout=5.0,
+                 what="no finished file is left to archive")
+        finished = [n for n in archive.list('') if n.endswith('.parquet')]
+        assert len(finished) == 1, finished
+        assert s.get_in_progress_parquet_file() is None
+        s.close()
+
+
+@test("an archive in a directory behind a local dir: written in the local dir, archived to the directory, one rule for every kind of archive")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        archive, local = os.path.join(tmp, "archive"), os.path.join(tmp, "local")
+        s = sp.create_stream("v2test/dirdir", SCHEMA, memory=MemoryOptions(rows=500),
+                             archive=archive, local_dir=local,
+                             parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=0.05))
+        assert s.local_dir_state() == LocalDirState(
+            failing=False, error=None, location=os.path.join(local, "streams", "v2test/dirdir"))
+        assert s.archive_state().location == os.path.join(archive, "streams", "v2test/dirdir")
+        fill(s, 20)
+        wait_for(lambda: s.get_archive_row_number() == 19, what="row 19 in the archive")
+        assert any(f.endswith('.ckpt') for f in os.listdir(s.local_dir_state().location))
+        s.cut()
+        folder = os.path.join(archive, "streams", "v2test/dirdir")
+        def archived_rows():
+            names = [f for f in os.listdir(folder) if f.endswith(".parquet")] \
+                if os.path.isdir(folder) else []
+            return [[int(v) for v in pq.read_table(os.path.join(folder, f))
+                     .column("tv").to_pylist()] for f in sorted(names)]
+        wait_for(lambda: archived_rows() == [list(range(20))],
+                 what="the finished file in the archive directory")
+        assert os.path.exists(os.path.join(archive, "tickets", "v2test", "dirdir.json"))
+        s.close()
+
+
+@test("no local dir is given: nothing is written on this machine but the lock file, and with no archive either parquet is refused")
+def _():
+    from parquet_checkpoint import FakeS3
+    archive = FakeS3(part_min=4096)
+    s = sp.create_stream("v2test/nolocal", SCHEMA, memory=MemoryOptions(rows=500),
+                         archive=archive, parquet=ParquetOptions(checkpoint_seconds=0.05))
+    assert s.local_dir_state() is None and s.get_local_dir_row_number() == -1
+    fill(s, 10)
+    wait_for(lambda: s.get_archive_row_number() == 9, what="row 9 in the archive")
+    assert s.archive_state().not_archived == []
+    s.close()
+    try:
+        sp.create_stream("v2test/nowhere", SCHEMA, parquet=ParquetOptions())
+    except ValueError as e:
+        assert "no archive and no local_dir" in str(e), e
+    else:
+        raise AssertionError("parquet with nowhere to write was accepted")
+
+
 @test("ticket: a bucket behind a local dir lists what the bucket holds -- "
       "rows uploaded, the remote checkpoint's path, the upload interval as the beat")
 def _():

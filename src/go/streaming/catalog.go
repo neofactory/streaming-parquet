@@ -61,7 +61,7 @@ type catalog struct {
 	folder  string // the stream's folder in the archive, ending in "/"
 	sink    pqc.Sink
 	vs      pqc.Versioned
-	archive *archiveState
+	archive *archiveRecord
 	log     *slog.Logger
 	// writeTicket writes the stream's ticket now; false when it could
 	// not. Nil: the stream has no ticket.
@@ -91,7 +91,7 @@ type catalog struct {
 	cat *C.SpCatalog // the pass goroutine's alone
 }
 
-func newCatalog(name, folder string, sink pqc.Sink, archive *archiveState, writeTicket func() bool, log *slog.Logger) *catalog {
+func newCatalog(name, folder string, sink pqc.Sink, archive *archiveRecord, writeTicket func() bool, log *slog.Logger) *catalog {
 	vs, ok := sink.(pqc.Versioned)
 	if !ok {
 		return nil // a sink that cannot publish by version: no catalog
@@ -293,7 +293,7 @@ func (c *catalog) pass() (map[string]bool, error) {
 			return nil, err
 		}
 		c.log.Warn(fmt.Sprintf("[%s] catalog: %v since this writer's last "+
-			"upload; fetching it again", c.name, err))
+			"write; fetching it again", c.name, err))
 	}
 	return nil, fmt.Errorf("the published catalog changed under three passes "+
 		"in a row: another writer is updating it (%w)", err)

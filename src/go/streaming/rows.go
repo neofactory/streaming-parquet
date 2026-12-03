@@ -290,8 +290,9 @@ func newestOf(r *ring.Ring, rows int64, columns []string) (arrow.Table, error) {
 // MemoryState is what a stream, or a reader, holds in memory right now.
 type MemoryState struct {
 	Rows             int64 // committed rows readable from memory
-	RowsOnlyInMemory int64 // of those, rows not yet written to a file (0 for a reader that writes none)
+	RowsOnlyInMemory int64 // of those, rows in no file yet, in the local dir or in the archive (0 for a reader that writes none)
 	Capacity         int64 // rows the memory can hold
+	LostRows         int64 // rows that left memory before they were written to a file; it never resets
 }
 
 func rowsIn(r *ring.Ring) int64 {
@@ -350,10 +351,20 @@ func (s *Stream) ArrowTableNewest(rows int64, columns ...string) (arrow.Table, e
 	return newestOf(s.ring, rows, columns)
 }
 
+// lostRows is the count of rows the ring reused before they were written.
+func (s *Stream) lostRows() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pw == nil {
+		return 0
+	}
+	return s.pw.lost()
+}
+
 // MemoryState answers what the stream holds in memory right now.
 func (s *Stream) MemoryState() MemoryState {
 	return MemoryState{Rows: rowsIn(s.ring), RowsOnlyInMemory: s.onlyInMemory(),
-		Capacity: s.ringRows}
+		Capacity: s.ringRows, LostRows: s.lostRows()}
 }
 
 // ---- a reader -----------------------------------------------------------------
@@ -409,7 +420,13 @@ func (a *Attached) ArrowTableNewest(rows int64, columns ...string) (arrow.Table,
 
 // MemoryState answers what this reader holds in memory right now.
 func (a *Attached) MemoryState() MemoryState {
-	return MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
+	st := MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
+	a.mu.Lock()
+	if a.pw != nil { // a reader that writes files of its own
+		st.LostRows = a.pw.lost()
+	}
+	a.mu.Unlock()
+	return st
 }
 
 // WaitConnected waits until the reader has its first connection, so

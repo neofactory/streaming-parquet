@@ -43,20 +43,20 @@ import (
 // one, made at its first call (theProcess). A test makes more than
 // one, to be two writers in one test process.
 type process struct {
-	log    *slog.Logger
-	flight *flightFace
-	archive  string // the archive of a call that names none; "" = the environment's
+	log     *slog.Logger
+	flight  *flightFace
+	archive string // the archive of a call that names none; "" = the environment's
 
-	mu      sync.Mutex
-	streams map[string]*Stream
-	readers map[*Attached]struct{}
-	archives  map[string]ticketArchive // the ticket archive of each archive used
-	sinks   map[string]pqc.Sink    // where the files of each archive used go
+	mu       sync.Mutex
+	streams  map[string]*Stream
+	readers  map[*Attached]struct{}
+	archives map[string]ticketArchive // the ticket archive of each archive used
+	sinks    map[string]pqc.Sink      // where the files of each archive used go
 }
 
 // processConfig is what newProcess takes.
 type processConfig struct {
-	Archive      string
+	Archive    string
 	FlightAddr string
 	Logger     *slog.Logger
 }
@@ -110,45 +110,31 @@ func (t *process) resolve(archive string) (string, ticketArchive, error) {
 	return archive, tickets, nil
 }
 
-// localDir is the default local dir: the local directory a bucket archive is
-// written through (the Python DEFAULT_LOCK_DIR).
-func localDir() string { return lockDir("") }
-
-// places answers where a stream's files go: the first copy, and the
-// archive it is uploaded to (nil when the first copy is the archive).
+// places answers where a stream's files go: where the writer writes,
+// and the archive that is copied to (nil when the writer writes straight
+// to the archive, or the stream has none).
 //
-//	a directory archive            written straight into; the local dir is not used
-//	a bucket archive, a local dir      the first copy in the local dir, uploaded to the bucket
-//	a bucket archive, no local dir     the bucket is the first copy
-//	no archive                     the local dir is the only copy
-func (t *process) places(archive, localDir string, noLocalDir bool, name string) (first, remote pqc.Sink, err error) {
-	local := func() (pqc.Sink, error) {
-		if localDir == "" {
-			localDir = localDir()
-		}
-		ds, err := pqc.NewDirSink(localDir)
-		if err != nil {
-			return nil, fmt.Errorf("stream %s: the local dir %s: %w", name, localDir, err)
-		}
-		return ds, nil
+//	a local dir and an archive   written in the local dir, copied to the archive
+//	an archive, no local dir     written straight to the archive
+//	a local dir, no archive      the local dir is the only copy
+func (t *process) places(archive, localDir string, name string) (first, archiveSink pqc.Sink, err error) {
+	if archive == "" && localDir == "" {
+		return nil, nil, fmt.Errorf("stream %s has no archive and no local dir: "+
+			"nowhere to write parquet", name)
 	}
-	if archive == "" {
-		if noLocalDir {
-			return nil, nil, fmt.Errorf("stream %s has no archive and no localDir: "+
-				"nowhere to write parquet", name)
+	if archive != "" {
+		if archiveSink, err = t.files(archive); err != nil {
+			return nil, nil, err
 		}
-		first, err = local()
-		return first, nil, err
 	}
-	root, err := t.files(archive)
+	if localDir == "" {
+		return archiveSink, nil, nil
+	}
+	ds, err := pqc.NewDirSink(localDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("stream %s: the local dir %s: %w", name, localDir, err)
 	}
-	if _, _, bucket := parseS3Root(archive); !bucket || noLocalDir {
-		return root, nil, nil
-	}
-	first, err = local()
-	return first, root, err
+	return ds, archiveSink, nil
 }
 
 // files answers where the files of an archive go: the archive itself, a

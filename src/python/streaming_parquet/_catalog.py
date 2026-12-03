@@ -234,7 +234,9 @@ class _DirPublished:
         os.replace(dest + ".tmp", dest)
 
     def list_names(self):
-        return os.listdir(os.path.dirname(self.path))
+        folder = os.path.dirname(self.path)
+        # a folder nothing was written to yet holds nothing, as in a bucket
+        return os.listdir(folder) if os.path.isdir(folder) else []
 
 
 class Catalog:
@@ -494,6 +496,8 @@ class Catalog:
     def _list_finished(self):
         """Full paths of the stream's finished files in the archive, by name."""
         if self._bucket is None:
+            if not os.path.isdir(self.folder):
+                return []       # nothing was written there yet, as in a bucket
             names = [n for n in os.listdir(self.folder)
                      if n.endswith(".parquet")
                      and os.path.isfile(os.path.join(self.folder, n))]

@@ -68,7 +68,7 @@ func TestCatalogRealS3(t *testing.T) {
 		// no local dir: the bucket is the first copy, and the catalog's
 		// conditional upload is what this test is about
 		s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket,
-			NoLocalDir: true, Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})
+			Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func TestCatalogRealS3(t *testing.T) {
 	}
 }
 
-// A local dir uploaded to a real bucket: the uploads, the assembly in the
+// A local dir uploaded to a real bucket: the toArchive, the assembly in the
 // bucket and the catalog as S3 does them. Runs only when
 // SP_TEST_S3_BUCKET names a bucket; it writes under
 // streams/test/go-local dir-check/ there, and the stream's ticket at
@@ -149,7 +149,7 @@ func TestLocalDirRealS3(t *testing.T) {
 	}
 	defer tel.Close()
 	localDir := t.TempDir()
-	s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket, LocalDir: local dir,
+	s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket, LocalDir: localDir,
 		Memory:  &MemoryOptions{Rows: 2000},
 		Parquet: &ParquetOptions{CheckpointSeconds: 0.5, ArchiveSeconds: 1}})
 	if err != nil {
@@ -160,14 +160,14 @@ func TestLocalDirRealS3(t *testing.T) {
 		deadline := time.Now().Add(60 * time.Second)
 		for !cond() {
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out: %s; upload %+v, files %+v", what, s.UploadState(), s.ArchiveState())
+				t.Fatalf("timed out: %s; local dir %+v, archive %+v", what, s.LocalDirState(), s.ArchiveState())
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	t0 := time.Now()
 	writeRows(t, s, 0, 300)
-	wait("row 299 in the local dir", func() bool { return s.DurableRowNumber() == 299 })
+	wait("row 299 in the local dir", func() bool { return s.LocalDirRowNumber() == 299 })
 	wait("the first version in the bucket", func() bool {
 		names, err := mine.List("")
 		if err != nil {
@@ -185,9 +185,9 @@ func TestLocalDirRealS3(t *testing.T) {
 	writeRows(t, s, 300, 200)
 	wait("the first file finished in the bucket and listed", func() bool {
 		st := s.ArchiveState()
-		return st.CatalogFiles == 1 && len(s.UploadState().Pending) == 0
+		return st.CatalogFiles == 1 && len(st.NotArchived) == 0
 	})
-	if st := s.UploadState(); st.Failing {
+	if st := s.ArchiveState(); st.Failing {
 		t.Fatalf("upload: %+v", st)
 	}
 	if err := s.Close(); err != nil {

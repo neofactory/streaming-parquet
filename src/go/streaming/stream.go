@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ type Stream struct {
 	Name string
 
 	proc     *process
-	root     string      // the stream's archive, "" for none
+	root     string        // the stream's archive, "" for none
 	tickets  ticketArchive // where its ticket goes; nil with no archive
 	ring     *ring.Ring
 	ringRows int64
@@ -38,28 +39,29 @@ type Stream struct {
 	// takes io first, then mu.
 	mu       sync.Mutex
 	io       sync.Mutex
-	pw     *parquetWriter       // nil until a StartParquet
+	pw       *parquetWriter  // nil until a StartParquet
 	parquet  *ParquetOptions // the options the files are written with; nil = none yet
 	failing  bool            // the last write failed
 	errText  string
 	file     string       // the file open right now, "" when none is
 	location atomic.Value // string: where the files land, "" before any
-	durable  atomic.Int64 // the newest row in a file or a checkpoint; -1 for none
+	written  atomic.Int64 // the newest row in a file or a checkpoint, where the writer writes; -1 for none
 
 	wake     chan struct{} // a commit: the work goroutine has rows to look at
 	stopWork chan struct{}
 	workDone sync.WaitGroup
 
-	// The local dir and its upload. A bucket archive is written through a
-	// local dir, and the upload goroutine copies the local dir to the bucket:
-	// the one caller of the parquetWriter's upload, so no two passes overlap.
-	// uploadFailing and uploadError are under mu.
-	localDir      string // "" = none
-	noLocalDir       bool
-	uploadKick    chan chan struct{} // a pass now; the channel given is closed after it
-	uploadStop    chan struct{}
-	uploadFailing bool
-	uploadError   string
+	// The local dir and its archive passes. A stream with a local dir and an
+	// archive writes in the local dir, and the archive goroutine copies the
+	// local dir to the archive: the one caller of the parquetWriter's
+	// archivePass, so no two passes overlap.
+	// archiveFailing and archiveError are under mu.
+	localDir       string             // "" = none
+	passKick       chan chan struct{} // a pass now; the channel given is closed after it
+	passNow        chan struct{}      // a file was ended: a pass now, with no reply
+	passStop       chan struct{}
+	archiveFailing bool
+	archiveError   string
 
 	// Published or internal. pubMu orders Publish, Unpublish and Close.
 	pubMu     sync.Mutex
@@ -69,12 +71,12 @@ type Stream struct {
 
 	// What the archive holds of this run, for the ticket; ticketNow asks
 	// the ticket's goroutine to write it at once: the archive changed.
-	archive     *archiveState
+	archive   *archiveRecord
 	ticketNow chan struct{}
 	// counts this run's writes of the ticket; every Flight answer carries it
 	ticketRevision atomic.Int64
 	ticketBegun    atomic.Int64 // the revision of the newest write begun
-	ticketArchived   atomic.Int64 // the revision of the newest write that worked
+	ticketArchived atomic.Int64 // the revision of the newest write that worked
 
 	// The catalogs of the stream's finished files, one for each folder
 	// it wrote files to (catalog.go). Under mu.
@@ -96,9 +98,10 @@ func (s *Stream) own() error {
 	if s.owner != nil {
 		return nil
 	}
-	// the lock file: in a directory archive, else in the stream's local dir
+	// the lock file is on this machine's disk: in the stream's local dir,
+	// else in a directory archive, else in the default place
 	dir := lockDir(s.root)
-	if s.localDir != "" && (s.root == "" || strings.Contains(strings.TrimPrefix(s.root, "file://"), "://")) {
+	if s.localDir != "" {
 		dir = s.localDir
 	}
 	o, err := s.proc.claim(fmt.Sprintf("CreateStream(%q)", s.Name), dir,
@@ -129,11 +132,12 @@ func (m *MemoryOptions) rows() int64 {
 // stream writes no ticket: this process reads it, and a reader that
 // has its Ticket.
 //
-// LocalDir is the local write-behind copy a bucket archive is written
-// through: on disk, surviving a reboot, copied to the bucket every
-// ParquetOptions.ArchiveSeconds, growing while the bucket cannot be
-// reached. A directory archive is written straight into, and the local dir is
-// not used. A stream with no archive writes its files to the local dir alone.
+// LocalDir is a directory on this machine's disk. Given: the files are
+// written there first, at every checkpoint, and copied to the archive
+// every ParquetOptions.ArchiveSeconds, so the writer goes on while the
+// archive cannot be reached and catches up after. Not given: every
+// checkpoint goes straight to the archive. A stream with a local dir and
+// no archive writes its files to the local dir alone.
 //
 // Memory says how many rows the stream keeps in memory.
 //
@@ -146,9 +150,8 @@ func (m *MemoryOptions) rows() int64 {
 // Internal makes a stream that other processes cannot find or read: no
 // ticket, not served. Publish and Unpublish change it later.
 type StreamOptions struct {
-	Archive    string         // the archive; "" = $STREAMING_PARQUET_ARCHIVE, and with that not set none
-	LocalDir    string         // the local copy a bucket archive is written through; "" = /var/tmp/streaming-parquet/<user>
-	NoLocalDir  bool           // no local copy: the bucket is the first copy
+	Archive  string         // the archive; "" = $STREAMING_PARQUET_ARCHIVE, and with that not set none
+	LocalDir string         // written here first, then copied to the archive; "" = none: straight to the archive
 	Memory   *MemoryOptions // nil = the default: two row groups
 	Parquet  *ParquetOptions
 	Internal bool
@@ -182,13 +185,14 @@ func (t *process) CreateStream(name string, schema *arrow.Schema,
 		return nil, err
 	}
 	s := &Stream{Name: name, proc: t, root: root, tickets: tickets, ring: r, ringRows: ringRows,
-		localDir: o.LocalDir, noLocalDir: o.NoLocalDir,
-		uploadKick: make(chan chan struct{}), uploadStop: make(chan struct{}),
-		run: runStart(), wake: make(chan struct{}, 1),
-		archive: newArchiveState(pqc.SupersededKeep), ticketNow: make(chan struct{}, 1),
+		localDir: o.LocalDir,
+		passKick: make(chan chan struct{}), passStop: make(chan struct{}),
+		passNow: make(chan struct{}, 1),
+		run:     runStart(), wake: make(chan struct{}, 1),
+		archive: newArchiveRecord(pqc.SupersededKeep), ticketNow: make(chan struct{}, 1),
 		stopWork: make(chan struct{})}
-	s.location.Archive("")
-	s.durable.Archive(-1)
+	s.location.Store("")
+	s.written.Store(-1)
 	// Own the stream before anything of it is written: one writer per
 	// stream. An internal stream with no files takes no lock.
 	if !o.Internal || o.Parquet != nil {
@@ -215,7 +219,7 @@ func (t *process) CreateStream(name string, schema *arrow.Schema,
 	t.mu.Unlock()
 	s.workDone.Add(1)
 	go s.work()
-	go s.uploadLoop()
+	go s.archiveLoop()
 	if !o.Internal {
 		if err := s.Publish(); err != nil {
 			s.Close()
@@ -360,8 +364,8 @@ func (s *Stream) write() {
 // wrote records the outcome of a write. Caller holds io and mu.
 func (s *Stream) wrote(err error) {
 	if s.pw != nil {
-		if s.pw.archivedRow > s.durable.Load() {
-			s.durable.Archive(s.pw.archivedRow)
+		if s.pw.writtenRow > s.written.Load() {
+			s.written.Store(s.pw.writtenRow)
 		}
 		s.file = s.pw.fileName
 	}
@@ -370,7 +374,7 @@ func (s *Stream) wrote(err error) {
 		return
 	}
 	if s.failing {
-		s.proc.log.Info(fmt.Sprintf("[%s] archive recovered", s.Name))
+		s.proc.log.Info(fmt.Sprintf("[%s] writing parquet recovered", s.Name))
 		s.failing, s.errText = false, ""
 	}
 }
@@ -378,70 +382,92 @@ func (s *Stream) wrote(err error) {
 // fault records a failure on the parquet path. Caller holds mu.
 func (s *Stream) fault(err error) {
 	if !s.failing {
-		s.proc.log.Error(fmt.Sprintf("[%s] archive failing: %v", s.Name, err))
+		s.proc.log.Error(fmt.Sprintf("[%s] writing parquet is failing: %v", s.Name, err))
 	}
 	s.failing, s.errText = true, err.Error()
 }
 
-// ArchiveState is the standing of a stream's parquet files. A failing
-// archive means rows are durable nowhere but the ring. LostRows never
-// resets: rows the ring reused before they were written. File is the
-// name of the file open right now, "" when none is.
-type ArchiveState struct {
+// LocalDirState is the standing of a stream's local dir: the writes of a
+// stream that has one. A failing local dir means rows are nowhere but
+// the ring. Location is the stream's folder in the local dir.
+type LocalDirState struct {
 	Failing  bool
 	Error    string
-	LostRows int64
 	Location string
-	File     string
+}
+
+// ArchiveState is the standing of a stream's archive.
+//
+// Failing, Error: the last write to the archive failed, and why. For a
+// stream with a local dir that is the copy from it, and loses nothing:
+// the rows wait in the local dir. For a stream with no local dir it is
+// the writes themselves: rows are nowhere but the ring.
+//
+// Location is the stream's folder in the archive. NotArchived names the
+// files finished in the local dir that the archive does not have whole
+// yet (always empty with no local dir).
+type ArchiveState struct {
+	Failing     bool
+	Error       string
+	Location    string
+	NotArchived []string
 	// The catalog of the finished files: how many the published one
 	// lists, and its last pass's failure ("" when fine).
 	CatalogFiles int
 	CatalogError string
 }
 
-// ArchiveState answers the standing of the stream's parquet files: a
-// write fault shows here, not as the result of a call.
-func (s *Stream) ArchiveState() ArchiveState {
+// LocalDirState answers the local dir's standing: a write fault shows
+// here, not as the result of a call. Nil for a stream with no local dir.
+func (s *Stream) LocalDirState() *LocalDirState {
+	if s.localDir == "" {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := ArchiveState{Failing: s.failing, Error: s.errText,
-		Location: s.location.Load().(string), File: s.file}
-	if s.pw != nil {
-		st.LostRows = s.pw.lost()
-		if s.pw.cat != nil {
-			st.CatalogFiles, st.CatalogError = s.pw.cat.state()
+	return &LocalDirState{Failing: s.failing, Error: s.errText,
+		Location: filepath.Join(s.localDir, "streams", s.Name)}
+}
+
+// ArchiveState answers the archive's standing; nil for a stream with no
+// archive. With a local dir it is the copy from the local dir to the
+// archive; with none it is the writes themselves.
+func (s *Stream) ArchiveState() *ArchiveState {
+	if s.root == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := &ArchiveState{Location: strings.TrimSuffix(s.root, "/") + "/streams/" + s.Name}
+	if s.localDir == "" {
+		st.Failing, st.Error = s.failing, s.errText
+	} else {
+		st.Failing, st.Error = s.archiveFailing, s.archiveError
+		if s.pw != nil {
+			st.NotArchived = s.pw.notArchived()
 		}
+	}
+	if s.pw != nil && s.pw.cat != nil {
+		st.CatalogFiles, st.CatalogError = s.pw.cat.state()
 	}
 	return st
 }
 
-// UploadState is the standing of the copy of a local dir to its bucket.
-// Pending names the files ended locally whose copy in the bucket is not
-// finished yet. A failing upload loses no rows: they are in the local dir,
-// and the passes go on.
-type UploadState struct {
-	Failing bool
-	Error   string
-	Pending []string
-}
-
-// UploadState answers the upload's standing; nil for a stream whose
-// first copy is its archive (no local dir in use).
-func (s *Stream) UploadState() *UploadState {
+// InProgressParquetFile answers the name of the Parquet file open right
+// now, "" when none is: the next committed row then opens a new one.
+func (s *Stream) InProgressParquetFile() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pw == nil || s.pw.remote == nil {
-		return nil
-	}
-	return &UploadState{Failing: s.uploadFailing, Error: s.uploadError,
-		Pending: s.pw.pending()}
+	return s.file
 }
 
-// uploadLoop is the stream's upload goroutine: an upload pass every
-// ArchiveSeconds, and one when Close asks. It holds none of the stream's
-// locks during a pass: a bucket that is slow or away never holds up a
-// commit or a write.
-func (s *Stream) uploadLoop() {
+// archiveLoop is the stream's archive goroutine: an archive pass every
+// ArchiveSeconds, one at once when a file is ended (a cut does not wait
+// for the interval), and one when Close asks. It holds none of the
+// stream's locks during a pass: an archive that is slow or away never
+// holds up a commit or a write. A pass that fails is tried again at the
+// interval, not at once.
+func (s *Stream) archiveLoop() {
 	for {
 		var reply chan struct{}
 		s.mu.Lock()
@@ -451,36 +477,37 @@ func (s *Stream) uploadLoop() {
 		}
 		s.mu.Unlock()
 		select {
-		case <-s.uploadStop:
+		case <-s.passStop:
 			return
-		case reply = <-s.uploadKick:
+		case reply = <-s.passKick:
+		case <-s.passNow:
 		case <-time.After(time.Duration(every * float64(time.Second))):
 		}
-		s.uploadOnce()
+		s.passOnce()
 		if reply != nil {
 			close(reply)
 		}
 	}
 }
 
-func (s *Stream) uploadOnce() {
+func (s *Stream) passOnce() {
 	s.mu.Lock()
 	pw := s.pw
 	s.mu.Unlock()
-	if pw == nil || pw.remote == nil {
+	if pw == nil || pw.archiveSink == nil {
 		return
 	}
-	err := pw.upload()
+	err := pw.archivePass()
 	s.mu.Lock()
 	switch {
 	case err != nil:
-		if !s.uploadFailing {
-			s.proc.log.Warn(fmt.Sprintf("[%s] remote upload failing: %v", s.Name, err))
+		if !s.archiveFailing {
+			s.proc.log.Warn(fmt.Sprintf("[%s] the archive pass is failing: %v", s.Name, err))
 		}
-		s.uploadFailing, s.uploadError = true, err.Error()
-	case s.uploadFailing:
-		s.proc.log.Info(fmt.Sprintf("[%s] remote upload recovered", s.Name))
-		s.uploadFailing, s.uploadError = false, ""
+		s.archiveFailing, s.archiveError = true, err.Error()
+	case s.archiveFailing:
+		s.proc.log.Info(fmt.Sprintf("[%s] the archive pass recovered", s.Name))
+		s.archiveFailing, s.archiveError = false, ""
 	}
 	s.mu.Unlock()
 	select { // the ticket says what the archive holds: write it now
@@ -489,22 +516,22 @@ func (s *Stream) uploadOnce() {
 	}
 }
 
-// closingUpload is the upload pass of a stream that closes: with the
-// bucket in reach, the last file's copy there is finished before Close
+// closingPass is the archive pass of a stream that closes: with the
+// archive in reach, the last file is finished there before Close
 // returns. Without, the file stays in the local dir, and the next start's
-// sweep finishes it.
-func (s *Stream) closingUpload() {
+// recovery finishes it.
+func (s *Stream) closingPass() {
 	s.mu.Lock()
 	pw := s.pw
 	s.mu.Unlock()
-	if pw == nil || pw.remote == nil {
+	if pw == nil || pw.archiveSink == nil {
 		return
 	}
 	t0 := time.Now()
 	reply := make(chan struct{})
 	deadline := time.After(3 * time.Second)
 	select {
-	case s.uploadKick <- reply:
+	case s.passKick <- reply:
 	case <-deadline:
 		reply = nil // a pass is running, and did not end
 	}
@@ -513,18 +540,18 @@ func (s *Stream) closingUpload() {
 		case <-reply:
 			return
 		case <-time.After(time.Second):
-			if doing := pw.uploading(); doing != "" {
+			if doing := pw.archiving(); doing != "" {
 				s.proc.log.Info(fmt.Sprintf("[%s] close: %s, %.0f s so far",
 					s.Name, doing, time.Since(t0).Seconds()))
 			}
 		}
 	}
-	doing := pw.uploading()
+	doing := pw.archiving()
 	if doing == "" {
-		doing = "the upload pass"
+		doing = "the archive pass"
 	}
 	s.proc.log.Warn(fmt.Sprintf("[%s] close: still %s after %.0f s; the file is "+
-		"complete in the local dir (%s) and the next start finishes the upload",
+		"complete in the local dir (%s) and the next start archives it",
 		s.Name, doing, time.Since(t0).Seconds(), pw.location))
 }
 
@@ -637,7 +664,7 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 	defer tick.Stop()
 	pub := func() {
 		revision := s.ticketRevision.Load() + 1
-		s.ticketBegun.Archive(revision)
+		s.ticketBegun.Store(revision)
 		t := Ticket{
 			Name: s.Name, Host: localIP(), Port: s.proc.flight.port,
 			Ts:          float64(time.Now().UnixNano()) / 1e9,
@@ -652,7 +679,7 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 			if s.pw.recording() {
 				t.CheckpointSeconds = s.pw.ckptSeconds
 			}
-			if s.pw.remote != nil {
+			if s.pw.archiveSink != nil {
 				t.ArchiveSeconds = s.pw.archiveSeconds
 			}
 		}
@@ -667,10 +694,10 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 			s.proc.log.Error(fmt.Sprintf("[%s] ticket publish error: %v",
 				s.Name, err))
 		} else {
-			s.ticketArchived.Archive(revision)
+			s.ticketArchived.Store(revision)
 		}
 		// after the write: a reader told of a revision finds it in the archive
-		s.ticketRevision.Archive(revision)
+		s.ticketRevision.Store(revision)
 	}
 	pub()
 	for {
@@ -732,7 +759,7 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 		}
 		lost = s.pw.lost()
 	}
-	first, remote, err := s.proc.places(s.root, s.localDir, s.noLocalDir, s.Name)
+	first, archiveSink, err := s.proc.places(s.root, s.localDir, s.Name)
 	if err != nil {
 		return err
 	}
@@ -740,13 +767,19 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	if s.root == "" {
 		catFor = nil // no archive: no reader of one, and no catalog
 	}
-	pw, err := newParquetWriter(s.ring, s.Name, s.run, opts, first, remote, s.archive, catFor, s.proc.log)
+	pw, err := newParquetWriter(s.ring, s.Name, s.run, opts, first, archiveSink, s.archive, catFor, s.proc.log)
 	if err != nil {
 		return err
 	}
 	pw.lostBefore = lost
+	pw.ended = func() { // a file was ended: an archive pass now
+		select {
+		case s.passNow <- struct{}{}:
+		default: // one is asked for already
+		}
+	}
 	s.pw, s.parquet = pw, &opts
-	s.location.Archive(pw.location)
+	s.location.Store(pw.location)
 	err = pw.start(label)
 	s.wrote(err)
 	return err
@@ -809,16 +842,37 @@ func (s *Stream) StopParquet() error {
 	return err
 }
 
-// DurableRowNumber answers the number of the newest row that is in a
-// written piece of a file or in a checkpoint, and -1 when no row is
-// there yet. A program that must acknowledge its input only when the
-// row is safe (a queue consumer) notes NewestRowNumber after its
-// commit, and waits until this number reaches it. The number moves
-// when the stream's goroutine has written, a moment after the commit;
-// a write fault shows in ArchiveState. A row committed while parquet
-// was off is in no file: the number passes it when a later row is
-// written.
-func (s *Stream) DurableRowNumber() int64 { return s.durable.Load() }
+// LocalDirRowNumber answers the number of the newest row that is in the
+// local dir, in a written piece of a file or in a checkpoint; -1 when
+// no row is there yet, and for a stream with no local dir. A program
+// that must acknowledge its input only when the row is safe on this
+// machine (a queue consumer) notes NewestRowNumber after its commit,
+// and waits until this number reaches it. The number moves when the
+// stream's goroutine has written, a moment after the commit; a write
+// fault shows in LocalDirState. A row committed while parquet was off
+// is in no file: the number passes it when a later row is written.
+func (s *Stream) LocalDirRowNumber() int64 {
+	if s.localDir == "" {
+		return -1
+	}
+	return s.written.Load()
+}
+
+// ArchiveRowNumber answers the number of the newest row that is in the
+// archive, in a written piece of a file or in a checkpoint; -1 when no
+// row is there yet, and for a stream with no archive. With a local dir
+// it moves at each archive pass, and after a cut it reaches the cut's
+// last row when the finished file is in the archive. With no local dir
+// it moves at each checkpoint. A fault shows in ArchiveState.
+func (s *Stream) ArchiveRowNumber() int64 {
+	if s.root == "" {
+		return -1
+	}
+	if s.localDir == "" {
+		return s.written.Load()
+	}
+	return s.archive.archivedRow()
+}
 
 // NewestRowNumber answers the number of the newest committed row, and
 // -1 when there is none: after a Commit, the number of the last row
@@ -863,8 +917,8 @@ func (s *Stream) Close() error {
 	s.mu.Unlock()
 	s.io.Unlock()
 
-	s.closingUpload()
-	close(s.uploadStop)
+	s.closingPass()
+	close(s.passStop)
 
 	// The catalog lists the last file before the stream goes, when it
 	// can in a few seconds; the ticket must still be there for it.

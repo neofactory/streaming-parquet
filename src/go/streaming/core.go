@@ -412,38 +412,38 @@ func (w *writePlan) plan(forceRowGroup bool, lo, hi int64) (kind int, from, to, 
 
 // ---- what the archive holds (sp.h: WHAT THE ARCHIVE HOLDS) ----
 
-// archiveState is what the archive holds of one stream's run, in the core:
+// archiveRecord is what the archive holds of one stream's run, in the core:
 // the ticket's archived row and files. It has its own lock: the stream's
 // goroutine writes it and the ticket's goroutine reads it.
 //
 // The calls that tell it what landed fail only when memory is out; the
 // first such error is kept, and fill, which every ticket write makes,
 // returns it.
-type archiveState struct {
+type archiveRecord struct {
 	mu     sync.Mutex
 	p      *C.SpArchive
 	failed error
 }
 
-func newArchiveState(keep time.Duration) *archiveState {
+func newArchiveRecord(keep time.Duration) *archiveRecord {
 	var r report
-	st := &archiveState{}
+	st := &archiveRecord{}
 	if C.sp_archive_new(C.double(keep.Seconds()), &st.p, &r.c) != 0 {
 		panic(fmt.Sprintf("streaming: the archive state, keep %v: %v", keep, r.err()))
 	}
-	runtime.SetFinalizer(st, func(st *archiveState) { C.sp_archive_free(st.p) })
+	runtime.SetFinalizer(st, func(st *archiveRecord) { C.sp_archive_free(st.p) })
 	return st
 }
 
 // took notes a call's failure. The caller holds mu.
-func (st *archiveState) took(r *report) {
+func (st *archiveRecord) took(r *report) {
 	if err := r.err(); err != nil && st.failed == nil {
 		st.failed = err
 	}
 }
 
 // begins: the file's first row has the stream row number firstRow.
-func (st *archiveState) begins(file string, firstRow int64) {
+func (st *archiveRecord) begins(file string, firstRow int64) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
@@ -455,7 +455,7 @@ func (st *archiveState) begins(file string, firstRow int64) {
 
 // archived: the checkpoint version is written and in the archive; it holds
 // finalRows in finished row groups, and rows in all.
-func (st *archiveState) archived(file string, version int, checkpoint string, finalRows, rows int64) {
+func (st *archiveRecord) archived(file string, version int, checkpoint string, finalRows, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
@@ -468,10 +468,10 @@ func (st *archiveState) archived(file string, version int, checkpoint string, fi
 	st.took(&r)
 }
 
-// covers: a checkpoint version is written in the first copy, which is
+// covers: a checkpoint version is written where the writer writes, which is
 // not the archive (a local dir): it holds finalRows in finished row groups,
-// and rows in all. The archive has it when the upload sends it (inArchive).
-func (st *archiveState) covers(file string, version int, checkpoint string, finalRows, rows int64) {
+// and rows in all. The archive has it when an archive pass copies it (inArchive).
+func (st *archiveRecord) covers(file string, version int, checkpoint string, finalRows, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
@@ -482,9 +482,9 @@ func (st *archiveState) covers(file string, version int, checkpoint string, fina
 	st.took(&r)
 }
 
-// inArchive: the upload put the checkpoint version in the archive; it holds
+// inArchive: an archive pass put the checkpoint version in the archive; it holds
 // rows of the file.
-func (st *archiveState) inArchive(file string, version int, checkpoint string, rows int64) {
+func (st *archiveRecord) inArchive(file string, version int, checkpoint string, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
@@ -496,7 +496,7 @@ func (st *archiveState) inArchive(file string, version int, checkpoint string, r
 }
 
 // finished: the file is finished in the archive; it leaves the ticket.
-func (st *archiveState) finished(file string) {
+func (st *archiveRecord) finished(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
@@ -508,7 +508,7 @@ func (st *archiveState) finished(file string) {
 
 // kept: a file an earlier run finished, found beside its checkpoint
 // version; readers may have been told of it.
-func (st *archiveState) kept(file string, version int, checkpoint string) {
+func (st *archiveRecord) kept(file string, version int, checkpoint string) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
@@ -521,7 +521,7 @@ func (st *archiveState) kept(file string, version int, checkpoint string) {
 
 // awaits: the file is finished in the archive with its checkpoints kept;
 // it stays in the ticket until the catalog lists it.
-func (st *archiveState) awaits(file string) {
+func (st *archiveRecord) awaits(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
@@ -536,7 +536,7 @@ func (st *archiveState) awaits(file string) {
 // and the ticket names that version: a ticket with the version and one
 // of the files would give a view the file's rows twice. True when a
 // file left the ticket.
-func (st *archiveState) listed(files []string, version string) bool {
+func (st *archiveRecord) listed(files []string, version string) bool {
 	cv := C.CString(version)
 	defer C.free(unsafe.Pointer(cv))
 	st.mu.Lock()
@@ -560,14 +560,14 @@ func (st *archiveState) listed(files []string, version string) bool {
 }
 
 // dropped: the ticket without the listed files is written.
-func (st *archiveState) dropped() {
+func (st *archiveRecord) dropped() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	C.sp_archive_dropped(st.p)
 }
 
 // due: the files whose checkpoints are due for deletion now.
-func (st *archiveState) due() []string {
+func (st *archiveRecord) due() []string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var out []string
@@ -581,7 +581,7 @@ func (st *archiveState) due() []string {
 }
 
 // discarded: the file's checkpoints are deleted.
-func (st *archiveState) discarded(file string) {
+func (st *archiveRecord) discarded(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
@@ -591,9 +591,16 @@ func (st *archiveState) discarded(file string) {
 	st.took(&r)
 }
 
+// archivedRow is the newest row of this run the archive holds; -1 for none.
+func (st *archiveRecord) archivedRow() int64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return int64(C.sp_archive_archived_row(st.p))
+}
+
 // fill puts what the archive holds into t: the archived row and when, the
 // keep time, the files. where is the stream's folder, ending in "/".
-func (st *archiveState) fill(t *Ticket, where string) error {
+func (st *archiveRecord) fill(t *Ticket, where string) error {
 	var r report
 	var ct *C.SpTicket
 	if C.sp_ticket_new(&ct, &r.c) != 0 {

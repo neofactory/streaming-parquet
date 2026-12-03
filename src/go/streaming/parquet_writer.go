@@ -21,7 +21,7 @@ import (
 // attached streams — any ring can archive; which ring you hold is not
 // a privilege level. It consumes committed rows [cursor, committed)
 // from the ring and writes them through a pqc.Writer (chunks + THE
-// checkpoint; crash-durable, live-readable, finalized on rotate).
+// checkpoint; safe through a crash, readable while written, finished on rotate).
 //
 // Its work is in two parts. plan decides that a write is due and pins
 // its rows; that is cheap, and a Stream does it in Commit. write does the
@@ -35,25 +35,30 @@ type parquetWriter struct {
 	schema   *arrow.Schema
 	name     string
 	run      string // the writer's run: every file records it as sp_run
-	location string // where the first copy is: the local directory, or the sink's URI
+	location string // where the writer writes: the stream's folder in the local dir, or the sink's URI
 	sink     pqc.Sink
-	// With a local dir: sink is the local dir's folder, and remote the archive's.
-	// An upload for each file in flight copies it to the archive and ends it
-	// there (pqc.Upload: the core's rules). Nil: the first copy is the
-	// archive.
-	remote          pqc.Sink
-	archiveLocation string // the stream's folder in the archive: what the ticket says
-	uploadMu        sync.Mutex
-	uploads         []*pqc.Upload // the open file's, and each ended file's until it is done
-	live            string        // the name of the open file, "" for none
-	remoteSwept     bool          // the remote half of the start sweep runs in the first pass
-	archiveSeconds  float64       // the interval of the upload's passes
-	label           string
-	wp              *writePlan
-	archive         *archiveState // what the archive holds, for the ticket; the owner's
-	cat             *catalog      // the catalog of the finished files; nil = none is kept
-	log             *slog.Logger
-	lostBefore      int64 // rows lost under this stream's earlier options
+	// With a local dir and an archive: sink is the local dir's folder, and
+	// archiveSink the archive's. A pqc.Upload for each file the archive
+	// does not have whole copies it to the archive and ends it there (the
+	// core's rules). Nil: the writer writes straight to the archive, or
+	// the stream has none.
+	archiveSink      pqc.Sink
+	archiveLocation  string // the stream's folder in the archive: what the ticket says
+	passMu           sync.Mutex
+	toArchive        []*pqc.Upload // the open file's, and each ended file's until it is done
+	live             string        // the name of the open file, "" for none
+	archiveRecovered bool          // the archive's half of the recovery at a start runs in the first pass
+	archiveSeconds   float64       // the interval of the archive passes
+	label            string
+	wp               *writePlan
+	archive          *archiveRecord // what the archive holds, for the ticket; the owner's
+	cat              *catalog       // the catalog of the finished files; nil = none is kept
+	log              *slog.Logger
+	lostBefore       int64 // rows lost under this stream's earlier options
+	// ended is called when a file is ended in a local dir that is copied
+	// to an archive: the stream asks for an archive pass at once. It must
+	// not block: the caller holds the stream's locks. Nil: nothing to do.
+	ended func()
 
 	// The writes owed, oldest first: each a row range, pinned when it
 	// became due. plan adds to it; write does its head.
@@ -65,10 +70,10 @@ type parquetWriter struct {
 	compression     compress.Compression
 	dictionary      []string // columns written with a dictionary; every other column has none
 
-	w           *pqc.Writer
-	fileSchema  *arrow.Schema
-	fileName    string
-	archivedRow int64 // the newest row in a written piece or a checkpoint; -1 for none
+	w          *pqc.Writer
+	fileSchema *arrow.Schema
+	fileName   string
+	writtenRow int64 // the newest row in a written piece or a checkpoint; -1 for none
 }
 
 // recording reports whether rows are being planned into files.
@@ -92,7 +97,7 @@ type ParquetOptions struct {
 	Dictionary         []string // top-level columns to dictionary-encode; default none
 }
 
-// defaultArchiveSeconds is the interval of the upload's passes when the
+// defaultArchiveSeconds is the interval of the archive passes when the
 // options give none (the Python ParquetOptions.archive_seconds default).
 const defaultArchiveSeconds = 5.0
 
@@ -132,13 +137,13 @@ func ringSizes(name string, ringRows, rowGroupRows int64) (int64, int64, error) 
 // catFor answers the catalog of the files in a folder; nil (a reader
 // that writes files) keeps none: a finished file's checkpoints are
 // deleted at once, and no ticket names the file after it.
-// files is where the first copy goes: the stream's folder in it is
-// streams/<name>/. remote, when not nil, is the archive that first copy is
-// uploaded to (files is then the local dir).
-func newParquetWriter(r *ring.Ring, name, run string, o ParquetOptions, files, remote pqc.Sink, archive *archiveState,
+// files is where the writer writes: the stream's folder in it is
+// streams/<name>/. archiveSink, when not nil, is the archive that is
+// copied to (files is then the local dir).
+func newParquetWriter(r *ring.Ring, name, run string, o ParquetOptions, files, archiveSink pqc.Sink, archive *archiveRecord,
 	catFor func(sink pqc.Sink, folder string) *catalog, log *slog.Logger) (*parquetWriter, error) {
 	if archive == nil {
-		archive = newArchiveState(pqc.SupersededKeep)
+		archive = newArchiveRecord(pqc.SupersededKeep)
 	}
 	// The layout, the same under a directory and under a bucket:
 	// <root>/streams/<name>/<files>, the ticket at <root>/tickets/<name>.json.
@@ -162,7 +167,7 @@ func newParquetWriter(r *ring.Ring, name, run string, o ParquetOptions, files, r
 		o.ArchiveSeconds = defaultArchiveSeconds
 	}
 	a := &parquetWriter{
-		archivedRow:     -1,
+		writtenRow:      -1,
 		wp:              wp,
 		log:             log,
 		archive:         archive,
@@ -180,20 +185,20 @@ func newParquetWriter(r *ring.Ring, name, run string, o ParquetOptions, files, r
 		compression:     comp,
 		dictionary:      o.Dictionary,
 	}
-	archiveSink := sink
-	if remote != nil {
-		a.remote = remote.Sub("streams/" + name)
-		a.archiveLocation = a.remote.URI()
-		archiveSink = a.remote
+	readSink := sink // where readers read: the archive's folder when there is a copy to make
+	if archiveSink != nil {
+		a.archiveSink = archiveSink.Sub("streams/" + name)
+		a.archiveLocation = a.archiveSink.URI()
+		readSink = a.archiveSink
 	}
 	if catFor != nil {
 		// the catalog is the archive's: readers of the archive read it
-		a.cat = catFor(archiveSink, strings.TrimSuffix(a.archiveLocation, "/")+"/")
+		a.cat = catFor(readSink, strings.TrimSuffix(a.archiveLocation, "/")+"/")
 		if a.cat != nil {
 			a.cat.setCopySeconds(o.CatalogCopySeconds)
 		}
 	}
-	if err := a.bootSweep(); err != nil {
+	if err := a.recoverAtStart(); err != nil {
 		return nil, err
 	}
 	if a.cat != nil {
@@ -202,7 +207,7 @@ func newParquetWriter(r *ring.Ring, name, run string, o ParquetOptions, files, r
 	return a, nil
 }
 
-// bootSweep finalizes checkpoints a crashed prior run left behind in
+// recoverAtStart finalizes checkpoints a crashed prior run left behind in
 // this stream's directory.
 // hasCheckpoint reports whether file name has any checkpoint version.
 // FileCutBytes: a file is cut when its row groups reach this many
@@ -222,22 +227,22 @@ func (a *parquetWriter) hasCheckpoint(name string) bool {
 // files: a finished file's versions then stay until the catalog lists it.
 func (a *parquetWriter) keeps() bool { return a.cat != nil }
 
-// addUpload gives file name an upload. Caller does not hold uploadMu.
-func (a *parquetWriter) addUpload(name string) error {
-	m, err := pqc.NewUpload(name, a.sink, a.remote, pqc.SupersededKeep)
+// addToArchive gives file name its copier to the archive. Caller does not hold passMu.
+func (a *parquetWriter) addToArchive(name string) error {
+	m, err := pqc.NewUpload(name, a.sink, a.archiveSink, pqc.SupersededKeep)
 	if err != nil {
 		return err
 	}
-	a.uploadMu.Lock()
-	a.uploads = append(a.uploads, m)
-	a.uploadMu.Unlock()
+	a.passMu.Lock()
+	a.toArchive = append(a.toArchive, m)
+	a.passMu.Unlock()
 	return nil
 }
 
-func (a *parquetWriter) inFlight(name string) bool {
-	a.uploadMu.Lock()
-	defer a.uploadMu.Unlock()
-	for _, m := range a.uploads {
+func (a *parquetWriter) archiveOwed(name string) bool {
+	a.passMu.Lock()
+	defer a.passMu.Unlock()
+	for _, m := range a.toArchive {
 		if m.Name() == name {
 			return true
 		}
@@ -245,13 +250,13 @@ func (a *parquetWriter) inFlight(name string) bool {
 	return false
 }
 
-// pending names the files ended locally whose copy in the archive is not
-// finished yet.
-func (a *parquetWriter) pending() []string {
-	a.uploadMu.Lock()
-	defer a.uploadMu.Unlock()
+// notArchived names the files finished in the local dir that the archive
+// does not have whole yet.
+func (a *parquetWriter) notArchived() []string {
+	a.passMu.Lock()
+	defer a.passMu.Unlock()
 	var out []string
-	for _, m := range a.uploads {
+	for _, m := range a.toArchive {
 		if m.Name() != a.live {
 			out = append(out, m.Name())
 		}
@@ -283,98 +288,99 @@ func unfinished(sink pqc.Sink) (files []string, newest map[string]pqc.Version, e
 	return files, newest, nil
 }
 
-// bootSweep deals with the checkpoint versions an earlier run left in
-// this stream's folder of the first copy. The stream owns its name, so
+// recoverAtStart deals with the checkpoint versions an earlier run left in
+// this stream's folder where the writer writes. The stream owns its name, so
 // every one is a leftover. What to do with each file is the core's rule
 // (pqc.h: THE SWEEP AT START).
-func (a *parquetWriter) bootSweep() error {
+func (a *parquetWriter) recoverAtStart() error {
 	files, newest, err := unfinished(a.sink)
 	if err != nil {
 		return err
 	}
 	for _, final := range files {
 		v := newest[final]
-		switch pqc.SweepLocal(a.sink.Exists(final), a.remote != nil, a.keeps()) {
+		switch pqc.SweepLocal(a.sink.Exists(final), a.archiveSink != nil, a.keeps()) {
 		case pqc.SweepAwaitCatalog:
 			// finished before the crash; its versions stay until the
 			// catalog lists the file
 			a.archive.kept(final, v.Seq, v.Object)
 			a.cat.await(final)
-			a.log.Info(fmt.Sprintf("[%s] boot sweep: kept %s",
+			a.log.Info(fmt.Sprintf("[%s] recovery at start: kept %s",
 				a.name, a.location+"/"+final))
-		case pqc.SweepDiscard: // a local dir's copy: no reader is told of it
+		case pqc.SweepDiscard: // in a local dir: no reader is told of it
 			if err := pqc.DiscardCheckpoints(final, a.sink); err != nil {
-				return fmt.Errorf("boot sweep %s: %w", final, err)
+				return fmt.Errorf("recovery at start %s: %w", final, err)
 			}
 		case pqc.SweepUpload:
-			// pending: its passes send it and end it
-			if err := a.addUpload(final); err != nil {
-				return fmt.Errorf("boot sweep %s: %w", final, err)
+			// its archive passes copy it and end it
+			if err := a.addToArchive(final); err != nil {
+				return fmt.Errorf("recovery at start %s: %w", final, err)
 			}
-			a.log.Info(fmt.Sprintf("[%s] boot sweep: %s pending its copy in the archive",
+			a.log.Info(fmt.Sprintf("[%s] recovery at start: %s waits for its copy in the archive",
 				a.name, a.location+"/"+final))
 		default:
 			status, err := pqc.Finalize(final, a.sink)
 			if err != nil {
-				return fmt.Errorf("boot sweep %s: %w", final, err)
+				return fmt.Errorf("recovery at start %s: %w", final, err)
 			}
-			a.log.Info(fmt.Sprintf("[%s] boot sweep: %s %s",
+			a.log.Info(fmt.Sprintf("[%s] recovery at start: %s %s",
 				a.name, status, a.location+"/"+final))
 		}
 	}
 	return nil
 }
 
-// sweepRemote is the archive's half of the start sweep, in the first
-// upload pass, so that an archive that cannot be reached at start delays
-// the upload and never the stream.
-func (a *parquetWriter) sweepRemote() error {
-	files, newest, err := unfinished(a.remote)
+// recoverArchive is the archive's half of the recovery at a start, in the
+// first archive pass, so that an archive that cannot be reached at start
+// delays the archiving and never the stream.
+func (a *parquetWriter) recoverArchive() error {
+	files, newest, err := unfinished(a.archiveSink)
 	if err != nil {
 		return err
 	}
 	for _, final := range files {
 		v := newest[final]
-		switch pqc.SweepRemote(a.remote.Exists(final), a.keeps(), a.inFlight(final)) {
+		switch pqc.SweepRemote(a.archiveSink.Exists(final), a.keeps(), a.archiveOwed(final)) {
 		case pqc.SweepAwaitCatalog:
 			a.archive.kept(final, v.Seq, v.Object)
 			a.cat.await(final)
 		case pqc.SweepDiscard:
-			if err := pqc.DiscardCheckpoints(final, a.remote); err != nil {
+			if err := pqc.DiscardCheckpoints(final, a.archiveSink); err != nil {
 				return err
 			}
 		case pqc.SweepUpload:
 			// its local file was assembled and the crash came before the
-			// archive's: an upload finishes it from the archive's own objects
-			if err := a.addUpload(final); err != nil {
+			// archive's: a copier finishes it from the archive's own objects
+			if err := a.addToArchive(final); err != nil {
 				return err
 			}
 			a.archive.kept(final, v.Seq, v.Object) // its version is in the archive
-			a.log.Info(fmt.Sprintf("[%s] archive sweep: %s pending its assembly",
+			a.log.Info(fmt.Sprintf("[%s] recovery of the archive: %s waits for its assembly there",
 				a.name, final))
 		}
 	}
 	return nil
 }
 
-// upload is one upload pass over every file in flight: the open file's
-// newest version goes to the archive; a file the writer ended is sent,
-// assembled locally and then in the archive. An error ends the pass; the
-// next one goes on from what was done. The stream's upload goroutine
+// archivePass is one pass over every file the archive does not have
+// whole: the open file's newest version goes to the archive; a file the
+// writer ended is copied, assembled in the local dir and then in the
+// archive. An error ends the pass; the next one goes on from what was
+// done. The stream's archive goroutine
 // calls it, with none of the stream's locks held: the archive may be slow
 // or away, and the writer is not held up.
-func (a *parquetWriter) upload() error {
-	if !a.remoteSwept {
-		if err := a.sweepRemote(); err != nil {
+func (a *parquetWriter) archivePass() error {
+	if !a.archiveRecovered {
+		if err := a.recoverArchive(); err != nil {
 			return err
 		}
-		a.remoteSwept = true
+		a.archiveRecovered = true
 	}
-	a.uploadMu.Lock()
-	uploads := append([]*pqc.Upload(nil), a.uploads...)
+	a.passMu.Lock()
+	toArchive := append([]*pqc.Upload(nil), a.toArchive...)
 	live := a.live
-	a.uploadMu.Unlock()
-	for _, m := range uploads {
+	a.passMu.Unlock()
+	for _, m := range toArchive {
 		name := m.Name()
 		st, err := m.Run(name == live, a.keeps(), func(object string, rows uint64) {
 			// the ticket's row moves at the moment the archive has a version
@@ -387,19 +393,19 @@ func (a *parquetWriter) upload() error {
 		if !st.Done {
 			continue
 		}
-		a.uploadMu.Lock()
-		for i, x := range a.uploads {
+		a.passMu.Lock()
+		for i, x := range a.toArchive {
 			if x == m {
-				a.uploads = append(a.uploads[:i], a.uploads[i+1:]...)
+				a.toArchive = append(a.toArchive[:i], a.toArchive[i+1:]...)
 				break
 			}
 		}
-		a.uploadMu.Unlock()
+		a.passMu.Unlock()
 		last := m.LastObject()
 		m.Free()
 		if a.keeps() {
 			if last == "" {
-				if vs, err := pqc.CkptVersions(a.remote, name); err == nil && len(vs) > 0 {
+				if vs, err := pqc.CkptVersions(a.archiveSink, name); err == nil && len(vs) > 0 {
 					last = vs[len(vs)-1].Object
 				}
 			}
@@ -422,12 +428,12 @@ func (a *parquetWriter) upload() error {
 	return nil
 }
 
-// uploading says what an upload is doing in the archive right now, "" for
+// archiving says what an archive pass is doing right now, "" for
 // nothing.
-func (a *parquetWriter) uploading() string {
-	a.uploadMu.Lock()
-	defer a.uploadMu.Unlock()
-	for _, m := range a.uploads {
+func (a *parquetWriter) archiving() string {
+	a.passMu.Lock()
+	defer a.passMu.Unlock()
+	for _, m := range a.toArchive {
 		if d := m.Doing(); d != "" {
 			return d
 		}
@@ -481,32 +487,32 @@ func (a *parquetWriter) open(baseSeq int64) error {
 	md := arrow.NewMetadata([]string{"sp_base_seq", "sp_run"},
 		[]string{fmt.Sprintf("%d", baseSeq), a.run})
 	a.fileSchema = arrow.NewSchema(a.schema.Fields(), &md)
-	if a.remote != nil {
-		if err := a.addUpload(name); err != nil {
+	if a.archiveSink != nil {
+		if err := a.addToArchive(name); err != nil {
 			w.Free()
 			return err
 		}
 	}
 	a.w = w
 	a.fileName = name
-	a.uploadMu.Lock()
+	a.passMu.Lock()
 	a.live = name
-	a.uploadMu.Unlock()
+	a.passMu.Unlock()
 	a.archive.begins(name, baseSeq)
 	return nil
 }
 
-// noteArchived tells the archive's record that the writer's newest
+// noteCheckpoint tells the archive's record that the writer's newest
 // checkpoint version is written. The sink is the archive: a version that
 // is written is there.
-func (a *parquetWriter) noteArchived() {
+func (a *parquetWriter) noteCheckpoint() {
 	ck := a.w.CkptName()
 	if ck == "" {
 		return
 	}
 	_, version, _ := pqc.ParseCkptObject(ck)
-	if a.remote != nil {
-		// written in the local dir: the archive has it when the upload sends it
+	if a.archiveSink != nil {
+		// written in the local dir: the archive has it when an archive pass copies it
 		a.archive.covers(a.fileName, version, ck, int64(a.w.RowsFinal()),
 			int64(a.w.RowsCheckpointed()))
 		return
@@ -662,8 +668,8 @@ func (a *parquetWriter) write(w *work) error {
 			}
 		}
 		w.written = true
-		a.archivedRow = w.hi - 1
-		a.noteArchived()
+		a.writtenRow = w.hi - 1
+		a.noteCheckpoint()
 		if a.w.FileBytes() >= FileCutBytes {
 			// the file is large enough: the next row group begins a
 			// new one, with the same label
@@ -685,8 +691,8 @@ func (a *parquetWriter) write(w *work) error {
 	if err != nil {
 		return err
 	}
-	a.archivedRow = w.hi - 1
-	a.noteArchived()
+	a.writtenRow = w.hi - 1
+	a.noteCheckpoint()
 	return nil
 }
 
@@ -807,16 +813,19 @@ func (a *parquetWriter) rotate() error {
 	if err != nil {
 		return err
 	}
-	if a.remote != nil {
-		// With an upload the file is ended, not assembled: its last
-		// checkpoint here, and the upload's passes do the rest in the
+	if a.archiveSink != nil {
+		// With a copy to make the file is ended, not assembled: its last
+		// checkpoint here, and the archive passes do the rest in the
 		// core's order. While the archive cannot be reached the file
-		// waits, readable and crash-durable in the local dir.
+		// waits, readable and safe through a crash in the local dir.
 		ck, final := "", int64(a.w.RowsFinal())
 		if err = a.w.CheckpointFinal(empty); err == nil {
 			if vs, verr := pqc.CkptVersions(a.sink, a.fileName); verr == nil && len(vs) > 0 {
 				ck = vs[len(vs)-1].Object
 				a.archive.covers(a.fileName, vs[len(vs)-1].Seq, ck, final, final)
+			}
+			if a.ended != nil {
+				a.ended()
 			}
 		}
 	} else if a.cat != nil {
@@ -832,19 +841,19 @@ func (a *parquetWriter) rotate() error {
 			}
 			a.cat.await(a.fileName)
 		} else {
-			a.archive.finished(a.fileName) // left for the next start's sweep
+			a.archive.finished(a.fileName) // left for the next start's recovery
 		}
 	} else {
 		err = a.w.Close(empty)
 		// finished in the archive, or (on an error) left for the next start's
-		// sweep: no ticket of this run names it again
+		// recovery: no ticket of this run names it again
 		a.archive.finished(a.fileName)
 	}
 	a.w = nil
 	a.fileName = ""
-	a.uploadMu.Lock()
+	a.passMu.Lock()
 	a.live = ""
-	a.uploadMu.Unlock()
+	a.passMu.Unlock()
 	return err
 }
 
