@@ -10,7 +10,7 @@ language boundary:
   - Go publisher (stream-compat serve) -> Python attach() reads the
     live edge exactly
   - Python publisher -> Go attach reads exactly AND ARCHIVES to
-    parquet while attached (the symmetric-archival proof); the file
+    parquet while attached (a reader writes files as a writer does); the file
     it finalizes is then read back here with pyarrow, exactly
 """
 

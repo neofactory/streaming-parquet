@@ -133,7 +133,7 @@ with ring.pin(newest - 999, newest + 1) as rs:   # the newest 1,000 rows
   record set for logical values.
 - `pin(lo, hi)` — a pinned, immutable record set over exactly the
   rows named: for a caller that knows which rows it needs (the publish
-  and archive paths pin the rows they send or write, usually a few).
+  and Parquet paths pin the rows they send or write, usually a few).
   The pin is the guarantee: a set that is held never becomes invalid.
   The writer meets this pin only after a whole ring of writes, and
   then the holder is a leak. `lo` below the oldest row is raised to

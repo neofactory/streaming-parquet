@@ -10,7 +10,7 @@ Status recorded 2026-08-27.
   `$STREAMING_PARQUET_ROOT` > public bucket (reads only). Go:
   `Config.Root`; paho dependency dropped both languages.
 - **Failure-modes ledger closed**: publisher-restart epoch ID in the
-  ticket (feeder resyncs on a fresh ring, loudly); boot sweep refuses
+  ticket (feeder resyncs on a fresh ring, loudly); recovery at start refuses
   checkpoints touched <30 s ago (mtime = liveness); `Stream.close()`
   unregisters its name; unregister ends subscriber do_gets; unclean
   exit no longer hangs (`threading._register_atexit`); malformed wire
@@ -58,7 +58,7 @@ Status recorded 2026-08-27.
   of the code won't expect. Verify the equal-parts rule (including
   UploadPartCopy) with run_s3_contract.py against a real R2 bucket
   (needs the Cloudflare account — Paul at the keyboard).
-- **A writer with restricted privileges in the store** (raised
+- **A writer with restricted privileges in the archive** (raised
   2026-11-28; ideas, not a plan). Today a writer needs put, get, list
   and delete in its bucket. A capture process should hold the least it
   can.
@@ -80,7 +80,7 @@ Status recorded 2026-08-27.
     versioning on and no permission to delete versions, so that a
     delete or an overwrite by the writer can be undone.
   - No list: the writer knows most names (the ticket names the
-    unfinished files, a checkpoint names its objects, the spool has a
+    unfinished files, a checkpoint names its objects, the local dir has a
     copy). Lost: finding the objects a crashed run sent that no
     checkpoint names. The catalog's source of truth would be the
     ticket and not the folder. Without list, S3 answers "forbidden"
@@ -93,7 +93,7 @@ Status recorded 2026-08-27.
     its name. No ownership check (nobody else has the name); the
     ticket and catalog need no read (the writer made every version).
     The assembly moves: a cleaner process does it, or the writer sends
-    the finished file whole from the spool (the bytes twice). After a
+    the finished file whole from the local dir (the bytes twice). After a
     crash the last file stays unfinished until the cleaner ends it.
     The cost is on the reader's side: a stream is then a family of
     names, one for each launch.

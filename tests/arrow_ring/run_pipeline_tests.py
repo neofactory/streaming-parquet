@@ -1,4 +1,4 @@
-"""Pipeline tests for arrow_ring: parquet archival, the DuckDB
+"""Pipeline tests for arrow_ring: parquet files, the DuckDB
 archive+memory union view (the watermark seam, under a live writer), and
 a real Arrow Flight loopback over gRPC.
 

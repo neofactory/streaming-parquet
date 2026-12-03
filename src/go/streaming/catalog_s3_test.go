@@ -65,7 +65,7 @@ func TestCatalogRealS3(t *testing.T) {
 		}
 		defer tel.Close()
 		t00 := time.Now()
-		// no local dir: the bucket is the first copy, and the catalog's
+		// no local dir: written straight to the bucket, and the catalog's
 		// conditional upload is what this test is about
 		s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket,
 			Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})

@@ -688,7 +688,7 @@ static void mark_valid(Leaf *lf, int64_t slot) {
   if (lf->valid) bit_set(lf->valid, slot);
 }
 
-static int store_int(Leaf *lf, int64_t slot, int64_t v, bool from_unsigned,
+static int write_int(Leaf *lf, int64_t slot, int64_t v, bool from_unsigned,
                           uint64_t uv, Report *report) {
   uint8_t *p = lf->data + slot * lf->itemsize;
   if (lf->cls == C_FLOAT)
@@ -723,7 +723,7 @@ int ar_set_i64(ArRing *r, int32_t leaf, int64_t v, Report *report) {
   if (st != REPORT_OK) return st;
   if (lf->kind != K_PRIM)
     return err(report, REPORT_INVALID, "field '%s': not an integer leaf", lf->path);
-  st = store_int(lf, open_slot(r), v, false, 0, report);
+  st = write_int(lf, open_slot(r), v, false, 0, report);
   if (st == REPORT_OK) mark_valid(lf, open_slot(r));
   return st;
 }
@@ -735,7 +735,7 @@ int ar_set_u64(ArRing *r, int32_t leaf, uint64_t v,
   if (st != REPORT_OK) return st;
   if (lf->kind != K_PRIM)
     return err(report, REPORT_INVALID, "field '%s': not an integer leaf", lf->path);
-  st = store_int(lf, open_slot(r), 0, true, v, report);
+  st = write_int(lf, open_slot(r), 0, true, v, report);
   if (st == REPORT_OK) mark_valid(lf, open_slot(r));
   return st;
 }

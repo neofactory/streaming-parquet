@@ -1,6 +1,6 @@
 """Parquet file writer with rotation support, on parquet_checkpoint.
 
-Each file is written as chunks + a checkpoint (crash-durable,
+Each file is written as chunks + a checkpoint (safe through a crash,
 queryable while open via `name.parquet.ckpt`); rotation and close
 finalize it into an ordinary .parquet file. At construction the writer
 finalizes any checkpoint a crashed prior run left under ITS OWN
@@ -14,7 +14,7 @@ and the newest checkpoint to the archive at whatever interval the link
 allows. A file is finished in one order: final checkpoint in the local
 dir, copied to the archive, assembly in the local dir, assembly in the
 archive. While the archive is unreachable a finished file stays in its
-checkpoint form in the local dir (readable, crash-durable), the writer
+checkpoint form in the local dir (readable, safe through a crash), the writer
 moves on to the next file, and every later archive_pass() tries again.
 The recovery at a start goes through the same path.
 """
@@ -320,7 +320,7 @@ class ParquetWriter:
         """Append a pyarrow Table as one row group (opens a file if
         none is open; first_seq stamps the new file's base seq). The
         publish path hands zero-copy record-set slices here. Implies a
-        checkpoint: the rows are durable and readable when this
+        checkpoint: the rows are safe and readable when this
         returns."""
         if self._writer is None:
             self._open(first_seq)
@@ -337,7 +337,7 @@ class ParquetWriter:
         self._note_checkpoint()
 
     def checkpoint(self, tail=None, first_seq=None):
-        """Durability point between row-group flushes: `tail` (a Table
+        """A checkpoint between row-group flushes: `tail` (a Table
         of rows not yet flushed) rides the checkpoint as a provisional
         row group, superseded by the next write_table."""
         if self._writer is None:

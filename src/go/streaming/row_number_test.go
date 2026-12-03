@@ -14,10 +14,10 @@ import (
 	"github.com/neofactory/streaming-parquet/src/go/ring"
 )
 
-// Durable: the first seq not yet in the archive. A consumer that must
-// acknowledge its input only once it is durable compares a row's seq
-// against it; the checkpoint interval moves it, with no call from the
-// producer.
+// The archive row number: the newest row the archive has. A consumer
+// that must acknowledge its input only once the row is there compares a
+// row's number against it; the checkpoint interval moves it, with no
+// call from the producer.
 func TestRowNumberFollowsTheCheckpoint(t *testing.T) {
 	tel, err := newProcess(processConfig{FlightAddr: "127.0.0.1:0"})
 	if err != nil {
@@ -27,31 +27,31 @@ func TestRowNumberFollowsTheCheckpoint(t *testing.T) {
 	if tel.FlightPort() == 0 {
 		t.Fatal("a configured Flight address did not bind")
 	}
-	s, err := tel.CreateStream("t/durable", testSchema(),
+	s, err := tel.CreateStream("t/rownumber", testSchema(),
 		StreamOptions{Memory: &MemoryOptions{Rows: 2000},
 			Archive: t.TempDir(), Parquet: &ParquetOptions{CheckpointSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := s.ArchiveRowNumber(); got != -1 {
-		t.Fatalf("before any row: durable %d, want 0", got)
+		t.Fatalf("before any row: archive row %d, want 0", got)
 	}
 	writeRows(t, s, 0, 10)
 	// Not yet: the checkpoint interval has not elapsed.
 	if got := s.ArchiveRowNumber(); got != -1 {
-		t.Fatalf("right after commit: durable %d, want 0", got)
+		t.Fatalf("right after commit: archive row %d, want 0", got)
 	}
 	// no call from here: the stream's goroutine writes the checkpoint
 	waitUntil(t, "the checkpoint", func() bool { return s.ArchiveRowNumber() >= 9 })
 	if got := s.ArchiveRowNumber(); got != 9 {
-		t.Fatalf("after the checkpoint: durable %d, want 10", got)
+		t.Fatalf("after the checkpoint: archive row %d, want 10", got)
 	}
 	writeRows(t, s, 10, 5)
 	if err := s.StopParquet(); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.ArchiveRowNumber(); got != 14 {
-		t.Fatalf("after stop: durable %d, want 15", got)
+		t.Fatalf("after stop: archive row %d, want 15", got)
 	}
 }
 
@@ -373,7 +373,7 @@ func TestArchiveStateShowsAWriteFault(t *testing.T) {
 	writeRows(t, s, 0, 10)
 	waitUntil(t, "the fault", func() bool { return s.ArchiveState().Failing })
 	if st := s.ArchiveState(); st.Error == "" || s.ArchiveRowNumber() != -1 {
-		t.Fatalf("failing: %+v, durable %d", st, s.ArchiveRowNumber())
+		t.Fatalf("failing: %+v, archive row %d", st, s.ArchiveRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil {
 		t.Fatal(err)
@@ -466,7 +466,7 @@ func TestWriterWaitsForRowsNotYetWritten(t *testing.T) {
 		t.Fatalf("a row into a ring of unwritten rows: %v, want the writer to wait at the pin", err)
 	}
 	if st := s.MemoryState(); st.LostRows != 0 || s.ArchiveRowNumber() != -1 {
-		t.Fatalf("while the archive fails: %+v, durable %d", st, s.ArchiveRowNumber())
+		t.Fatalf("while the archive fails: %+v, archive row %d", st, s.ArchiveRowNumber())
 	}
 	if err := os.Chmod(folder, 0o700); err != nil { // the archive works again
 		t.Fatal(err)

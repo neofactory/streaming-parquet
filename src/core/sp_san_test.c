@@ -401,7 +401,7 @@ int main(void) {
         /* a version that holds no later row does not move the archived row */
         CHECK(t_archive_archived(st, "b.parquet", 2, "b.parquet.000002.ckpt", 80, 999) == 0);
         CHECK(sp_archive_archived_at(st, &at) && at == 112.5);
-        /* file a: found by a start-up sweep, nothing known of it */
+        /* file a: found by the recovery at a start, nothing known of it */
         CHECK(t_archive_archived(st, "a.parquet", 7, "a.parquet.000007.ckpt", 0, 113) == 0);
         CHECK(sp_archive_archived_row(st) == 1079);
         CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);

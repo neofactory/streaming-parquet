@@ -9,7 +9,7 @@ untrusted parsers now fuzzed (corpus-seeded, ASan/UBSan clean);
 torture rig gained idle + bursty rate profiles. UPDATE 2026-08-23 (Paul's design
 calls made; all fixed + tested): #1 publisher restart -> random epoch
 ID in the ticket, feeder resyncs on a FRESH ring on epoch change
-(loud; old ring closed; relations must be re-created); #2 boot sweep
+(loud; old ring closed; relations must be re-created); #2 recovery at start
 refuses checkpoints modified < 30s ago (now `dead_after()`, the one rule for a dead writer; file
 mtime = writer liveness, sinks grew mtime()); #3 Stream.close now
 unregisters (name reusable) AND unregister_stream closes subscriber
@@ -35,12 +35,12 @@ probes). Findings and test ideas, not a plan.
    fresh connection means "new generation" and should rebuild the
    ring, not retry into a wall. (Ring behavior itself is right.)
 2. **A second writer with the same stream name silently corrupts the
-   first.** Daemon B's boot sweep cannot distinguish a crashed
+   first.** Daemon B's recovery at start cannot distinguish a crashed
    checkpoint from a LIVE one: it finalizes A's open file. A keeps
    writing WITHOUT ANY ERROR, recreating its checkpoint beside the
    finalized file — the both-exist poisoned state. Readers see the
    finalized prefix forever; A believes it is archiving. Needs a
-   liveness signal before sweeping (ckpt freshness vs heartbeat, or a
+   liveness signal before the recovery (ckpt freshness vs heartbeat, or a
    writer lease) and a loud refusal on the second writer.
 3. **Python Stream.close() leaks the registry entry** — a closed
    stream's name can never be reused in-process ("already exists").

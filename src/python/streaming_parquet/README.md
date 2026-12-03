@@ -1,6 +1,6 @@
 # streaming-parquet
 
-Live telemetry streaming and parquet archival in one system. Every
+Live telemetry streaming and an archive of parquet files in one system. Every
 committed row is queryable from the moment it is written until the end
 of the archive, through one SQL view.
 
@@ -48,11 +48,12 @@ The manifest defines a virtual file: object i covers logical bytes
 describes the whole. It is ordinary parquet: objects + data region,
 concatenated, is the file. Relative names make the set relocatable.
 
-**Two copies, one format.** The same bytes are written to local disk
-(the local_dir: fsync, tight interval, never waits on the network) and to
-the archive (S3, uploaded at whatever interval the link allows). Local
-disk is WAN-outage buffering and machine-local tooling, not a separate
-tier or mode.
+**Two places, one format.** A stream with a local dir writes the same
+bytes to it (local disk: fsync, the checkpoint interval, never waits on
+the network) and to the archive (copied at `archive_seconds`, or as the
+link allows). The local dir holds the rows through an outage of the
+archive; it is not a separate tier or mode. A stream with no local dir
+writes straight to the archive.
 
 ```
                           writers (daemons)
@@ -64,8 +65,8 @@ tier or mode.
           +=====================================================+
              |  frozen spans -> objects + checkpoint versions
              v
-  DURABLE +======================+    +==========================+
-          | local dir (local disk)   |    | the archive (S3)           |
+  FILES   +======================+    +==========================+
+          | local dir (local disk)|   | the archive (S3, a volume)|
           | object files         |    | objects                  |
           | checkpoint versions  |    | checkpoint versions      |
           +======================+    | ticket, catalog          |
@@ -75,18 +76,18 @@ tier or mode.
                                       run.parquet -- ordinary file
 ```
 
-## Durability rules
+## The rules that keep rows safe
 
-- A PUT is atomic: a crash mid-upload leaves no object. S3 objects are
+- A PUT is atomic: a crash in the middle of one leaves no object. S3 objects are
   immutable -- no append, no truncate -- so no ragged states exist on
   S3 and no truncation machinery is needed anywhere.
-- Ordering, every layer: data durable first, claim second. An object
-  is archived before any checkpoint version that names it; a version is
-  archived whole before the ticket names it.
+- Ordering, every layer: the data first, the claim second. An object
+  is written before any checkpoint version that names it; a version is
+  written whole before the ticket names it.
 - A checkpoint version never changes once written: a reader that opened
   one reads one consistent file. A version superseded for 10 minutes
   (by the next version, or by the ticket dropping a finished file) is
-  deleted in the step that uploads a later one, and an object with the
+  deleted in the step that writes a later one, and an object with the
   last kept version that names it; nothing runs on a timer.
 - Crash loss: zero committed rows past the last checkpoint. The
   checkpoint interval is the loss window -- seconds -- independent of
@@ -111,8 +112,8 @@ One margin for each hazard:
 A beat is the longest time between two writes of the writer's ticket
 (`beat_seconds`; 60 seconds for the Go host). The writer puts the
 result in its ticket as `stale_after`. A reader of the ticket, a writer
-that takes the stream over and the start-up sweep all use that one
-rule. The sweep by hand (`python3 -m parquet_checkpoint mend`) does
+that takes the stream over and the recovery at a start all use that one
+rule. The recovery by hand (`python3 -m parquet_checkpoint mend`) does
 not know a beat, so it waits the 30 seconds.
 
 The ring has no margin of its own. A pin holds exactly its rows, and
@@ -282,7 +283,7 @@ its beat) on a reader without one. A catalog version the archive no
 longer holds means a newer ticket: the view reads it again. Every
 checkpoint version, a live file's and a finished file's, stays 10
 minutes after it is superseded (by the next version, or by the ticket
-dropping the file; the ticket's `keep_seconds`); the step that uploads
+dropping the file; the ticket's `keep_seconds`); the step that writes
 a later one deletes it, nothing on a timer. So a view never names a
 deleted one. Memory is read a chunk at a time, zero copy, pinning only
 the chunk in hand, so a query holds nothing of the ring between chunks
@@ -338,7 +339,8 @@ run's ticket writes, and the write time `ts`. The Go host's ticket
 says who writes the stream, when it was written and its `stale_after`,
 and none of the archive's facts.
 
-The writer writes it right after each upload and each catalog upload,
+The writer writes it right after each archive pass and each write of the
+catalog,
 and at least once a beat; it deletes it on clean close. When a file
 finishes, it stays in `unfinished` until a published catalog lists it;
 the next ticket drops it and names that catalog, and only then are its
@@ -382,7 +384,7 @@ and maximum, so DuckDB reads only the files a query needs. The C core
 writes it: the writer needs no DuckDB. A pass (on a thread of the
 stream's own, never the worker pool; streams' passes run at the same
 time) reads the footer of each finished file the catalog lacks and
-uploads the whole catalog conditioned on the ETag it last saw. Every
+writes the whole catalog conditioned on the ETag it last saw. Every
 pass reconciles against the files in the archive, so a crash, a leftover
 or files from before the catalog all come out the same way. A long pass
 reports its progress; a stream's close stops it between two files.
@@ -435,49 +437,62 @@ whatever its age.
 
 ## Storage: the archive and the local dir (Python)
 
-A stream is created with an archive, a whole bucket (`s3://name`, no
-prefix) or a whole directory, whose contents are the layout. A bucket
-archive is written through the local_dir, the local write-behind copy at
-`/var/tmp/streaming-parquet/<user>/` unless `local_dir=` says where, or
-`local_dir=None` for the bucket as the only copy; a directory archive is
-written straight into. The Go host has the same local dir and the same
-upload: the upload's rules are the C core's (`src/core/pqc.h`, THE
-UPLOAD), and each host does what the core asks. Severity follows the shape: the first copy failing
-means rows are durable nowhere but the ring, and `archive_state()`
-says so (`failing`, the last error, `lost_rows` for rows recycled
-before their flush, the location, the open `file`); the upload failing
-loses nothing, and `upload_state()` says that (`failing`, the last
-error, the files pending). Both return named objects. A daemon reads
-both each loop and decides what to call them; the library logs each
-transition once, the archive at ERROR, the upload at WARNING.
+A stream is created with an archive: a whole bucket (`s3://name`, no
+prefix) or a whole directory, whose contents are the layout. With
+`local_dir=`, a directory on the writer's own disk, the files are
+written there first and copied to the archive; with no `local_dir`,
+every checkpoint goes straight to the archive. The rule is the same for
+a bucket and for a directory. The Go host has the same local dir and
+the same archive passes: the rules of the copy are the C core's
+(`src/core/pqc.h`, THE UPLOAD), and each host does what the core asks.
 
-With a bucket archive the writer never waits for the network: chunks and
-the checkpoint land in the local dir at the stream's own interval, and an
-Uploader per file copies them to the bucket on an upload task of the
-worker pool, one pass every `archive_seconds`, submitted by `commit()`'s
-publish step while any file is live or pending and by the stream's
-heartbeat thread when nothing is being committed, so a session that
-ended during an outage finishes as soon as the link is back.
+Each place has its state, a named object, `None` when the stream has no
+such place:
 
-A file finishes in one order: its final checkpoint on the first copy,
-that checkpoint uploaded, first-copy assembly, remote assembly
-(server-side, no bytes travel). While the remote is unreachable a
-finished file stays in its checkpoint form, readable and
-crash-durable; the writer opens the next file as usual and every
-later pass retries. A clean stop makes one closing pass and waits 3 s
-for it; a file still pending after that is registered by the next
-start's boot sweep, whose remote half runs on the first upload pass,
-so an unreachable remote at start delays the upload and never the
-stream. `S3Sink` fails fast (5 s connect, 15 s read, 2 attempts).
+- `local_dir_state()`: `failing`, the last `error`, the `location`. A
+  failing local dir means rows are nowhere but the ring.
+- `archive_state()`: `failing`, the last `error`, the `location`,
+  `not_archived` (the files finished in the local dir that the archive
+  does not have whole yet) and `catalog_error`. With a local dir a
+  failing archive loses nothing: the rows wait in the local dir. With
+  no local dir it is the writes themselves that fail.
+- `memory_state()`: the rows in memory, `rows_only_in_memory`, the
+  capacity, and `lost_rows`: rows that left memory before they were
+  written to a file.
+
+A daemon reads them each loop and decides what to call them; the
+library logs each transition once, a failing write at ERROR, a failing
+archive pass at WARNING.
+
+With a local dir the writer never waits for the network: chunks and the
+checkpoint land in the local dir at the stream's own interval, and an
+Uploader per file copies them to the archive in an archive pass on the
+worker pool: one pass every `archive_seconds`, submitted by `commit()`'s
+publish step while the archive lacks any file and by the stream's
+heartbeat thread when nothing is being committed, and one pass at once
+when a file is ended (a cut, a stop, the size limit), so a cut does not
+wait for the interval.
+
+A file finishes in one order: its final checkpoint in the local dir,
+that checkpoint copied to the archive, assembly in the local dir,
+assembly in the archive (server-side on S3, no bytes travel). While the
+archive is unreachable a finished file stays in its checkpoint form in
+the local dir, readable and safe through a crash; the writer opens the
+next file as usual and every later pass tries again. A clean stop makes
+one closing pass and waits 3 s for it; a file not yet archived after
+that is found by the next start's recovery, whose half in the archive
+runs on the first archive pass, so an unreachable archive at start
+delays the archiving and never the stream. `S3Sink` fails fast (5 s
+connect, 15 s read, 2 attempts).
 
 ## Failure table
 
 | failure | loss | recovery |
 |---|---|---|
-| process crash | 0 rows past the last local checkpoint | assembly from local chunks + checkpoint |
-| disk loss | rows since the last S3 checkpoint PUT | assembly from S3, from any machine |
-| WAN outage | none (local copies continue; S3 catches up) | uploader drains the backlog |
-| crash during assembly | none; objects and checkpoint are durable | re-run; a lifecycle rule deletes the dead multipart upload |
+| process crash | 0 rows past the last checkpoint | assembly from the chunks + checkpoint, where the writer writes |
+| loss of the machine's disk | rows since the last checkpoint in the archive | assembly in the archive, from any machine |
+| the archive cannot be reached, with a local dir | none (the local dir goes on; the archive catches up) | the archive passes copy the backlog |
+| crash during assembly | none; objects and checkpoint are written | re-run; a lifecycle rule deletes the dead multipart upload |
 | corrupted checkpoint version | none | header CRC refuses it; repair uses the newest version that holds |
 | corrupted chunk | detected | manifest CRC refuses it at read/assembly |
 | data page corruption | detected | page CRCs on by default; `verify()` reads every page |
@@ -494,11 +509,12 @@ one of the reader verbs, and it all just works.
 log_to_file(path)              # the library's log lines to a file as well
 $STREAMING_PARQUET_DIAG_LOG    # the same, at import, with the path it names
 ARCHIVE = "s3://my-bucket"    # a whole bucket, or a whole directory; no prefix
-create_stream(name, schema, archive=ARCHIVE, local_dir=DEFAULT_LOCK_DIR, memory=MemoryOptions(...), parquet=ParquetOptions(...), publish=True)
+create_stream(name, schema, archive=ARCHIVE, local_dir=None, memory=MemoryOptions(...), parquet=ParquetOptions(...), publish=True)
     # name: the stream's whole path under the archive (files at streams/<name>/,
     #       ticket at tickets/<name>.json)
-    # local_dir: the local write-behind copy a bucket archive writes through;
-    #        default /var/tmp/streaming-parquet/<user>/, None for none
+    # local_dir: a directory on this machine's disk: the files are written
+    #        there first and copied to the archive every archive_seconds;
+    #        not given = every checkpoint goes straight to the archive
     # MemoryOptions(rows, segment_bytes): the rows kept in memory
     # ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, archive_seconds,
     #         catalog_copy_seconds, compression): tuning; None = no files
@@ -515,7 +531,7 @@ connect(name | ticket, archive=ARCHIVE, memory=MemoryOptions(...), columns,
     # parquet: files from the first row received; None = none until
     #         a.start_parquet(label, options)
     # the reader then has start_parquet, stop_parquet, cut,
-    #         archive_state and get_durable_row_number, as a stream has
+    #         archive_state and get_archive_row_number, as a stream has
 list_streams(archive=ARCHIVE)
 cut(label) / start_parquet(label, options) / stop_parquet()   # the local streams
 streams ; close()
@@ -525,7 +541,10 @@ Stream (writing): get_mutable_row(block_s) commit()
                   wire_map(entries) from_wire(wmap, frame)
                   cut(label) start_parquet(label, options) stop_parquet()
                   parquet_options  publish() unpublish() published
-                  archive_state() upload_state() memory_state() close()
+                  local_dir_state() archive_state() memory_state()
+                  get_newest_row_number() get_local_dir_row_number()
+                  get_archive_row_number() get_in_progress_parquet_file()
+                  close()
 
 reading (a stream we write and one we connect to, alike):
                   newest_row() -> Row | None
@@ -539,8 +558,9 @@ reading (a stream we write and one we connect to, alike):
                   memory_state() -> MemoryState
                   .name .schema .state .reason is_connected() close()
 
-results: ArchiveState(failing, error, lost_rows, location, file, catalog_error)
-         UploadState(failing, error, pending)   MemoryState(rows, rows_only_in_memory, capacity)
+results: LocalDirState(failing, error, location)
+         ArchiveState(failing, error, location, not_archived, catalog_error)
+         MemoryState(rows, rows_only_in_memory, capacity, lost_rows)
          View(name, close())
 errors:  StaleReadError, PinStalledError
 ```
@@ -689,11 +709,12 @@ s, _ := streaming.CreateStream("press/fieldbus", schema,
                 CheckpointSeconds: 2}})   // nil = no files until a StartParquet
 // The files go to the archive, at <archive>/streams/<name>/. An archive is a
 // directory or a whole bucket ("s3://my-bucket", on the standard AWS
-// credential chain). A bucket is written through a local dir on the local
-// disk (StreamOptions.LocalDir, default /var/tmp/streaming-parquet/<user>;
-// NoLocalDir: the bucket is the first copy) and uploaded every
-// ParquetOptions.ArchiveSeconds; s.UploadState() says how that goes. A
-// stream with no archive writes its files to the local dir alone.
+// credential chain). With StreamOptions.LocalDir, a directory on this
+// machine's disk, the files are written there first and copied to the
+// archive every ParquetOptions.ArchiveSeconds; s.ArchiveState() says how
+// that goes. With no LocalDir every checkpoint goes straight to the
+// archive. A stream with a local dir and no archive writes its files to
+// the local dir alone.
 // Memory holds two row groups: MemoryOptions.Rows and
 // ParquetOptions.RowGroupRows default to 245,760 and DuckDB's 122,880;
 // give one and the other follows; memory under two row groups is refused.
@@ -704,9 +725,10 @@ row.SetF64(x, 1.0)
 s.Commit()                      // readers see the rows at once; the
                                 // stream's goroutine writes the files
 // s.Append(record) writes the rows of an Arrow record batch and commits.
-// A write fault shows in s.ArchiveState(); s.DurableRowNumber() is the
-// newest row safe in a file, to compare with s.NewestRowNumber() noted
-// after a commit; s.MemoryState() is what memory holds.
+// A write fault shows in s.LocalDirState() or s.ArchiveState();
+// s.LocalDirRowNumber() and s.ArchiveRowNumber() are the newest row in
+// each place, to compare with s.NewestRowNumber() noted after a commit;
+// s.MemoryState() is what memory holds, with the rows lost.
 // s.StartParquet("job-19", nil) is a mark: a new file from this row on.
 // Give options there to replace the stream's, or to start files on a
 // stream created with none.
@@ -756,7 +778,7 @@ back exactly by pyarrow.
 
 ## State
 
-- Library main carries the archive and local_dir, ownership, the ticket with
+- Library main carries the archive and the local dir, ownership, the ticket with
   its revision, the DuckLake catalog with dated copies, versioned
   checkpoints with the 10-minute rule, the parquet_checkpoint DuckDB
   extension (built for DuckDB 2.0.0) and its loader, and the archive

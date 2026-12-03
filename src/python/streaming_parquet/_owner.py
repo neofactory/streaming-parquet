@@ -18,7 +18,7 @@ OWNERSHIP DECISION), the same for every host language; this module makes
 the lock file call and reads the ticket.
 
 A writer that passes both owns the stream: every leftover checkpoint
-under it is its own previous run's, and its start sweep finishes them
+under it is its own previous run's, and its recovery at start finishes them
 all, whatever their age.
 
 The lock lives on local disk: in a directory archive's own directory, else
@@ -73,7 +73,7 @@ def claim(name, lock_dir, archive, host, port, run, who=None):
         ticket = _tickets.get_ticket(archive, name)
     except Exception as e:
         # The ticket check needs the archive; an unreachable bucket at start
-        # delays the upload and never the stream. This server's lock still
+        # delays the archiving and never the stream. This server's lock still
         # holds; the other-server check runs again at the next start.
         _diag.warning(_core.ownership_unread(name, archive, e))
         return owned

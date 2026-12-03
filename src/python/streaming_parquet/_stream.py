@@ -1,6 +1,5 @@
 """Stream: a local publishing stream -- an arrow_ring Ring with a name,
-a ticket heartbeat in the discovery root, Flight fan-out, and parquet
-archival.
+a ticket heartbeat in the archive, Flight fan-out, and parquet files.
 
 The writer is only for very fast, low-latency operations. It fills rows
 with get_mutable_row, from_wire or append. commit() triggers worker

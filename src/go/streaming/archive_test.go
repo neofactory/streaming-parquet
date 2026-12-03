@@ -134,7 +134,7 @@ func TestFilesGoToTheArchive(t *testing.T) {
 
 // A reader's own files: the rows it receives, with the writer's row
 // numbers, written from a StartParquet on; a cut, the state and the
-// durable row number as a stream has them; and one reader for a folder.
+// archive row number as a stream has them; and one reader for a folder.
 func TestAReaderWritesFilesOfItsOwn(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
@@ -161,7 +161,7 @@ func TestAReaderWritesFilesOfItsOwn(t *testing.T) {
 	writeRows(t, s, 0, 10)
 	waitUntil(t, "10 rows received", received(9))
 	if st := a.ArchiveState(); a.InProgressParquetFile() != "" || a.ArchiveRowNumber() != -1 {
-		t.Fatalf("before StartParquet: %+v, durable %d", st, a.ArchiveRowNumber())
+		t.Fatalf("before StartParquet: %+v, archive row %d", st, a.ArchiveRowNumber())
 	}
 	// the mark: rows 10 and later, with the label, by the default options
 	if err := a.StartParquet("job", &ParquetOptions{CheckpointSeconds: 0.05}); err != nil {

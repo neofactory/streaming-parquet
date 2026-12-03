@@ -93,7 +93,7 @@ class _StreamData:
 
     def pin(self, lo, hi):
         """Pinned record set over exactly [lo, hi), clamped to the
-        visible window: the publish and archive paths' pin."""
+        visible window: the publish and Parquet paths' pin."""
         rs = self.ring.pin(lo, hi)
         if self._playback_clock is not None:
             visible_hi = self.newest_visible_seq() + 1

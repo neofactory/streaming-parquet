@@ -14,8 +14,8 @@ writer needs DuckDB. A pass brings the catalog's bytes from the archive,
 lists the stream's finished files, reads the footer of each file the
 catalog lacks (a file's last 64 KB in one read; a longer footer takes a
 second read), gives it to the core, and publishes the new bytes. On a
-bucket the upload succeeds only if the archived object's ETag is still
-the one this writer last saw (a create-only upload the first time); a
+bucket the write succeeds only if the ETag of the object there is still
+the one this writer last saw (a create-only write the first time); a
 refusal means someone else changed it, so the writer fetches it again,
 reconciles and retries. A directory archive's catalog is replaced
 atomically (os.replace), so a reader holding the old file keeps reading
@@ -23,7 +23,7 @@ the old file.
 
 The files are the source of truth. Every pass reconciles: it lists the
 stream's finished files in the archive and adds each one the catalog
-lacks, so a crash between a file finishing and its catalog upload, a
+lacks, so a crash between a file finishing and the catalog's write, a
 leftover finished at start, and the files already in a bucket all come
 out the same way. A folder that holds only a catalog of the earlier
 kind (catalog.ducklake, a DuckDB file) gets a new catalog.sqlite from
@@ -33,7 +33,7 @@ A first pass over a full bucket reads one footer per file, so each pass
 runs on a thread of its own, never on the worker pool that carries
 Flight pushes and parquet writes. A stream has at most one pass queued
 or running; different streams' passes run at the same time (one thread
-for all of them made the streams' uploads wait on each other: 4 s of
+for all of them made the streams' passes wait on each other: 4 s of
 one publisher's exit on 2026-11-02). A pass with many files reports its
 progress every few seconds, on the console and in the log. A stream's
 close stops its pass between two files (stop()); the next start's
@@ -43,7 +43,7 @@ Dated copies, catalog.<YYYYMMDD-HHMMSS>.sqlite beside it, keep the
 catalog's history: once the copy interval has passed since the newest
 copy, the next pass copies the published catalog, but only if it
 differs from that copy (a bucket copies the object itself; nothing is
-uploaded twice). The interval counts from the newest copy's own name,
+written twice). The interval counts from the newest copy's own name,
 so a restart makes no extra copy.
 
 A file with a column the table lacks adds it, so no column is ever
@@ -270,7 +270,7 @@ class Catalog:
         self._cat = None                # the core's catalog, from the published bytes
         self._failed_mono = None
         self._done = threading.Event()
-        self.etag = None                # the published catalog's, after our last upload
+        self.etag = None                # the published catalog's, after our last write
         self.error = None               # the last pass's failure, None when fine
         self.files = 0                  # files the published catalog lists
         self.progress = (0, 0)          # (registered, to register) in this pass
@@ -376,7 +376,7 @@ class Catalog:
                     break
                 except Conflict as e:
                     _diag.warning(f"[{self.name}] catalog: {e} changed since "
-                                  f"this writer's last upload; fetching it "
+                                  f"this writer's last write; fetching it "
                                   f"again and reconciling")
                     self._cat = None
                 except _Stopped as e:

@@ -1,6 +1,6 @@
 # What a checkpoint costs
 
-A checkpoint is a promise in seconds. If the writer dies, the store
+A checkpoint is a promise in seconds. If the writer dies, the archive
 holds every row that is older than the checkpoint interval. This
 document gives the price of that promise in bytes: for the package as
 it is now, and for the package as it was before 2026-11-09.
@@ -8,15 +8,15 @@ it is now, and for the package as it was before 2026-11-09.
 **Status.** The design in this document is built: it is what the
 package does. The numbers for it come from a model
 ([checkpoint_cost_model.py](checkpoint_cost_model.py)) that uses the
-sizes measured in the store of one stream. The model agrees with the
+sizes measured in the archive of one stream. The model agrees with the
 package's own writer on a stream made for the check
 ([checkpoint_cost_check.py](checkpoint_cost_check.py)). The numbers for
-"before" agree with the sizes measured in that store. The stream the
+"before" agree with the sizes measured in that archive. The stream the
 sizes came from is not yet measured with the new writer.
 
 ## The answer
 
-KB put in the store in each 15-second checkpoint interval, for one
+KB put in the archive in each 15-second checkpoint interval, for one
 stream of 55 columns at different row rates:
 
 | Rows/s | New rows | Before | Steps, by time | Now: steps, by time or bytes | Row groups only |
@@ -43,7 +43,7 @@ The four designs:
   (`ParquetOptions(checkpoint_seconds=None)`). A row group is written once,
   when it is full, with the same byte rules.
 
-Rows lost if the writer dies, as time. This is also how stale the store
+Rows lost if the writer dies, as time. This is also how stale the archive
 is for a reader that has no live connection:
 
 | Rows/s | With checkpoints | Row groups only |
@@ -56,7 +56,7 @@ is for a reader that has no live connection:
 | 100,000 | 15 s | 1 s |
 
 At 1 and 10 rows per second, a row group does not fill in 3 hours. With
-row groups only, nothing is stored until the file is cut.
+row groups only, nothing is archived until the file is cut.
 
 What it shows:
 
@@ -88,7 +88,7 @@ file.
   build the finished file from. The finished file is an ordinary
   Parquet file, as before.
 
-Nothing is merged in the store. S3 cannot append to an object, and it
+Nothing is merged in the archive. S3 cannot append to an object, and it
 cannot join small objects. When objects merge, the writer encodes those
 rows again from its memory and writes one new object. The objects it
 replaces are deleted 10 minutes later, by the rule already used for old
@@ -159,7 +159,7 @@ as the last part of the file. The tables count this.
 The checkpoint interval. The design added no setting.
 
 - `ParquetOptions(checkpoint_seconds=...)` is the promise. `None`, the
-  default, is row groups only: the store gets a row group when it is
+  default, is row groups only: the archive gets a row group when it is
   full, and not before.
 - `ParquetOptions(row_group_seconds=...)` ends a row group after that long.
 - A stream that commits no rows writes no checkpoint. The cost is for
@@ -207,7 +207,7 @@ named a new checkpoint object, and the reader downloaded it whole.
 - **An object never changes,** so a reader keeps each one and reads it
   once. The DuckDB extension does this.
 - **A reader with the stream's rows in memory** reads them from its
-  ring, not from the store. With the default ring, its view takes the
+  ring, not from the archive. With the default ring, its view takes the
   whole unfinished row group from memory.
 - **A reader that opens the stream for the first time** meets the
   objects of the unfinished file:
@@ -227,7 +227,7 @@ named a new checkpoint object, and the reader downloaded it whole.
 ## How the numbers were made
 
 The model is [checkpoint_cost_model.py](checkpoint_cost_model.py). It
-is arithmetic: it reads no store and writes no file.
+is arithmetic: it reads no archive and writes no file.
 
     python3 docs/checkpoint_cost_model.py
 
@@ -235,7 +235,7 @@ prints every table in this document. One run is one unfinished file,
 written for 3 hours at a constant row rate, with a checkpoint every 15
 seconds.
 
-**Measured sizes.** They come from the store of one stream on
+**Measured sizes.** They come from the archive of one stream on
 2026-11-09: 55 columns, 100 rows per second, a checkpoint every 15
 seconds, DuckDB's row group of 122,880 rows.
 
@@ -245,14 +245,14 @@ seconds, DuckDB's row group of 122,880 rows.
   9.6, 14.5, 19.4 and 49.1 KB: 4.7 KB and 4.95 KB for each row group.
 
 **The check of "before".** The model gives a mean of 2.5 MB for each
-checkpoint and a largest object of 5.9 MB. In the store, the chunk was
+checkpoint and a largest object of 5.9 MB. In the archive, the chunk was
 cut 2 hours and 24 minutes after the file began, at 5.82 MB. 27
 checkpoint objects in a row grew from 0.61 MB to 0.89 MB, 11 KB for
 each checkpoint. The model has 10 KB.
 
 **The check of "now".**
 [checkpoint_cost_check.py](checkpoint_cost_check.py) runs the package's
-writer for 240 checkpoints on a stream made for the check, into a store
+writer for 240 checkpoints on a stream made for the check, into an archive
 in memory that keeps S3's rules, and counts every byte the writer
 sends. Then it gives the model that stream's sizes:
 

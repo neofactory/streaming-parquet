@@ -438,7 +438,7 @@ class Ring:
     def pin(self, lo, hi):
         """Pin the rows [lo, hi) and no others: a frozen record set
         for a caller that knows which rows it needs (the publish and
-        archive paths: the rows they send or write). The writer meets
+        Parquet paths: the rows they send or write). The writer meets
         this pin only after a whole ring of writes, and then the
         holder is a leak; a pin on the oldest row of a full ring makes
         the writer wait at once. lo below the oldest readable row is

@@ -137,7 +137,7 @@ func TestLocalDirAndArchive(t *testing.T) {
 	}
 	if st := s.LocalDirState(); !strings.HasPrefix(st.Location, "file://"+localDir) &&
 		!strings.HasPrefix(st.Location, localDir) {
-		t.Fatalf("the first copy is the local dir; state says %q", st.Location)
+		t.Fatalf("the local dir's location: state says %q", st.Location)
 	}
 
 	// the bucket goes away

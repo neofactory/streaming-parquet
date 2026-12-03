@@ -1,17 +1,17 @@
-"""Measure what a live stream's writer puts in an S3 store.
+"""Measure what a live stream's writer puts in an S3 archive.
 
     python3 docs/checkpoint_cost_measure.py BUCKET STREAM MINUTES [CHECKPOINT_SECONDS]
 
-    BUCKET   the store's bucket
+    BUCKET   the archive's bucket
     STREAM   the stream's name (its files are at streams/STREAM/)
     MINUTES  how long to watch
 
-It reads the store and writes nothing. Every 5 minutes it lists the
+It reads the archive and writes nothing. Every 5 minutes it lists the
 stream's objects and notes each row object (`*.parquet.chunks/NNNNNN`)
-and each checkpoint object (`*.ckpt`) it has not seen. The store keeps
+and each checkpoint object (`*.ckpt`) it has not seen. The archive keeps
 an object for 10 minutes after a newer checkpoint stops naming it, so a
-listing every 5 minutes sees every object the writer stores. At the end
-it prints the bytes stored in each checkpoint interval (default 15 s),
+listing every 5 minutes sees every object the writer archives. At the end
+it prints the bytes archived in each checkpoint interval (default 15 s),
 the number docs/checkpoint-cost.md gives from its model.
 
 Finished files (`*.parquet`) are not counted: S3 builds them by copy.
@@ -53,21 +53,21 @@ def main():
         if now >= end:
             break
         time.sleep(min(LIST_EVERY_S, (end - now).total_seconds()))
-    stored = [(when, size, key) for key, (when, size) in seen.items()
+    archived = [(when, size, key) for key, (when, size) in seen.items()
               if begin <= when < end]
-    rows = [size for _when, size, key in stored if ".parquet.chunks/" in key]
-    checkpoints = [size for _when, size, key in stored if key.endswith(".ckpt")]
+    rows = [size for _when, size, key in archived if ".parquet.chunks/" in key]
+    checkpoints = [size for _when, size, key in archived if key.endswith(".ckpt")]
     intervals = minutes * 60 / checkpoint_s
     print(f"stream {stream}: {minutes:g} minutes from "
           f"{begin:%Y-%m-%d %H:%M:%S} UTC, {intervals:.0f} checkpoint intervals")
     if not checkpoints:
-        print("no checkpoint object was stored: the stream had no new rows")
+        print("no checkpoint object was archived: the stream had no new rows")
         return
     print(f"row objects:        {len(rows):5d}, {sum(rows) / 1000:9.0f} KB, "
           f"largest {max(rows, default=0) / 1000:.0f} KB")
     print(f"checkpoint objects: {len(checkpoints):5d}, {sum(checkpoints) / 1000:9.0f} KB, "
           f"{min(checkpoints) / 1000:.0f} to {max(checkpoints) / 1000:.0f} KB")
-    print(f"KB stored per checkpoint interval: "
+    print(f"KB archived per checkpoint interval: "
           f"{(sum(rows) + sum(checkpoints)) / 1000 / intervals:.0f}")
 
 

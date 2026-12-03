@@ -246,8 +246,8 @@ int sp_ownership_unread(const char *name, const char *archive,
  *
  *   A CHECKPOINT is due when rows past `planned` are committed and
  *   checkpoint_seconds have passed since the last planned write (or,
- *   before any, since the first pending row). It makes the rows from
- *   cursor durable and leaves cursor where it is: the next row group
+ *   before any, since the first pending row). It writes the rows from
+ *   cursor in a checkpoint and leaves cursor where it is: the next row group
  *   holds the same rows. So an idle stream plans nothing.
  *
  *   A row group is also planned, due or not, when the host forces one:

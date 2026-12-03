@@ -4,7 +4,7 @@ package ring
 // storage and the open row; RowBegin (cgo) opens the slot, and the Go
 // host then writes fixed-width values straight into the leaf's buffer
 // at that slot and sets the validity bit itself, exactly as the core's
-// own setters do (store_int, ar_set_f64, ar_set_bool, ar_set_bytes,
+// own setters do (write_int, ar_set_f64, ar_set_bool, ar_set_bytes,
 // ar_set_list in arrow_ring_core.c). Var-width leaves (strings, lists)
 // keep the core's pool setters, and float16 keeps ar_set_f64.
 
@@ -142,9 +142,9 @@ func (li *leafInfo) markValid(slot int64) {
 	}
 }
 
-// storeInt mirrors the core's store_int: the same range refusals, then
+// writeInt mirrors the core's write_int: the same range refusals, then
 // a little-endian archive of itemsize bytes.
-func (r *Ring) storeInt(li *leafInfo, slot int64, v int64, fromUnsigned bool, uv uint64) error {
+func (r *Ring) writeInt(li *leafInfo, slot int64, v int64, fromUnsigned bool, uv uint64) error {
 	p := unsafe.Add(li.data, slot*li.itemsize)
 	switch li.class {
 	case classFloat:

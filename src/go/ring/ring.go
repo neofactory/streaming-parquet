@@ -366,7 +366,7 @@ func (r *Ring) SetI64(leaf int32, v int64) error {
 	if li.kind != kindPrim {
 		return r.invalidErr("field '%s': not an integer leaf", li.path)
 	}
-	if err := r.storeInt(li, r.slot, v, false, 0); err != nil {
+	if err := r.writeInt(li, r.slot, v, false, 0); err != nil {
 		return err
 	}
 	li.markValid(r.slot)
@@ -381,7 +381,7 @@ func (r *Ring) SetU64(leaf int32, v uint64) error {
 	if li.kind != kindPrim {
 		return r.invalidErr("field '%s': not an integer leaf", li.path)
 	}
-	if err := r.storeInt(li, r.slot, 0, true, v); err != nil {
+	if err := r.writeInt(li, r.slot, 0, true, v); err != nil {
 		return err
 	}
 	li.markValid(r.slot)
@@ -679,7 +679,7 @@ type RecordSet struct {
 	done bool
 }
 
-// Pin pins the rows [lo, hi) and no others: the publish and archive
+// Pin pins the rows [lo, hi) and no others: the publish and Parquet
 // paths' record set, the rows they send or write. Release (or Detach)
 // it. The writer meets this pin only after a whole ring of writes, and
 // then the holder is a leak; a pin on the oldest row of a full ring

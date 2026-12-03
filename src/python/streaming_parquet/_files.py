@@ -136,7 +136,8 @@ class Files:
         # when. Tail-checkpoint interval: between row groups, the pending
         # rows ride the checkpoint as a provisional row group. Crash
         # loss = checkpoint_seconds, independent of the row-group
-        # interval. None = durability per row group only. `lock` covers it.
+        # interval. None = a checkpoint with each row group only. `lock`
+        # covers it.
         a = options or ParquetOptions()
         self.row_group_rows = _ring_sizes(name, ring_rows,
                                           a.row_group_rows)[1]
@@ -167,8 +168,8 @@ class Files:
         return self.plan.lost
 
     def rows_only_in_memory(self):
-        """Committed rows not yet on disk: everything past the last
-        durability point. With no file ever started, everything."""
+        """Committed rows in no file yet: everything past the last
+        checkpoint. With no file ever started, everything."""
         return max(0, self._ring.newest_seq + 1 - self.plan.planned)
 
     def intervals(self):
@@ -325,7 +326,7 @@ class Files:
         self._pool.submit("parquet", self.name, do_write)
 
     def _submit_tail(self, region, first_seq):
-        """Durability point between row groups: the pending rows as a
+        """A checkpoint between row groups: the pending rows as a
         provisional tail. The next row group writes the same rows as a
         final row group, superseding the tail."""
         def do_ckpt(t=region, fs=first_seq):

@@ -315,12 +315,12 @@ def _():
         assert t.column('servo').to_pylist()[3] == {'pos': 30, 'vel': -3}
 
 
-@test("checkpoint_seconds: pending rows durable + readable between flushes")
+@test("checkpoint_seconds: pending rows safe + readable between flushes")
 def _():
     import parquet_checkpoint
     with tempfile.TemporaryDirectory() as tmp:
         # the row group (ring/2 = 250 rows) is never reached: only the tail
-        # checkpoint makes the rows durable
+        # checkpoint makes the rows safe
         s = sp.create_stream("v2test/ck", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
         s._parquet.superseded_keep_s = 0   # checkpoints go as soon as superseded
         s.start_parquet("CKPT")
@@ -1132,7 +1132,7 @@ def _remote_ckpt_rows(remote, label):
     return parquet_checkpoint.CheckpointReader(newest, remote).num_rows
 
 
-@test("sink: the first copy on S3 (FakeS3), no local directory at all")
+@test("no local dir: written straight to the archive (FakeS3), nothing on the local disk")
 def _():
     import parquet_checkpoint
     from parquet_checkpoint import FakeS3
@@ -1158,7 +1158,7 @@ def _():
         assert pq.read_table(pa.BufferReader(only.get(final))).num_rows == 25
 
 
-@test("archive state: a failing first copy is said once, read by the host, and recovers")
+@test("archive state: a failing write is said once, read by the host, and recovers")
 def _():
     from parquet_checkpoint import FakeS3
     with tempfile.TemporaryDirectory() as tmp:
@@ -1275,7 +1275,7 @@ def _():
         m = s.archive_state()
         assert m.failing and 'credentials' in m.error, m
         assert not s.local_dir_state().failing, "the local dir is fine"
-        remote.down = False              # link up: the sweep, then the catch-up
+        remote.down = False              # link up: the recovery, then the catch-up
         pump(s, lambda: _remote_ckpt_rows(remote, 'DARK') == 30,
              what="remote checkpoint after the link returned")
         pump(s, lambda: not s.archive_state().failing, what="the archive pass recovered")
@@ -1305,7 +1305,7 @@ def _():
         assert [n for n in remote.list('') if n.endswith('.ckpt') and 'HALF' in n]
         remote.clear_faults()
         s2 = sp.create_stream("v2test/half", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(archive_seconds=0.02))
-        s2.stop_parquet()                # nothing local in flight: the sweep alone
+        s2.stop_parquet()                # nothing left in the local dir: the recovery alone
         pump(s2, lambda: not s2._parquet.get_archive_owed()
              and any(n.endswith('.parquet') and 'HALF' in n for n in remote.list(''))
              and not [n for n in remote.list('') if '.ckpt' in n or '.chunks/' in n],
@@ -1337,12 +1337,12 @@ def _():
         assert any(f.endswith('.ckpt') for f in names) and \
             not any(f.endswith('.parquet') for f in names), names
         assert _remote_ckpt_rows(remote, 'BOOT') == 25
-        # next start, link up: the boot sweep registers the pending
-        # file and the first upload passes finish it
+        # next start, link up: the recovery at start finds the file that
+        # waits and the first archive passes finish it
         remote.clear_faults()
         # (the checkpoint is seconds old: the owner finishes it anyway)
         s2 = sp.create_stream("v2test/boot", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(archive_seconds=0.02))
-        assert s2._parquet.get_archive_owed(), "boot sweep must register the pending file"
+        assert s2._parquet.get_archive_owed(), "the recovery at start must find the file that waits"
         s2.stop_parquet()                # recording off: the heartbeat alone drives the upload
         pump(s2, lambda: not s2._parquet.get_archive_owed(), what="pending file finished")
         final = [f for f in _local_names(pq_dir, 'BOOT') if f.endswith('.parquet')][0]
@@ -3215,13 +3215,13 @@ def _():
             proc.wait()
 
 
-print("\n--- the durable row number ---")
+print("\n--- the row numbers of the local dir and the archive ---")
 
 @test("get_archive_row_number: -1 before a row is written, then the newest "
       "row in a checkpoint; get_newest_row_number is the last committed row")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/durable", SCHEMA, archive=tmp,
+        s = sp.create_stream("v2test/rownumber", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
@@ -3241,8 +3241,8 @@ def _():
             assert s.get_archive_row_number() == 14
         finally:
             s.close()
-        # a stream that writes no files: no row is ever durable
-        s = sp.create_stream("v2test/durable-none", SCHEMA,
+        # a stream that writes no files: no row is ever in a file
+        s = sp.create_stream("v2test/rownumber-none", SCHEMA,
                              memory=MemoryOptions(rows=500))
         try:
             fill(s, 5)
@@ -3267,7 +3267,7 @@ def _copy_rows(archive, name):
 
 @test("a reader with own_archive writes the rows it receives to files "
       "of its own: every row once, the writer's run and row numbers, a "
-      "cut with a label, the durable row number")
+      "cut with a label, the archive row number")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")

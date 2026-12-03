@@ -171,7 +171,7 @@ def create_stream(name, schema, archive=None, local_dir=None,
         if name in _streams:
             raise ValueError(f"Stream '{name}' already exists")
         server, port = _ensure_flight_server()
-    # Own the stream before the writer exists: the writer's start sweep
+    # Own the stream before the writer exists: the writer's recovery at start
     # finishes every leftover checkpoint, which is safe only for the owner.
     kind = None if archive is None else _tickets.parse_archive(archive)[0]
     # the writer's lock file is on this machine's disk
@@ -559,7 +559,7 @@ def close():
                         "(its Flight client may pin shutdown)")
 
     # Close local streams concurrently (each: final cut, the closing
-    # upload pass -- a second of S3 round trips per stream -- the ticket
+    # archive pass -- a second of S3 round trips per stream -- the ticket
     # delete). Joined: the files must be finished in both places before
     # the process ends.
     def _close_stream(stream):
