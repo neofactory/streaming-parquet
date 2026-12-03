@@ -82,14 +82,14 @@ def _():
         [BIN, 'serve', ROOT, 'x/gopub', '3000', '4'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        # The store is new: nothing is in the folder x until this
+        # The archive is new: nothing is in the folder x until this
         # writer's ticket is. A reader of a name in a folder that does
         # not exist is refused (src/core/sp.h: THE READER), so wait for it.
         deadline = time.monotonic() + 20
         while 'x/gopub' not in sp.list_streams(ROOT):
             assert time.monotonic() < deadline, "no ticket from the Go writer"
             time.sleep(0.05)
-        a = sp.connect('x/gopub', store=ROOT)
+        a = sp.connect('x/gopub', archive=ROOT)
         deadline = time.time() + 20
         while time.time() < deadline:
             if a.state == 'streaming' and a._newest_seq >= 0:
@@ -124,7 +124,7 @@ def _():
 @test("Python publisher -> Go attach + Go archives parquet while attached")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream('x/pypub', SCHEMA, store=ROOT, memory=sp.MemoryOptions(rows=8000))
+        s = sp.create_stream('x/pypub', SCHEMA, archive=ROOT, memory=sp.MemoryOptions(rows=8000))
         child = subprocess.Popen(
             [BIN, 'attach', ROOT, 'x/pypub', '2500', tmp, 'XLNG'],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -181,7 +181,7 @@ def _():
         [BIN, 'serve-rich', ROOT, 'x/rich-go', '1500', '5'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        a = sp.connect('x/rich-go', store=ROOT)
+        a = sp.connect('x/rich-go', archive=ROOT)
         deadline = time.time() + 25
         while time.time() < deadline:
             if a.state == 'streaming' and a._newest_seq >= 1499:
@@ -211,7 +211,7 @@ def _():
 
 @test("type matrix Python -> Go: the same values verified by Go getters")
 def _():
-    s = sp.create_stream('x/rich-py', RICH, store=ROOT,
+    s = sp.create_stream('x/rich-py', RICH, archive=ROOT,
                                 memory=sp.MemoryOptions(rows=20000))
     child = subprocess.Popen(
         [BIN, 'attach-rich', ROOT, 'x/rich-py', '1200'],
@@ -259,7 +259,7 @@ def _():
         assert t["beat_seconds"] == 60 and t["stale_after"] == 180, t
         assert t["revision"] == 1, t
         assert t["files"] == [] and t["unfinished"] == [], t
-        assert t["stored_row"] is None, t      # Go does not say yet
+        assert t["archived_row"] is None, t      # Go does not say yet
         # and it is the text the core writes: Python's core writes the same
         assert _core.ticket_text(t) == text, (_core.ticket_text(t), text)
         try:
@@ -278,7 +278,7 @@ def _():
       "while a Python writer holds the stream, and a Python writer while "
       "a Go writer does; each refusal is the core's and names the holder")
 def _():
-    s = sp.create_stream('x/own', pa.schema([('n', pa.int64())]), store=ROOT)
+    s = sp.create_stream('x/own', pa.schema([('n', pa.int64())]), archive=ROOT)
     try:
         r = subprocess.run([BIN, 'serve', ROOT, 'x/own', '10', '0'],
                            capture_output=True, text=True, timeout=60)
@@ -298,7 +298,7 @@ def _():
             time.sleep(0.05)
         try:
             sp.create_stream('x/own', pa.schema([('n', pa.int64())]),
-                             store=ROOT).close()
+                             archive=ROOT).close()
             raise AssertionError("the Python writer was not refused")
         except RuntimeError as e:
             assert ("create_stream('x/own'): another process on this server "
@@ -309,7 +309,7 @@ def _():
 
 
 @test("a Python reader's exact view of a Go writer's stream: the Go "
-      "ticket says what the store holds (stored row, the unfinished file "
+      "ticket says what the archive holds (archived row, the unfinished file "
       "with its checkpoint), and the view joins that file to memory with "
       "every row there once")
 def _():
@@ -328,19 +328,19 @@ def _():
             except (OSError, _core.TicketError):
                 return None
         # the writer is 1,000 rows in before the reader connects: those
-        # rows reach the view from the store alone
+        # rows reach the view from the archive alone
         while time.time() < deadline:
             t = ticket()
-            if t and (t["stored_row"] or -1) >= 999:
+            if t and (t["archived_row"] or -1) >= 999:
                 break
             time.sleep(0.05)
         t = ticket()
-        assert t and t["stored_row"] >= 999 and t["stored_at"], t
+        assert t and t["archived_row"] >= 999 and t["archived_at"], t
         assert t["keep_seconds"] == 600 and len(t["files"]) == 1, t
         f = t["files"][0]
-        assert f["first_row"] == 0 and f["rows"] == t["stored_row"] + 1, t
+        assert f["first_row"] == 0 and f["rows"] == t["archived_row"] + 1, t
         assert f["final_rows"] % 500 == 0 and os.path.exists(f["checkpoint"]), t
-        a = sp.connect('x/gopq', store=ROOT)
+        a = sp.connect('x/gopq', archive=ROOT)
         while a.state != 'streaming' and time.time() < deadline:
             time.sleep(0.05)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -389,7 +389,7 @@ def _():
     assert [os.path.basename(p[0]) for p in listed] == files, (listed, files)
     assert runs[0][1] == 0 and len({r[0] for r in runs}) == 1 and runs[0][0], runs
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    a = sp.connect('x/gocat', store=ROOT)       # no writer: the store alone
+    a = sp.connect('x/gocat', archive=ROOT)       # no writer: the archive alone
     rel = a.duckdb_archive(con)
     try:
         got = con.sql(f"SELECT count(*), count(DISTINCT n), min(n), max(n) "
@@ -399,7 +399,7 @@ def _():
         rel.close()
         a.close()
     # a Python writer takes the stream over: its file joins the Go catalog
-    s = sp.create_stream('x/gocat', SCHEMA, store=ROOT,
+    s = sp.create_stream('x/gocat', SCHEMA, archive=ROOT,
                          memory=sp.MemoryOptions(rows=500),
                          parquet=sp.ParquetOptions(checkpoint_seconds=0.05))
     try:

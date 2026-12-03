@@ -13,7 +13,7 @@ connect() (in __init__) returns an Attached either way:
 A feeder's rules (where the writer is, when to wait, when to start
 again on a fresh ring, what to log) are the stream core's: src/core/sp.h,
 THE READER. A waiting feeder looks among this process's streams at
-every poll, before the store, and reads one it finds in place.
+every poll, before the archive, and reads one it finds in place.
 
 The read surface is identical in both cases because both cases ARE a
 ring, and a Stream reads through the same face. Consumers poll;
@@ -29,12 +29,12 @@ nothing calls them back (house polling idiom).
     a.memory_state()                     rows held, rows not on disk
     a.name, a.schema, a.state, a.reason, a.close()
     a.start_parquet(label, options), a.stop_parquet(), a.cut(label)
-    a.archive_state(), a.get_durable_row_number()
-                                    # a reader with a parquet_store
+    a.archive_state(), a.get_archive_row_number()
+                                    # a reader with a own_archive
 
 Feeder states (attached.state):
-    "store-unreachable" -- the store can't be read (remote)
-    "no-ticket"    -- store readable, no ticket there (remote)
+    "archive-unreachable" -- the archive can't be read (remote)
+    "no-ticket"    -- archive readable, no ticket there (remote)
     "waiting"      -- have a stale ticket, publisher appears dead (remote)
     "connecting"   -- attempting Flight connection (remote)
     "streaming"    -- data flowing (always, for local)
@@ -54,7 +54,7 @@ from arrow_ring import StaleReadError
 
 from ._diag import _diag
 from ._options import ArchiveState, MemoryState, ParquetOptions, View
-from ._files import Files, KEEP_LABEL, _ring_sizes
+from ._files import Files, KEEP_LABEL, WriteState, _ring_sizes
 from ._stream_data import _StreamData
 from . import _tickets
 
@@ -152,17 +152,19 @@ class Attached:
     """Read face over a _StreamData. See module docstring."""
 
     def __init__(self, data=None, feeder=None, on_close=None,
-                 archive_dir=None, unarchived=None, source=None, run=None):
+                 archive_location=None, only_in_memory=None, lost_rows=None,
+                 source=None, run=None):
         self._data = data          # _StreamData (local) or None until the
         self._feeder = feeder      #   remote feeder discovers the schema
-        self._source = source      # _views.TicketSource, or None (no store)
+        self._source = source      # _views.TicketSource, or None (no archive)
         # callable -> the run the memory's rows belong to
         self._run_fn = run or ((lambda: feeder._run) if feeder is not None
                                else (lambda: None))
         self._on_close = on_close
         self._closed = False
-        self._archive_dir_fn = archive_dir   # callable -> the archive's location
-        self._unarchived_fn = unarchived     # callable -> rows not yet on disk
+        self._archive_location_fn = archive_location   # callable -> the stream's folder in the archive
+        self._only_in_memory_fn = only_in_memory       # callable -> rows in no Parquet file yet
+        self._lost_rows_fn = lost_rows                 # callable -> rows lost before a write
 
     # ---- identity / state ----------------------------------------------
 
@@ -254,8 +256,8 @@ class Attached:
             lo = max(lo, seq) if seq >= 0 else hi
         elif rows is not None:
             lo = max(lo, hi - int(rows))
-        elif self._unarchived_fn is not None:
-            lo = max(lo, hi - int(self._unarchived_fn()))
+        elif self._only_in_memory_fn is not None:
+            lo = max(lo, hi - int(self._only_in_memory_fn()))
         if hi <= lo:
             return _empty_table(d.schema, cols)
         rs = d.pin(lo, hi)
@@ -268,12 +270,13 @@ class Attached:
     def memory_state(self):
         d = self._resolve()
         if d is None:
-            return MemoryState(rows=0, rows_unarchived=0, capacity=0)
+            return MemoryState(rows=0, rows_only_in_memory=0, capacity=0)
         newest = d.newest_visible_seq()
         held = 0 if newest < 0 else newest - d.oldest_seq + 1
-        unarchived = int(self._unarchived_fn()) if self._unarchived_fn else 0
-        return MemoryState(rows=held, rows_unarchived=min(unarchived, held),
-                           capacity=d.ring.capacity)
+        only = int(self._only_in_memory_fn()) if self._only_in_memory_fn else 0
+        lost = int(self._lost_rows_fn()) if self._lost_rows_fn else 0
+        return MemoryState(rows=held, rows_only_in_memory=min(only, held),
+                           capacity=d.ring.capacity, lost_rows=lost)
 
     # ---- DuckDB views ------------------------------------------------------
 
@@ -309,61 +312,61 @@ class Attached:
             return None
         return self._feeder.reason or f"not streaming: {self.state}"
 
-    def _view_source(self, store):
+    def _view_source(self, archive):
         """The TicketSource for this reader's archive views: its own
-        (the store it connected through, or the writer's), or one over
-        `store` (a direct-ticket connect names it)."""
+        (the archive it connected through, or the writer's), or one over
+        `archive` (a direct-ticket connect names it)."""
         from ._views import TicketSource
-        if store is None:
+        if archive is None:
             if self._source is None:
                 raise ValueError(
-                    f"{self.name!r}: the archive views read the store, and "
-                    f"this reader has none: connect(name, store=...), or "
-                    f"pass store=")
+                    f"{self.name!r}: the archive views read the archive, and "
+                    f"this reader has none: connect(name, archive=...), or "
+                    f"pass archive=")
             return self._source
         feeder = self._feeder
 
         def memory_chunks(lo):
             return self._require().iter_chunks(lo)
         return TicketSource(
-            self.name, store, revisions=feeder,
+            self.name, archive, revisions=feeder,
             run=(lambda: feeder._run) if feeder is not None else None,
             memory=memory_chunks, window=lambda: self._require().window())
 
-    def duckdb_archive(self, con, name=None, store=None, row_ids=False):
+    def duckdb_archive(self, con, name=None, archive=None, row_ids=False):
         """The stream's files as one DuckDB view: the finished files of
         the catalog the ticket names and the unfinished files it lists,
         kept current from the ticket (_views). The connection must be
         opened with allow_unsigned_extensions. Needs no live connection:
         the files know the columns. row_ids: as duckdb_live."""
-        from ._views import StoreView
-        src = self._view_source(store)
-        return StoreView(con, src, name or f"sp_archive_{_safe(self.name)}",
+        from ._views import ArchiveView
+        src = self._view_source(archive)
+        return ArchiveView(con, src, name or f"sp_archive_{_safe(self.name)}",
                          self._resolve().schema if self._resolve() else None,
                          with_memory=False, row_ids=row_ids)
 
-    def duckdb_all(self, con, name=None, store=None, row_ids=False):
+    def duckdb_all(self, con, name=None, archive=None, row_ids=False):
         """Memory plus the files, one DuckDB view, exact at the seam:
         the files the ticket names up to the seam, memory after it. To
         the extent that rows are in memory the view uses them: the seam
-        is the oldest row boundary the store has above the ring's
+        is the oldest row boundary the archive has above the ring's
         oldest quarter (_views). Without the live connection the memory
         piece is left out and `reason` says why; the files still
         answer. row_ids: as duckdb_live."""
-        from ._views import StoreView
-        src = self._view_source(store)
-        return StoreView(con, src, name or f"sp_{_safe(self.name)}",
+        from ._views import ArchiveView
+        src = self._view_source(archive)
+        return ArchiveView(con, src, name or f"sp_{_safe(self.name)}",
                          self._resolve().schema if self._resolve() else None,
                          with_memory=True, row_ids=row_ids)
 
     @property
     def archive_location(self):
-        """Where the stream's files live: <store>/streams/<name> under
-        the store this reader connected through, or the local
+        """Where the stream's files live: <archive>/streams/<name> under
+        the archive this reader connected through, or the local
         publisher's own archive directory. None when unknown (a direct
         ticket, or a local stream with no archive)."""
-        if self._archive_dir_fn is not None:
-            return self._archive_dir_fn()
+        if self._archive_location_fn is not None:
+            return self._archive_location_fn()
         if self._feeder is not None:
             return self._feeder.archive_location
         return None
@@ -402,10 +405,10 @@ class Attached:
                     f"{call}: this reader reads a stream of this process "
                     f"in place, and that stream writes the files; a reader "
                     f"writes files of its own when it is connected with "
-                    f"parquet_store=")
+                    f"own_archive=")
             raise ValueError(
-                f"{call}: this reader has no store for files: "
-                f"connect({self.name!r}, ..., parquet_store=...) names it")
+                f"{call}: this reader has no archive for files: "
+                f"connect({self.name!r}, ..., own_archive=...) names it")
         return copy
 
     def start_parquet(self, label=None, options=None):
@@ -413,7 +416,7 @@ class Attached:
         Stream.start_parquet does for the rows a stream writes: a mark
         in the rows, `label` in the file's name, `options` (a
         ParquetOptions) for the files from this one on. The files go to
-        <parquet_store>/streams/<name>/. Before the first connection it
+        <own_archive>/streams/<name>/. Before the first connection it
         is noted, and the files begin with the first row received."""
         self._copy("start_parquet").start(label, options)
 
@@ -428,13 +431,24 @@ class Attached:
         self._copy("cut").cut(label)
 
     def archive_state(self):
-        """The standing of this reader's own files (ArchiveState)."""
-        return self._copy("archive_state").archive_state()
+        """The standing of this reader's own archive (ArchiveState): its
+        writes go straight to it, so a failure means the rows it
+        receives are in no file."""
+        w = self._copy("archive_state").write_state()
+        return ArchiveState(failing=w.failing, error=w.error,
+                            location=w.location, not_archived=[],
+                            catalog_error=w.catalog_error)
 
-    def get_durable_row_number(self):
-        """The number of the newest row that is in a written piece of
-        one of this reader's files or in a checkpoint; -1 for none."""
-        return self._copy("get_durable_row_number").durable_row_number()
+    def get_archive_row_number(self):
+        """The number of the newest row that is in this reader's own
+        archive, in a written piece of a file or in a checkpoint; -1
+        for none."""
+        return self._copy("get_archive_row_number").written_row_number()
+
+    def get_in_progress_parquet_file(self):
+        """The name of the Parquet file of this reader's own that is
+        open right now, or None when none is."""
+        return self._copy("get_in_progress_parquet_file").write_state().file
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -474,8 +488,8 @@ def _side_data(meta):
 
 
 class _Copy:
-    """A reader's own files: the rows it receives, written to a store
-    of its own at <store>/streams/<name>/, with the row numbers and the
+    """A reader's own files: the rows it receives, written to an archive
+    of its own at <archive>/streams/<name>/, with the row numbers and the
     run the writer gave them. The files are plain parquet files: no
     ticket and no catalog names them. Each ring the reader has (one for
     each run of the writer) has its Files; when the writer starts again
@@ -484,9 +498,9 @@ class _Copy:
     The reader is the one writer of that folder: it holds the folder's
     writer lock from its first file until it closes."""
 
-    def __init__(self, name, store, options, capacity):
+    def __init__(self, name, archive, options, capacity):
         self.name = name
-        self.store = store                # where the files go
+        self.archive = archive                # where the files go
         self.options = options            # ParquetOptions, or None for the defaults
         self.on = options is not None     # files from the next row received
         self.label = None
@@ -496,27 +510,27 @@ class _Copy:
         self._lock = threading.Lock()     # the Files' lock
         self._guard = threading.RLock()   # on, label, options, files
         self._refused = None              # why a start was refused, or None
-        self._durable_row = -1
+        self._written_row = -1
 
     def _own(self, run):
         if self._owner is None:
             from . import _owner, _tickets
             from ._stream import _get_local_ip
-            kind, where = _tickets.parse_store(self.store)
+            kind, where = _tickets.parse_archive(self.archive)
             if kind == "dir":
                 lock_dir = where
             else:
-                # not the spool's own lock directory: a writer of this
+                # not the local dir's own lock directory: a writer of this
                 # name on this machine has its lock there
-                lock_dir = os.path.join(_tickets.DEFAULT_SPOOL, "copies",
+                lock_dir = os.path.join(_tickets.DEFAULT_LOCK_DIR, "copies",
                                         str(where))
             self._owner = _owner.claim(
-                self.name, lock_dir, self.store, _get_local_ip(), 0, run,
-                who=f"connect({self.name!r}, parquet_store={self.store!r})")
+                self.name, lock_dir, self.archive, _get_local_ip(), 0, run,
+                who=f"connect({self.name!r}, own_archive={self.archive!r})")
 
     def _make_writer(self, schema, run, options):
         from . import _writer_for
-        writer = _writer_for(self.name, schema, self.store, None, options, run)
+        writer = _writer_for(self.name, schema, self.archive, None, options, run)
         writer.start()
         return writer
 
@@ -562,7 +576,7 @@ class _Copy:
             files, self.files = self.files, None
         if files is None:
             return
-        self._durable_row = max(self._durable_row, files.durable_row_number())
+        self._written_row = max(self._written_row, files.written_row_number())
         try:
             files.stop()
             if not files.finish(timeout=5.0):
@@ -607,23 +621,27 @@ class _Copy:
             if self.files is not None:
                 self.files.cut(label)
 
-    def archive_state(self):
+    def write_state(self):
         files = self.files
         if files is not None and self._refused is None:
-            return files.archive_state()
-        return ArchiveState(failing=self._refused is not None,
-                            error=self._refused, lost_rows=0,
-                            location=None, file=None)
+            return files.write_state()
+        return WriteState(failing=self._refused is not None,
+                          error=self._refused, lost_rows=0,
+                          location=None, file=None, catalog_error=None)
 
-    def durable_row_number(self):
+    def written_row_number(self):
         files = self.files
         if files is not None:
-            return files.durable_row_number()
-        return self._durable_row
+            return files.written_row_number()
+        return self._written_row
 
-    def rows_unarchived(self):
+    def lost_rows(self):
         files = self.files
-        return files.rows_unarchived() if files is not None else 0
+        return files.lost_rows if files is not None else 0
+
+    def rows_only_in_memory(self):
+        files = self.files
+        return files.rows_only_in_memory() if files is not None else 0
 
 
 class _Feeder:
@@ -638,7 +656,7 @@ class _Feeder:
     picked up. A direct `ticket` skips discovery entirely (no root).
     """
 
-    def __init__(self, name, ticket=None, store=None, capacity=5000,
+    def __init__(self, name, ticket=None, archive=None, capacity=5000,
                  columns=None, segment_bytes=None, local=None, who=None,
                  copy=None):
         from . import _core
@@ -648,14 +666,14 @@ class _Feeder:
         self._segment_bytes = segment_bytes
         self._direct = ticket            # the caller's ticket, or None
         self._ticket = ticket
-        self._store = store              # None for direct-ticket connects
+        self._archive = archive              # None for direct-ticket connects
         # () -> (a stream of this name in this process or None, True
         # when this process has a stream in the name's folder)
         self._local = local
         # the rules: where the writer is, when to wait, when to start
         # again (src/core/sp.h: THE READER). This thread makes its calls;
         # _state, _reason and _run are what it said last.
-        self._core = _core.Reader(who or f"connect({name!r})", name, store,
+        self._core = _core.Reader(who or f"connect({name!r})", name, archive,
                                   ticket is not None)
         self._state = self._core.state
         self._reason = None              # why not streaming, in words
@@ -701,9 +719,9 @@ class _Feeder:
 
     @property
     def archive_location(self):
-        """<store>/streams/<name> under the store connected through;
+        """<archive>/streams/<name> under the archive connected through;
         None for a direct-ticket connect."""
-        return _tickets.archive_dir(self._store, self.name)
+        return _tickets.stream_folder(self._archive, self.name)
 
     @property
     def reason(self):
@@ -749,7 +767,7 @@ class _Feeder:
         return step
 
     def _poll(self):
-        """Look for the stream, in this process and then in the store,
+        """Look for the stream, in this process and then in the archive,
         and take the core's step for what was found."""
         from . import _core
         local, local_folder = (self._local() if self._local is not None
@@ -763,7 +781,7 @@ class _Feeder:
             found, ticket, why = _core.FOUND_TICKET, self._direct, None
         else:
             try:
-                ticket = _tickets.get_ticket(self._store, self.name)
+                ticket = _tickets.get_ticket(self._archive, self.name)
                 found = (_core.FOUND_TICKET if ticket is not None
                          else _core.FOUND_NONE)
                 why = None
@@ -776,7 +794,7 @@ class _Feeder:
         if step.action == _core.DO_LIST:
             try:
                 exists = (local_folder or _tickets.has_folder(
-                    self._store, self._core.folder))
+                    self._archive, self._core.folder))
             except Exception as e:
                 step = self._core.poll(_core.FOUND_UNREADABLE, None, e,
                                        0.0)

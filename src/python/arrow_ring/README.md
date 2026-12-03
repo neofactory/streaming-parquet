@@ -6,7 +6,7 @@ record batches, because pins prevent the write cursor from recycling
 a region while anyone holds it.
 
 The contract is an **Arrow schema** — this is a parquet/Arrow-native
-telemetry store. Storage is Arrow's own buffers (`pa.allocate_buffer`,
+telemetry archive. Storage is Arrow's own buffers (`pa.allocate_buffer`,
 aligned, tracked by Arrow's memory pool); element access is stdlib
 memoryview/struct. **The only dependency is pyarrow** — no numpy.
 Heavy scans are DuckDB's job: the ring produces format, the query
@@ -21,7 +21,7 @@ on PyPI) via subtree split.
 |---|---|
 | int8–64, uint8–64, float16/32/64 | one buffer, zero-copy |
 | bool | bit-packed, zero-copy via Arrow bit offsets |
-| timestamp/date32/64/time32/64/duration | stored as raw integer ticks |
+| timestamp/date32/64/time32/64/duration | archived as raw integer ticks |
 | decimal128/256, fixed_size_binary | fixed-width byte slots |
 | fixed_size_list\<fixed-width primitive\> | per-row vector (e.g. xyz) |
 | struct (any depth, non-nullable) | flattened to leaf columns |
@@ -94,7 +94,7 @@ ring.commit()                     # freeze everything allocated so far
   `PinStalledError` naming the pin. On an origin ring treat
   the raise as fatal. Allocation resets nullable leaves to null and
   var-width leaves to empty.
-- A store is one descriptor call and no call into C: `row.x = v`
+- An archive is one descriptor call and no call into C: `row.x = v`
   writes into a `memoryview` over the leaf's own ring buffer at the
   open slot and sets the validity bit itself (the core exposes the
   buffer addresses for exactly this; the slot is `seq % capacity`).
@@ -103,9 +103,9 @@ ring.commit()                     # freeze everything allocated so far
   the core's refusals map to. Temporal fields accept raw integer ticks
   or stdlib datetime/date/timedelta (naive datetimes are treated as
   UTC); decimals accept `decimal.Decimal` or unscaled ints; `None`
-  stores null (nullable leaves only — a non-nullable leaf raises
+  archives null (nullable leaves only — a non-nullable leaf raises
   TypeError). Strings, lists and float16 go through the core's
-  setters. Measured (M-series Mac): a float64 store 72 ns, the
+  setters. Measured (M-series Mac): a float64 archive 72 ns, the
   allocator 190 ns; a 20-row, 7-column packet 14 µs, where the
   cgo-per-field path took 46 µs.
 - The mutable handle is write-only and there is ONE per ring, reused
@@ -193,7 +193,7 @@ reference; its test suite is the core's acceptance suite.
 A thin cgo binding over the same core (checked-in copies of
 `src/core/arrow_ring.{c,h}`, synced and drift-checked by
 `tests/arrow_ring/run_go_compat.py`), speaking arrow-go at the boundary. The leaf
-setters store straight into the open row's slot with no cgo call for
+setters archive straight into the open row's slot with no cgo call for
 fixed-width leaves (`direct.go`: the shape comes from the schema, the
 buffer addresses from the core, the refusals are the core's with the
 same status names): `SetF64` is 2.2 ns against 19.6 ns through cgo.

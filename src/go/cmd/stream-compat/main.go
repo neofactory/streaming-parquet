@@ -137,14 +137,14 @@ func main() {
 		die(err)
 	}
 	defer streaming.Close()
-	store := os.Args[2]
+	archive := os.Args[2]
 	name := os.Args[3]
 	switch os.Args[1] {
 	case "serve-rich":
 		rows, _ := strconv.Atoi(os.Args[4])
 		hold, _ := strconv.ParseFloat(os.Args[5], 64)
 		s, err := streaming.CreateStream(name, schemaRich(),
-			streaming.StreamOptions{Store: store, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}})
+			streaming.StreamOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}})
 		if err != nil {
 			die(err)
 		}
@@ -192,7 +192,7 @@ func main() {
 		fmt.Println("served", rows)
 	case "attach-rich":
 		minRows, _ := strconv.Atoi(os.Args[4])
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Store: store, Memory: &streaming.MemoryOptions{Rows: 20000}})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: 20000}})
 		if err != nil {
 			die(err)
 		}
@@ -246,7 +246,7 @@ func main() {
 		rows, _ := strconv.Atoi(os.Args[4])
 		hold, _ := strconv.ParseFloat(os.Args[5], 64)
 		s, err := streaming.CreateStream(name, schemaNX(),
-			streaming.StreamOptions{Store: store, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}})
+			streaming.StreamOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}})
 		if err != nil {
 			die(err)
 		}
@@ -272,7 +272,7 @@ func main() {
 		fmt.Println("served", rows)
 	case "attach-nx":
 		minRows, _ := strconv.Atoi(os.Args[4])
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Store: store})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive})
 		if err != nil {
 			die(err)
 		}
@@ -296,9 +296,9 @@ func main() {
 	case "serve":
 		rows, _ := strconv.Atoi(os.Args[4])
 		hold, _ := strconv.ParseFloat(os.Args[5], 64)
-		o := streaming.StreamOptions{Store: store, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}}
+		o := streaming.StreamOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rows) * 2}}
 		if len(os.Args) > 6 && os.Args[6] == "pq" {
-			// the files go to the store, where a reader of it finds them
+			// the files go to the archive, where a reader of it finds them
 			o.Parquet = &streaming.ParquetOptions{
 				RowGroupRows: 500, CheckpointSeconds: 0.1}
 		}
@@ -339,8 +339,8 @@ func main() {
 			parquet = &streaming.ParquetOptions{
 				RowGroupRows: 500, CheckpointSeconds: 0.1}
 		}
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Store: store, Parquet: parquet,
-			ParquetStore: pqdir})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive, Parquet: parquet,
+			OwnArchive: pqdir})
 		if err != nil {
 			die(err)
 		}

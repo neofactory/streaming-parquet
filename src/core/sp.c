@@ -180,22 +180,21 @@ static const struct { const char *name; int kind; } FIELD[SP_T_FIELDS] = {
     [SP_T_BEAT_SECONDS] = {"beat_seconds", SP_NUMBER},
     [SP_T_STALE_AFTER] = {"stale_after", SP_NUMBER},
     [SP_T_CHECKPOINT_SECONDS] = {"checkpoint_seconds", SP_NUMBER},
-    [SP_T_UPLOAD_SECONDS] = {"upload_seconds", SP_NUMBER},
-    [SP_T_STORED_ROW] = {"stored_row", SP_INTEGER},
-    [SP_T_STORED_AT] = {"stored_at", SP_NUMBER},
+    [SP_T_ARCHIVE_SECONDS] = {"archive_seconds", SP_NUMBER},
+    [SP_T_ARCHIVED_ROW] = {"archived_row", SP_INTEGER},
+    [SP_T_ARCHIVED_AT] = {"archived_at", SP_NUMBER},
     [SP_T_KEEP_SECONDS] = {"keep_seconds", SP_NUMBER},
     [SP_T_CATALOG_ETAG] = {"catalog_etag", SP_TEXT},
     [SP_T_REVISION] = {"revision", SP_INTEGER},
     [SP_T_TS] = {"ts", SP_NUMBER},
-    [SP_T_ARCHIVE] = {"archive", SP_TEXT},
 };
 
 /* The order the members are written in; `unfinished` and `files` go
- * after stored_at. `archive` is written only when it is known. */
+ * after archived_at. */
 static const int WRITE_ORDER[] = {
     SP_T_NAME, SP_T_HOST, SP_T_PORT, SP_T_RUN, SP_T_BEAT_SECONDS,
-    SP_T_STALE_AFTER, SP_T_CHECKPOINT_SECONDS, SP_T_UPLOAD_SECONDS,
-    SP_T_STORED_ROW, SP_T_STORED_AT, -1 /* unfinished, files */,
+    SP_T_STALE_AFTER, SP_T_CHECKPOINT_SECONDS, SP_T_ARCHIVE_SECONDS,
+    SP_T_ARCHIVED_ROW, SP_T_ARCHIVED_AT, -1 /* unfinished, files */,
     SP_T_KEEP_SECONDS, SP_T_CATALOG_ETAG, SP_T_REVISION, SP_T_TS,
 };
 
@@ -416,10 +415,6 @@ static char *ticket_write(const SpTicket *t, size_t *out_len) {
             text_str(&b, "}");
         }
         text_str(&b, "]");
-    }
-    if (t->m[SP_T_ARCHIVE].known) {
-        text_str(&b, ", ");
-        write_member(&b, t, SP_T_ARCHIVE);
     }
     text_str(&b, "}");
     if (b.oom) { free(b.p); return NULL; }
@@ -893,7 +888,7 @@ int sp_lock_refusal(const char *who, const char *lock_path,
     return report->status;
 }
 
-int sp_ownership(const char *who, const char *name, const char *store,
+int sp_ownership(const char *who, const char *name, const char *archive,
                  const SpTicket *ticket, const char *host,
                  double if_absent, int *decision, Report *report) {
     BEGIN(report);
@@ -921,7 +916,7 @@ int sp_ownership(const char *who, const char *name, const char *store,
              "writer per stream: stop it there, or wait until its ticket "
              "is stale.",
              who ? who : "?", theirs ? theirs : "?", port,
-             store ? store : "?", age, run ? run : "?", stale);
+             archive ? archive : "?", age, run ? run : "?", stale);
         return report->status;
     }
     if (decision) *decision = SP_TAKE_OVER;
@@ -929,18 +924,18 @@ int sp_ownership(const char *who, const char *name, const char *store,
          "[%s] taking over from %s:%s: its ticket in %s is %.0fs old "
          "(run %s); stale after %.0fs",
          name ? name : "?", theirs ? theirs : "?", port,
-         store ? store : "?", age, run ? run : "?", stale);
+         archive ? archive : "?", age, run ? run : "?", stale);
     return REPORT_OK;
 }
 
-int sp_ownership_unread(const char *name, const char *store,
+int sp_ownership_unread(const char *name, const char *archive,
                         const char *why, Report *report) {
     BEGIN(report);
     report_line(report, &g_clock, REPORT_WARNING,
          "[%s] ownership: the ticket in %s could not be read (%s); "
          "starting on this server's lock alone -- another server writing "
          "this stream would not be seen",
-         name ? name : "?", store ? store : "?", why ? why : "?");
+         name ? name : "?", archive ? archive : "?", why ? why : "?");
     return REPORT_OK;
 }
 
@@ -1078,61 +1073,61 @@ int64_t sp_writes_cursor(const SpWrites *w) { return w ? w->cursor : 0; }
 int64_t sp_writes_planned(const SpWrites *w) { return w ? w->planned : 0; }
 int64_t sp_writes_lost(const SpWrites *w) { return w ? w->lost : 0; }
 
-/* ---- what the store holds ----------------------------------------------- */
+/* ---- what the archive holds ----------------------------------------------- */
 
 typedef struct {
     int64_t version, final_rows, rows;
     char *checkpoint;
-} StoreVersion;
+} ArchiveVersion;
 
 typedef struct {
     char *name;
     int has_first;
     int64_t first_row;
-    char *in_store;             /* its newest checkpoint version in the store */
-    StoreVersion *versions;     /* what the versions written cover */
+    char *in_archive;             /* its newest checkpoint version in the archive */
+    ArchiveVersion *versions;     /* what the versions written cover */
     int32_t n_versions;
     int awaiting, listed, superseded;
     double superseded_at;
-} StoreFile;
+} ArchiveFile;
 
-struct SpStore {
+struct SpArchive {
     double keep_seconds;
-    StoreFile *files;
+    ArchiveFile *files;
     int32_t n_files, cap_files;
-    int64_t stored_row;
-    int has_stored_at;
-    double stored_at;
+    int64_t archived_row;
+    int has_archived_at;
+    double archived_at;
     char *catalog;            /* the catalog version the ticket names */
 };
 
-/* A store call that has no more to say than this. */
-static int store_fail(Report *report) {
-    fail(report, REPORT_INVALID, "store: no store or no name was given, or "
+/* An archive call that has no more to say than this. */
+static int archive_fail(Report *report) {
+    fail(report, REPORT_INVALID, "archive: no archive or no name was given, or "
          "memory is out");
     return report->status;
 }
 
-int sp_store_new(double keep_seconds, SpStore **out, Report *report) {
+int sp_archive_new(double keep_seconds, SpArchive **out, Report *report) {
     BEGIN(report);
     if (!out || !(isfinite(keep_seconds) && keep_seconds >= 0)) {
-        fail(report, REPORT_INVALID, "store: keep_seconds must be 0 or more "
+        fail(report, REPORT_INVALID, "archive: keep_seconds must be 0 or more "
              "and finite");
         return report->status;
     }
-    SpStore *s = calloc(1, sizeof(SpStore));
+    SpArchive *s = calloc(1, sizeof(SpArchive));
     if (s) {
         s->keep_seconds = keep_seconds;
-        s->stored_row = -1;
+        s->archived_row = -1;
     }
-    MADE(report, out, s, "store");
+    MADE(report, out, s, "archive");
 }
 
-int sp_store_set_keep_seconds(SpStore *s, double keep_seconds,
+int sp_archive_set_keep_seconds(SpArchive *s, double keep_seconds,
                               Report *report) {
     BEGIN(report);
     if (!s || !(isfinite(keep_seconds) && keep_seconds >= 0)) {
-        fail(report, REPORT_INVALID, "store: keep_seconds must be 0 or more "
+        fail(report, REPORT_INVALID, "archive: keep_seconds must be 0 or more "
              "and finite");
         return report->status;
     }
@@ -1140,36 +1135,36 @@ int sp_store_set_keep_seconds(SpStore *s, double keep_seconds,
     return 0;
 }
 
-double sp_store_keep_seconds(const SpStore *s) {
+double sp_archive_keep_seconds(const SpArchive *s) {
     return s ? s->keep_seconds : 0;
 }
 
-static void store_file_clear(StoreFile *f) {
+static void archive_file_clear(ArchiveFile *f) {
     for (int32_t i = 0; i < f->n_versions; i++) free(f->versions[i].checkpoint);
     free(f->versions);
-    free(f->in_store);
+    free(f->in_archive);
     free(f->name);
 }
 
-void sp_store_free(SpStore *s) {
+void sp_archive_free(SpArchive *s) {
     if (!s) return;
-    for (int32_t i = 0; i < s->n_files; i++) store_file_clear(&s->files[i]);
+    for (int32_t i = 0; i < s->n_files; i++) archive_file_clear(&s->files[i]);
     free(s->files);
     free(s->catalog);
     free(s);
 }
 
-int sp_store_catalog(SpStore *s, const char *version, Report *report) {
+int sp_archive_catalog(SpArchive *s, const char *version, Report *report) {
     BEGIN(report);
-    if (!s) return store_fail(report);
+    if (!s) return archive_fail(report);
     char *mine = version ? copy_text(version, strlen(version)) : NULL;
-    if (version && !mine) return store_fail(report);
+    if (version && !mine) return archive_fail(report);
     free(s->catalog);
     s->catalog = mine;
     return 0;
 }
 
-static StoreFile *store_find(const SpStore *s, const char *name) {
+static ArchiveFile *archive_find(const SpArchive *s, const char *name) {
     if (!s || !name) return NULL;
     for (int32_t i = 0; i < s->n_files; i++)
         if (strcmp(s->files[i].name, name) == 0) return &s->files[i];
@@ -1177,12 +1172,12 @@ static StoreFile *store_find(const SpStore *s, const char *name) {
 }
 
 /* The file's record, made when there is none. NULL when memory is out. */
-static StoreFile *store_get(SpStore *s, const char *name) {
-    StoreFile *f = store_find(s, name);
+static ArchiveFile *archive_get(SpArchive *s, const char *name) {
+    ArchiveFile *f = archive_find(s, name);
     if (f || !s || !name) return f;
     if (s->n_files == s->cap_files) {
         int32_t cap = s->cap_files ? s->cap_files * 2 : 4;
-        StoreFile *grown = realloc(s->files, (size_t)cap * sizeof(StoreFile));
+        ArchiveFile *grown = realloc(s->files, (size_t)cap * sizeof(ArchiveFile));
         if (!grown) return NULL;
         s->files = grown;
         s->cap_files = cap;
@@ -1195,43 +1190,43 @@ static StoreFile *store_get(SpStore *s, const char *name) {
     return f;
 }
 
-static void store_remove(SpStore *s, StoreFile *f) {
-    store_file_clear(f);
+static void archive_remove(SpArchive *s, ArchiveFile *f) {
+    archive_file_clear(f);
     int32_t i = (int32_t)(f - s->files);
-    memmove(f, f + 1, (size_t)(s->n_files - i - 1) * sizeof(StoreFile));
+    memmove(f, f + 1, (size_t)(s->n_files - i - 1) * sizeof(ArchiveFile));
     s->n_files--;
 }
 
 /* A record nothing needs any more: not in the ticket, not awaiting its
  * catalog, no checkpoints to delete. */
-static void store_settle(SpStore *s, StoreFile *f) {
-    if (!f->in_store && !f->awaiting && !f->superseded) store_remove(s, f);
+static void archive_settle(SpArchive *s, ArchiveFile *f) {
+    if (!f->in_archive && !f->awaiting && !f->superseded) archive_remove(s, f);
 }
 
-int sp_store_begins(SpStore *s, const char *file, int64_t first_row,
+int sp_archive_begins(SpArchive *s, const char *file, int64_t first_row,
                     Report *report) {
     BEGIN(report);
-    StoreFile *f = store_get(s, file);
-    if (!f) return store_fail(report);
+    ArchiveFile *f = archive_get(s, file);
+    if (!f) return archive_fail(report);
     f->has_first = 1;
     f->first_row = first_row;
     return 0;
 }
 
-int sp_store_covers(SpStore *s, const char *file, int64_t version,
+int sp_archive_covers(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t final_rows, int64_t rows,
                     Report *report) {
     BEGIN(report);
-    if (!checkpoint) return store_fail(report);
-    StoreFile *f = store_get(s, file);
-    if (!f) return store_fail(report);
-    StoreVersion *v = NULL;
+    if (!checkpoint) return archive_fail(report);
+    ArchiveFile *f = archive_get(s, file);
+    if (!f) return archive_fail(report);
+    ArchiveVersion *v = NULL;
     for (int32_t i = 0; i < f->n_versions; i++)
         if (f->versions[i].version == version) v = &f->versions[i];
     if (!v) {
-        StoreVersion *grown = realloc(f->versions,
+        ArchiveVersion *grown = realloc(f->versions,
                                       (size_t)(f->n_versions + 1) * sizeof *grown);
-        if (!grown) return store_fail(report);
+        if (!grown) return archive_fail(report);
         f->versions = grown;
         v = &f->versions[f->n_versions];
         v->checkpoint = NULL;
@@ -1241,7 +1236,7 @@ int sp_store_covers(SpStore *s, const char *file, int64_t version,
     char *copy = copy_text(checkpoint, strlen(checkpoint));
     if (!copy) {
         if (!v->checkpoint) f->n_versions--;      /* the new one: take it back */
-        return store_fail(report);
+        return archive_fail(report);
     }
     free(v->checkpoint);
     v->checkpoint = copy;
@@ -1250,16 +1245,16 @@ int sp_store_covers(SpStore *s, const char *file, int64_t version,
     return 0;
 }
 
-int sp_store_stored(SpStore *s, const char *file, int64_t version,
+int sp_archive_archived(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t rows, Report *report) {
     BEGIN(report);
-    if (!checkpoint) return store_fail(report);
-    StoreFile *f = store_get(s, file);
-    if (!f) return store_fail(report);
+    if (!checkpoint) return archive_fail(report);
+    ArchiveFile *f = archive_get(s, file);
+    if (!f) return archive_fail(report);
     char *copy = copy_text(checkpoint, strlen(checkpoint));
-    if (!copy) return store_fail(report);
-    free(f->in_store);
-    f->in_store = copy;
+    if (!copy) return archive_fail(report);
+    free(f->in_archive);
+    f->in_archive = copy;
     /* the versions before it are named by no later ticket */
     int32_t kept = 0;
     for (int32_t i = 0; i < f->n_versions; i++) {
@@ -1268,48 +1263,48 @@ int sp_store_stored(SpStore *s, const char *file, int64_t version,
     }
     f->n_versions = kept;
     if (f->has_first && rows > 0 && f->first_row <= INT64_MAX - rows
-            && f->first_row + rows - 1 > s->stored_row) {
-        s->stored_row = f->first_row + rows - 1;
-        s->stored_at = sp__wall();
-        s->has_stored_at = 1;
+            && f->first_row + rows - 1 > s->archived_row) {
+        s->archived_row = f->first_row + rows - 1;
+        s->archived_at = sp__wall();
+        s->has_archived_at = 1;
     }
     return 0;
 }
 
-int sp_store_finished(SpStore *s, const char *file, Report *report) {
+int sp_archive_finished(SpArchive *s, const char *file, Report *report) {
     BEGIN(report);
-    if (!s || !file) return store_fail(report);
-    StoreFile *f = store_find(s, file);
+    if (!s || !file) return archive_fail(report);
+    ArchiveFile *f = archive_find(s, file);
     if (!f) return 0;
-    free(f->in_store);
-    f->in_store = NULL;
-    store_settle(s, f);
+    free(f->in_archive);
+    f->in_archive = NULL;
+    archive_settle(s, f);
     return 0;
 }
 
-int sp_store_awaits(SpStore *s, const char *file, Report *report) {
+int sp_archive_awaits(SpArchive *s, const char *file, Report *report) {
     BEGIN(report);
-    StoreFile *f = store_get(s, file);
-    if (!f) return store_fail(report);
+    ArchiveFile *f = archive_get(s, file);
+    if (!f) return archive_fail(report);
     f->awaiting = 1;
     return 0;
 }
 
-int sp_store_listed(SpStore *s, const char *file) {
-    StoreFile *f = store_find(s, file);
+int sp_archive_listed(SpArchive *s, const char *file) {
+    ArchiveFile *f = archive_find(s, file);
     if (!f || !f->awaiting) return 0;
-    free(f->in_store);
-    f->in_store = NULL;
+    free(f->in_archive);
+    f->in_archive = NULL;
     f->listed = 1;
     return 1;
 }
 
-int sp_store_dropped(SpStore *s) {
+int sp_archive_dropped(SpArchive *s) {
     int n = 0;
     if (!s) return 0;
     double now = sp__mono();
     for (int32_t i = 0; i < s->n_files; i++) {
-        StoreFile *f = &s->files[i];
+        ArchiveFile *f = &s->files[i];
         if (!f->awaiting || !f->listed) continue;
         f->awaiting = f->listed = 0;
         f->superseded = 1;
@@ -1319,11 +1314,11 @@ int sp_store_dropped(SpStore *s) {
     return n;
 }
 
-const char *sp_store_due(const SpStore *s, int32_t index) {
+const char *sp_archive_due(const SpArchive *s, int32_t index) {
     if (!s || index < 0) return NULL;
     double now = sp__mono();
     for (int32_t i = 0; i < s->n_files; i++) {
-        const StoreFile *f = &s->files[i];
+        const ArchiveFile *f = &s->files[i];
         if (f->superseded && now - f->superseded_at >= s->keep_seconds
                 && index-- == 0)
             return f->name;
@@ -1331,46 +1326,46 @@ const char *sp_store_due(const SpStore *s, int32_t index) {
     return NULL;
 }
 
-int sp_store_discarded(SpStore *s, const char *file, Report *report) {
+int sp_archive_discarded(SpArchive *s, const char *file, Report *report) {
     BEGIN(report);
-    if (!s || !file) return store_fail(report);
-    StoreFile *f = store_find(s, file);
+    if (!s || !file) return archive_fail(report);
+    ArchiveFile *f = archive_find(s, file);
     if (!f) return 0;
     f->superseded = 0;
-    store_settle(s, f);
+    archive_settle(s, f);
     return 0;
 }
 
-int64_t sp_store_stored_row(const SpStore *s) { return s ? s->stored_row : -1; }
+int64_t sp_archive_archived_row(const SpArchive *s) { return s ? s->archived_row : -1; }
 
-int sp_store_stored_at(const SpStore *s, double *wall) {
-    if (!s || !s->has_stored_at) return 0;
-    if (wall) *wall = s->stored_at;
+int sp_archive_archived_at(const SpArchive *s, double *wall) {
+    if (!s || !s->has_archived_at) return 0;
+    if (wall) *wall = s->archived_at;
     return 1;
 }
 
-int32_t sp_store_files(const SpStore *s) { return s ? s->n_files : 0; }
+int32_t sp_archive_files(const SpArchive *s) { return s ? s->n_files : 0; }
 
 static int by_name(const void *a, const void *b) {
-    const StoreFile *x = *(const StoreFile *const *)a;
-    const StoreFile *y = *(const StoreFile *const *)b;
+    const ArchiveFile *x = *(const ArchiveFile *const *)a;
+    const ArchiveFile *y = *(const ArchiveFile *const *)b;
     return strcmp(x->name, y->name);
 }
 
-int sp_store_fill(const SpStore *s, SpTicket *t, const char *where,
+int sp_archive_fill(const SpArchive *s, SpTicket *t, const char *where,
                   Report *report) {
     BEGIN(report);
-    if (!s || !t) { fail(report, REPORT_INVALID, "store: nothing to fill"); return report->status; }
+    if (!s || !t) { fail(report, REPORT_INVALID, "archive: nothing to fill"); return report->status; }
     if (!where) where = "";
-    if (sp_ticket_set_integer(t, SP_T_STORED_ROW, s->stored_row, report)
+    if (sp_ticket_set_integer(t, SP_T_ARCHIVED_ROW, s->archived_row, report)
             || sp_ticket_set_number(t, SP_T_KEEP_SECONDS, s->keep_seconds,
                                     report))
         return report->status;
-    if (s->has_stored_at) {
-        if (sp_ticket_set_number(t, SP_T_STORED_AT, s->stored_at, report))
+    if (s->has_archived_at) {
+        if (sp_ticket_set_number(t, SP_T_ARCHIVED_AT, s->archived_at, report))
             return report->status;
     } else {
-        sp_ticket_clear(t, SP_T_STORED_AT);
+        sp_ticket_clear(t, SP_T_ARCHIVED_AT);
     }
     if (s->catalog) {
         if (sp_ticket_set_text(t, SP_T_CATALOG_ETAG, s->catalog, report))
@@ -1381,25 +1376,25 @@ int sp_store_fill(const SpStore *s, SpTicket *t, const char *where,
     for (int32_t i = 0; i < t->n_files; i++) free(t->files[i].checkpoint);
     t->n_files = 0;
     if (s->n_files == 0) return 0;
-    const StoreFile **order = malloc((size_t)s->n_files * sizeof *order);
-    if (!order) { fail(report, REPORT_NO_MEMORY, "store: out of memory"); return report->status; }
+    const ArchiveFile **order = malloc((size_t)s->n_files * sizeof *order);
+    if (!order) { fail(report, REPORT_NO_MEMORY, "archive: out of memory"); return report->status; }
     int32_t n = 0;
     for (int32_t i = 0; i < s->n_files; i++)
-        if (s->files[i].in_store) order[n++] = &s->files[i];
+        if (s->files[i].in_archive) order[n++] = &s->files[i];
     qsort(order, (size_t)n, sizeof *order, by_name);
     int rc = 0;
     for (int32_t i = 0; i < n && rc == 0; i++) {
-        const StoreFile *f = order[i];
-        const StoreVersion *v = NULL;
+        const ArchiveFile *f = order[i];
+        const ArchiveVersion *v = NULL;
         for (int32_t k = 0; k < f->n_versions; k++)
-            if (strcmp(f->versions[k].checkpoint, f->in_store) == 0)
+            if (strcmp(f->versions[k].checkpoint, f->in_archive) == 0)
                 v = &f->versions[k];
         Text path = {0};
         text_str(&path, where);
-        text_str(&path, f->in_store);
+        text_str(&path, f->in_archive);
         if (path.oom || !path.p) {
             free(path.p);
-            fail(report, REPORT_NO_MEMORY, "store: out of memory");
+            fail(report, REPORT_NO_MEMORY, "archive: out of memory");
             rc = -1;
             break;
         }
@@ -1419,7 +1414,7 @@ int sp_store_fill(const SpStore *s, SpTicket *t, const char *where,
 #define BACKOFF_MOST 10.0
 
 struct SpReader {
-    char *who, *name, *store, *folder;
+    char *who, *name, *archive, *folder;
     int direct;
     int state;
     int folder_known;         /* the folder exists, or the reader waited */
@@ -1431,13 +1426,13 @@ struct SpReader {
     int waiting;              /* a wait for a writer is on */
     int warned;
     double waiting_since;
-    int unreadable;           /* the store's error is logged */
+    int unreadable;           /* the archive's error is logged */
     char reason[READER_TEXT];
     Report *report;           /* of the call in hand: where its lines go */
 };
 
 static const char *const READER_STATE[] = {
-    "no-ticket", "store-unreachable", "waiting", "connecting", "streaming",
+    "no-ticket", "archive-unreachable", "waiting", "connecting", "streaming",
     "reconnecting", "closed",
 };
 
@@ -1460,48 +1455,48 @@ static void reader_reason(SpReader *r, const char *fmt, ...) {
     va_end(ap);
 }
 
-static const char *reader_store(const SpReader *r) {
-    return r->store ? r->store : "(a direct ticket)";
+static const char *reader_archive(const SpReader *r) {
+    return r->archive ? r->archive : "(a direct ticket)";
 }
 
 static SpReader *reader_new(const char *who, const char *name,
-                            const char *store, int direct) {
+                            const char *archive, int direct) {
     if (!name) return NULL;
     SpReader *r = calloc(1, sizeof(SpReader));
     if (!r) return NULL;
     if (!who) who = "connect";
     r->who = copy_text(who, strlen(who));
     r->name = copy_text(name, strlen(name));
-    r->store = store ? copy_text(store, strlen(store)) : NULL;
+    r->archive = archive ? copy_text(archive, strlen(archive)) : NULL;
     const char *slash = strrchr(name, '/');
     r->folder = copy_text(name, slash ? (size_t)(slash - name) : 0);
-    if (!r->who || !r->name || !r->folder || (store && !r->store)) {
+    if (!r->who || !r->name || !r->folder || (archive && !r->archive)) {
         sp_reader_free(r);
         return NULL;
     }
     r->direct = direct ? 1 : 0;
     r->state = direct ? SP_R_CONNECTING : SP_R_NO_TICKET;
     r->backoff = BACKOFF_FIRST;
-    /* a name with no folder is in the store itself, which exists */
+    /* a name with no folder is in the archive itself, which exists */
     r->folder_known = (r->folder[0] == 0) || r->direct;
     return r;
 }
 
-int sp_reader_new(const char *who, const char *name, const char *store,
+int sp_reader_new(const char *who, const char *name, const char *archive,
                   int direct, SpReader **out, Report *report) {
     BEGIN(report);
     if (!out || !name) {
         fail(report, REPORT_INVALID, "reader: no name of a stream");
         return report->status;
     }
-    MADE(report, out, reader_new(who, name, store, direct), "reader");
+    MADE(report, out, reader_new(who, name, archive, direct), "reader");
 }
 
 void sp_reader_free(SpReader *r) {
     if (!r) return;
     free(r->who);
     free(r->name);
-    free(r->store);
+    free(r->archive);
     free(r->folder);
     free(r->run);
     free(r);
@@ -1562,23 +1557,23 @@ static void reader_poll(SpReader *r, int found, const SpTicket *ticket,
     if (found == SP_FOUND_TICKET && !ticket) found = SP_FOUND_NONE;
 
     if (found == SP_FOUND_UNREADABLE) {
-        reader_reason(r, "store %s unreadable: %s", reader_store(r),
+        reader_reason(r, "archive %s unreadable: %s", reader_archive(r),
                       why ? why : "?");
         if (!r->unreadable) {
             r->unreadable = 1;
-            reader_say(r, REPORT_ERROR, "[%s] STORE UNREADABLE: %s: %s",
-                       r->name, reader_store(r), why ? why : "?");
+            reader_say(r, REPORT_ERROR, "[%s] ARCHIVE UNREADABLE: %s: %s",
+                       r->name, reader_archive(r), why ? why : "?");
         }
         r->asked_folder = 0;
-        int known = r->folder_known;      /* the store said nothing */
-        reader_wait(r, step, SP_R_STORE_UNREACHABLE, mono, 1);
+        int known = r->folder_known;      /* the archive said nothing */
+        reader_wait(r, step, SP_R_ARCHIVE_UNREACHABLE, mono, 1);
         r->folder_known = known;
         return;
     }
     if (r->unreadable) {
         r->unreadable = 0;
-        reader_say(r, REPORT_INFO, "[%s] store readable again: %s",
-                   r->name, reader_store(r));
+        reader_say(r, REPORT_INFO, "[%s] archive readable again: %s",
+                   r->name, reader_archive(r));
     }
 
     if (found == SP_FOUND_LOCAL) {
@@ -1597,7 +1592,7 @@ static void reader_poll(SpReader *r, int found, const SpTicket *ticket,
 
     if (found == SP_FOUND_NONE) {
         reader_reason(r, "no ticket for %s under %s: no writer is up",
-                      r->name, reader_store(r));
+                      r->name, reader_archive(r));
         if (!r->folder_known) {
             r->asked_folder = 1;
             step_set(r, step, SP_DO_LIST, SP_R_NO_TICKET, 0);
@@ -1673,12 +1668,12 @@ static void reader_folder_is(SpReader *r, int exists, double mono,
     r->asked_folder = 0;
     if (!exists && !r->folder_known) {
         reader_reason(r,
-            "%s: the folder %s does not exist in the store %s: the store "
+            "%s: the folder %s does not exist in the archive %s: the archive "
             "holds no ticket and no file under %s, and this process has no "
             "stream there. The folder is made the first time a writer of a "
             "stream under %s runs. Start the writer first, or check the "
             "path.",
-            r->who, r->folder, reader_store(r), r->folder, r->folder);
+            r->who, r->folder, reader_archive(r), r->folder, r->folder);
         step_set(r, step, SP_DO_FAIL, SP_R_CLOSED, 0);
         return;
     }
@@ -1872,10 +1867,10 @@ void sp_view_free(SpView *v) {
 
 int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
                      int *why) {
-    int64_t stored = -1;
+    int64_t archived = -1;
     int ring = 0, reason = SP_SEAM_AS_WANTED;
-    if (t) sp_ticket_integer(t, SP_T_STORED_ROW, &stored);
-    int64_t seam = stored;
+    if (t) sp_ticket_integer(t, SP_T_ARCHIVED_ROW, &archived);
+    int64_t seam = archived;
     if (window) {
         int64_t oldest = window[0], newest = window[1], capacity = window[2];
         if (newest < oldest) {                    /* the ring holds no rows yet */
@@ -1889,10 +1884,10 @@ int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
             int64_t best = 0;
 #define SEAM_CANDIDATE(c) do { \
                 int64_t c_ = (c); \
-                if (c_ <= stored && c_ + 1 >= oldest && c_ + 1 >= above \
+                if (c_ <= archived && c_ + 1 >= oldest && c_ + 1 >= above \
                     && (!found || c_ < best)) { found = 1; best = c_; } \
             } while (0)
-            SEAM_CANDIDATE(stored);
+            SEAM_CANDIDATE(archived);
             for (int32_t i = 0; t && i < t->n_files; i++) {
                 const TicketFile *f = &t->files[i];
                 if (!f->has_first_row) continue;
@@ -1904,7 +1899,7 @@ int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
             if (found) {
                 seam = best;
                 ring = 1;
-            } else if (oldest <= stored + 1) {
+            } else if (oldest <= archived + 1) {
                 ring = 1;
                 reason = SP_SEAM_TIGHT;
             } else {
@@ -1920,7 +1915,7 @@ int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
 
 /* Say, once for each change, why the ring is not used as wanted.
  * SP_SEAM_LATE is not said: a later ticket ends it. */
-static void view_note_ring(SpView *v, int why, int64_t stored,
+static void view_note_ring(SpView *v, int why, int64_t archived,
                            const int64_t *window) {
     char note[VIEW_TEXT];
     note[0] = 0;
@@ -1928,21 +1923,21 @@ static void view_note_ring(SpView *v, int why, int64_t stored,
         int64_t oldest = window ? window[0] : 0;
         int64_t newest = window ? window[1] : -1;
         int64_t capacity = window ? window[2] : 0;
-        int64_t behind = newest - stored;
+        int64_t behind = newest - archived;
         int64_t want = (int64_t)((double)behind
                                  / (1 - SP_VIEW_RING_MARGIN_SHARE)) + 1;
         if (why == SP_SEAM_SHORT)
             snprintf(note, sizeof note,
-                "the ring holds rows %lld to %lld and the store ends at row "
-                "%lld: the ring is too short for the store's lag of %lld "
+                "the ring holds rows %lld to %lld and the archive ends at row "
+                "%lld: the ring is too short for the archive's lag of %lld "
                 "rows, so the view reads the files only and is that far "
                 "behind. Connect with MemoryOptions(rows=%lld) or more "
                 "(now %lld).",
-                (long long)oldest, (long long)newest, (long long)stored,
+                (long long)oldest, (long long)newest, (long long)archived,
                 (long long)behind, (long long)want, (long long)capacity);
         else
             snprintf(note, sizeof note,
-                "the store is %lld rows behind a ring of %lld: a running "
+                "the archive is %lld rows behind a ring of %lld: a running "
                 "query has less than a quarter of the ring to reach memory. "
                 "Connect with MemoryOptions(rows=%lld) or more.",
                 (long long)behind, (long long)capacity, (long long)want);
@@ -1963,28 +1958,28 @@ static int view_plan(SpView *v, const SpTicket *t, const char *const *files,
                      double mono, double if_absent, double keep_if_absent,
                      SpViewPlan *out) {
     if (out) memset(out, 0, sizeof *out);
-    int64_t revision, stored = -1;
+    int64_t revision, archived = -1;
     double keep = 0;
     /* A live writer's ticket names the catalog version to read. No
      * ticket (a clean close deletes it), a stale one (a dead writer) or
      * one without a revision (an older writer) vouches for none: the
-     * view reads the store's current catalog. */
+     * view reads the archive's current catalog. */
     int live = t && sp_ticket_integer(t, SP_T_REVISION, &revision)
         && !ticket_is_stale(t, now, if_absent);
     const char *etag = live ? sp_ticket_text(t, SP_T_CATALOG_ETAG) : NULL;
     const char *run = t ? sp_ticket_text(t, SP_T_RUN) : NULL;
-    if (t) sp_ticket_integer(t, SP_T_STORED_ROW, &stored);
+    if (t) sp_ticket_integer(t, SP_T_ARCHIVED_ROW, &archived);
     v->has_ticket = t != NULL;
     v->has_ts = t && sp_ticket_number(t, SP_T_TS, &v->ts);
     if (!t || !sp_ticket_number(t, SP_T_BEAT_SECONDS, &v->beat)
         || v->beat == 0)
         v->beat = SP_VIEW_POLL_DEFAULT_SECONDS;
 
-    int64_t seam = stored;
+    int64_t seam = archived;
     int use_ring = 0, why = SP_SEAM_AS_WANTED;
     if (v->memory && live && run && ring_run && strcmp(run, ring_run) == 0)
         seam = sp_view_seam(t, window, &use_ring, &why);
-    view_note_ring(v, why, stored, window);
+    view_note_ring(v, why, archived, window);
     if (!t || !sp_ticket_number(t, SP_T_KEEP_SECONDS, &keep) || keep == 0)
         keep = keep_if_absent;
     double repoint = keep * SP_VIEW_REPOINT_SHARE;
@@ -2066,7 +2061,7 @@ static int view_plan(SpView *v, const SpTicket *t, const char *const *files,
     v->plan = next;
     if (out) {
         /* a view of no live writer is made again at every look: the
-         * store's current catalog may be another */
+         * archive's current catalog may be another */
         out->build = !(live && v->is_built && facts_same(&v->plan, &v->built));
         out->catalog = !live ? SP_CATALOG_CURRENT
             : (etag ? SP_CATALOG_EXACT : SP_CATALOG_NONE);
@@ -2185,7 +2180,7 @@ static char *view_sql(const SpView *v, const char *catalog, Report *report) {
         }
     }
     if (f->use_ring && v->memory) {
-        /* The view reads the store up to the seam and the ring after
+        /* The view reads the archive up to the seam and the ring after
          * it. If the ring begins past the row after the seam, rows are
          * in neither: the query fails, it does not answer short. */
         PIECE();
@@ -2207,10 +2202,10 @@ static char *view_sql(const SpView *v, const char *catalog, Report *report) {
         text_str(&b, "; it begins at row ' || _first || '. This query read "
                      "the rows up to ");
         text_integer(&b, f->seam);
-        text_str(&b, " from the store. Either it reached the ring after the "
+        text_str(&b, " from the archive. Either it reached the ring after the "
                      "stream had written more rows than the ring keeps for "
                      "a running query, or this reader connected a moment "
-                     "ago and the store has not reached its first row yet. "
+                     "ago and the archive has not reached its first row yet. "
                      "Run it again; for longer queries connect with a "
                      "larger MemoryOptions(rows=...).') ELSE true END)");
     }
@@ -2309,7 +2304,7 @@ int64_t sp_view_seam_row(const SpView *v) {
 const char *sp_view_ring_note(const SpView *v) { return v ? v->note : ""; }
 
 double sp_view_wait_seconds(const SpView *v) {
-    /* no live writer: nothing says when the store changes next */
+    /* no live writer: nothing says when the archive changes next */
     if (!v || !v->has_ticket || !v->plan.live)
         return SP_VIEW_POLL_DEFAULT_SECONDS;
     double now = sp__wall();

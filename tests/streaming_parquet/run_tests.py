@@ -35,7 +35,7 @@ def _newest_ckpt(names):
     got = [(parquet_checkpoint.parse_ckpt_object(n)[1], n) for n in names
            if parquet_checkpoint.parse_ckpt_object(n) is not None]
     return max(got)[1] if got else None
-from streaming_parquet import StaleReadError, PinStalledError, MemoryOptions, ParquetOptions, ArchiveState, UploadState
+from streaming_parquet import StaleReadError, PinStalledError, MemoryOptions, ParquetOptions, ArchiveState, LocalDirState
 
 # The suite reads the library's INFO lines; a program that sets nothing
 # up gets warnings and errors alone.
@@ -72,8 +72,8 @@ class _ClosingTempDir(tempfile.TemporaryDirectory):
 
     def cleanup(self):
         for st in sp._get_streams().values():
-            where = [st._store if isinstance(st._store, str) else None,
-                     st.archive_state().location]
+            where = [st._archive if isinstance(st._archive, str) else None,
+                     st._local_dir]
             if any(isinstance(w, str) and w.startswith(self.name) for w in where):
                 st.close()
         super().cleanup()
@@ -293,7 +293,7 @@ print("\n--- parquet sessions ---")
 @test("session-gated parquet with label; rows land; file readable")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/pq", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions(row_group_seconds=0.05))
+        s = sp.create_stream("v2test/pq", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(row_group_seconds=0.05))
         s.start_parquet("O9999")
         fill(s, 40)
         time.sleep(0.1)          # exceed row_group_seconds
@@ -321,7 +321,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         # the row group (ring/2 = 250 rows) is never reached: only the tail
         # checkpoint makes the rows durable
-        s = sp.create_stream("v2test/ck", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
+        s = sp.create_stream("v2test/ck", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
         s._parquet.superseded_keep_s = 0   # checkpoints go as soon as superseded
         s.start_parquet("CKPT")
         fill(s, 30)
@@ -361,7 +361,7 @@ def _():
 @test("an idle stream writes no checkpoint: the tail is claimed once")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/idle", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
+        s = sp.create_stream("v2test/idle", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
         s.start_parquet("IDLE")
         fill(s, 10)
         time.sleep(0.1)
@@ -373,7 +373,7 @@ def _():
                     if os.path.isdir(pq_dir) else None)
         wait_for(lambda: ckpt_mtime() is not None, what="first tail checkpoint")
         first = ckpt_mtime()
-        for _ in range(8):               # idle: many cadences, no new row
+        for _ in range(8):               # idle: many intervals, no new row
             time.sleep(0.06)
         time.sleep(0.1)
         assert ckpt_mtime() == first, "idle stream rewrote its checkpoint"
@@ -388,7 +388,7 @@ def _():
         s = sp.create_stream("v2test/pq2", SCHEMA, memory=MemoryOptions(rows=500))
         # no archive -> recording off; write some rows first
         sp.close()
-        s = sp.create_stream("v2test/pq3", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions(row_group_seconds=0.05))
+        s = sp.create_stream("v2test/pq3", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(row_group_seconds=0.05))
         s.stop_parquet()                 # gate off
         fill(s, 25)                      # pre-session rows
         s.start_parquet("SES")
@@ -416,7 +416,7 @@ def _():
 def _():
     from hostile import hostile_table, assert_hostile_equal, HOSTILE_SCHEMA
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/hostile", HOSTILE_SCHEMA, memory=MemoryOptions(rows=6000), store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.15, row_group_rows=500, row_group_seconds=0.4))
+        s = sp.create_stream("v2test/hostile", HOSTILE_SCHEMA, memory=MemoryOptions(rows=6000), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.15, row_group_rows=500, row_group_seconds=0.4))
         a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=6000))
         wait_for(lambda: a.state == "streaming", what="feeder connect")
         N = 2000
@@ -430,7 +430,7 @@ def _():
             assert_hostile_equal(rs.table, 0, N)
         # and the whole timeline (catalog + unfinished file + memory) is exact
         con = view_con()
-        rel = a.duckdb_all(con, store=tmp)      # a direct ticket names no store
+        rel = a.duckdb_all(con, archive=tmp)      # a direct ticket names no archive
         wait_for(lambda: con.sql(f"SELECT count(*) FROM {rel.name}").fetchall()[0][0] == N,
                  what="the whole timeline")
         t = con.sql(f"SELECT * FROM {rel.name} ORDER BY n").to_arrow_table()
@@ -451,7 +451,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         flat = pa.schema([F('n', pa.int64(), nullable=False),
                           F('x', pa.float64(), nullable=False)])
-        s = sp.create_stream("v2test/cr", flat, memory=MemoryOptions(rows=5000), store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.2, row_group_rows=250, row_group_seconds=0.5))
+        s = sp.create_stream("v2test/cr", flat, memory=MemoryOptions(rows=5000), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.2, row_group_rows=250, row_group_seconds=0.5))
 
         def burst(a, k):
             s.append(pa.record_batch(
@@ -469,9 +469,9 @@ def _():
         a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=5000))
         wait_for(lambda: a.state == "streaming", what="feeder connect")
         con = view_con()
-        rel = a.duckdb_all(con, store=tmp)       # a direct ticket names no store
+        rel = a.duckdb_all(con, archive=tmp)       # a direct ticket names no archive
         # mid-stream attach: the history before the attach comes from the
-        # store, though the connection never carried it
+        # archive, though the connection never carried it
         assert counts(rel) == (800, 800, 0, 799), counts(rel)
         # keep writing: no refresh call; the view follows the ticket
         for w in range(4, 6):
@@ -493,7 +493,7 @@ def _():
 @test("flush_parquet(label): cut at a boundary, no row skipped, label set then cleared")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/cut", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions())
+        s = sp.create_stream("v2test/cut", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions())
         fill(s, 30)
         s.cut(label="O1105")         # cut; next file labeled
         fill(s, 20, start=30)
@@ -513,13 +513,13 @@ def _():
                     for f in files if f.endswith('.parquet'))
         assert total == 60, (total, files)
         assert pq.read_table(os.path.join(loc, labeled[0])).num_rows == 20, files
-        assert s.archive_state().lost_rows == 0
+        assert s.memory_state().lost_rows == 0
 
 
 @test("ParquetOptions(compression=...): per-column encodings (delta, BSS, dictionary list) reach the file")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/encoding", SCHEMA, memory=MemoryOptions(rows=500), store=tmp, parquet=ParquetOptions(compression={"compression": "zstd", "compression_level": 9,
+        s = sp.create_stream("v2test/encoding", SCHEMA, memory=MemoryOptions(rows=500), archive=tmp, parquet=ParquetOptions(compression={"compression": "zstd", "compression_level": 9,
                           "use_dictionary": ["label"],
                           "column_encoding": {"servo.pos": "DELTA_BINARY_PACKED",
                                               "servo.vel": "DELTA_BINARY_PACKED",
@@ -545,9 +545,9 @@ def _():
 @test("the writer's defaults: zstd, delta on integers, BSS on floats, dictionary off; an option overrides")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        def written(name, archive):
+        def written(name, options):
             s = sp.create_stream(name, SCHEMA, memory=MemoryOptions(rows=500),
-                                        store=tmp, parquet=archive)
+                                        archive=tmp, parquet=options)
             fill(s, 300)
             s.cut()
             loc = s.archive_state().location
@@ -580,7 +580,7 @@ def _():
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         flat = pa.schema([F('n', pa.int64(), nullable=False)])
-        s = sp.create_stream("v2test/jam", flat, memory=MemoryOptions(rows=64), store=tmp, parquet=ParquetOptions(row_group_rows=32, row_group_seconds=0.2, checkpoint_seconds=0.1))
+        s = sp.create_stream("v2test/jam", flat, memory=MemoryOptions(rows=64), archive=tmp, parquet=ParquetOptions(row_group_rows=32, row_group_seconds=0.2, checkpoint_seconds=0.1))
         a = sp.connect("v2test/jam")
 
         def alloc(i, block_s=0.05):
@@ -622,7 +622,7 @@ def _():
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         flat = pa.schema([F('n', pa.int64(), nullable=False)])
-        s = sp.create_stream("v2test/crs", flat, memory=MemoryOptions(rows=4000), store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.15, row_group_rows=200, row_group_seconds=0.4))
+        s = sp.create_stream("v2test/crs", flat, memory=MemoryOptions(rows=4000), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.15, row_group_rows=200, row_group_seconds=0.4))
         for w in range(3):
             s.append(pa.record_batch([pa.array(range(w * 150,
                                                            w * 150 + 150))],
@@ -704,11 +704,11 @@ def _():
     assert [r.tv for r in c3] == [1000.0, 1001.0]
 
 
-@test("arrow_table: unarchived by default, rows=N, since=, columns=; the table is the pin")
+@test("arrow_table: the rows only in memory by default, rows=N, since=, columns=; the table is the pin")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         s = sp.create_stream("v2test/table", SCHEMA, memory=MemoryOptions(rows=500),
-                                    store=tmp, parquet=ParquetOptions(checkpoint_seconds=1.0))
+                                    archive=tmp, parquet=ParquetOptions(checkpoint_seconds=1.0))
         fill(s, 40)
         a = sp.connect("v2test/table")
         assert a.arrow_table(rows=5).column('tv').to_pylist() == [35.0, 36.0, 37.0, 38.0, 39.0]
@@ -717,7 +717,7 @@ def _():
         assert a.arrow_table(since=('tv', 99.0)).num_rows == 0
         # no selector: the rows not yet on disk; a checkpoint shrinks it
         assert a.arrow_table().num_rows == 40
-        wait_for(lambda: s.memory_state().rows_unarchived == 0, what="tail checkpoint")
+        wait_for(lambda: s.memory_state().rows_only_in_memory == 0, what="tail checkpoint")
         assert a.arrow_table().num_rows == 0
         fill(s, 3, start=40)
         assert a.arrow_table().column('tv').to_pylist() == [40.0, 41.0, 42.0]
@@ -747,7 +747,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         flat = pa.schema([F('n', pa.int64(), nullable=False)])
         s = sp.create_stream("v2test/views", flat, memory=MemoryOptions(rows=4000),
-                                    store=tmp, parquet=ParquetOptions(row_group_rows=200, row_group_seconds=0.4, checkpoint_seconds=0.15))
+                                    archive=tmp, parquet=ParquetOptions(row_group_rows=200, row_group_seconds=0.4, checkpoint_seconds=0.15))
         for w in range(3):
             s.append(pa.record_batch([pa.array(range(w * 150, w * 150 + 150))], schema=flat))
             time.sleep(0.25)
@@ -769,20 +769,20 @@ def _():
             v.close()
 
 
-@test("archive_state().file: the open file's name, None between files")
+@test("get_in_progress_parquet_file(): the open file's name, None between files")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         s = sp.create_stream("v2test/openfile", SCHEMA, memory=MemoryOptions(rows=500),
-                                    store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
-        assert s.archive_state().file is None          # nothing written yet
+                                    archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05))
+        assert s.get_in_progress_parquet_file() is None          # nothing written yet
         fill(s, 5)
-        wait_for(lambda: s.archive_state().file is not None, what="first file opened")
-        name = s.archive_state().file
+        wait_for(lambda: s.get_in_progress_parquet_file() is not None, what="first file opened")
+        name = s.get_in_progress_parquet_file()
         assert name.endswith('.parquet'), name
         s.cut(label="NEXT")
-        wait_for(lambda: s.archive_state().file is None, what="file closed by the cut")
+        wait_for(lambda: s.get_in_progress_parquet_file() is None, what="file closed by the cut")
         fill(s, 5, start=5)
-        wait_for(lambda: (s.archive_state().file or '').endswith('-NEXT.parquet'),
+        wait_for(lambda: (s.get_in_progress_parquet_file() or '').endswith('-NEXT.parquet'),
                  what="the labeled file opened")
 
 
@@ -791,7 +791,7 @@ def _():
     from streaming_parquet import _clock
     with tempfile.TemporaryDirectory() as tmp:
         s = sp.create_stream("v2test/stamp", SCHEMA, memory=MemoryOptions(rows=500),
-                                    store=tmp, parquet=ParquetOptions(checkpoint_seconds=0.2))
+                                    archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.2))
         fill(s, 5)
         s.cut(label="STAMP")            # ends the first file; the next is unnamed until a row
         time.sleep(0.5)                 # an idle gap: the cut time is NOT the next file's time
@@ -875,39 +875,39 @@ def _():
 
 print("\n--- flight loopback (remote attach) ---")
 
-@test("store discovery: create -> ticket in the store, list, connect by name, close deletes")
+@test("archive discovery: create -> ticket in the archive, list, connect by name, close deletes")
 def _():
     import tempfile
     with tempfile.TemporaryDirectory() as root:
-        s = sp.create_stream("v2test/disc", SCHEMA, memory=MemoryOptions(rows=500), store=root)
-        wait_for(lambda: sp.list_streams(store=root) == ["v2test/disc"],
-                 what="ticket lands in the store")
+        s = sp.create_stream("v2test/disc", SCHEMA, memory=MemoryOptions(rows=500), archive=root)
+        wait_for(lambda: sp.list_streams(archive=root) == ["v2test/disc"],
+                 what="ticket lands in the archive")
         # by-name connect from "another process": defeat the local fast
-        # path by connecting through the fully-qualified URI (the store
+        # path by connecting through the fully-qualified URI (the archive
         # rides in the name; the feeder discovers the ticket)
         a = sp.connect(f"file://{root}/streams/v2test/disc",
                               memory=MemoryOptions(rows=500))
         wait_for(lambda: a.state == "streaming",
-                 what="feeder connect via store discovery")
+                 what="feeder connect via archive discovery")
         assert a.reason is None, a.reason
         fill(s, 25)
         wait_for(lambda: a._newest_seq == 24, what="rows over Flight")
         assert a._read_row(24).tv == 24.0
         a.close()
         s.close()
-        wait_for(lambda: sp.list_streams(store=root) == [],
+        wait_for(lambda: sp.list_streams(archive=root) == [],
                  what="close deletes the ticket")
 
 
-@test("a store is a whole bucket: a prefix inside one is refused")
+@test("an archive is a whole bucket: a prefix inside one is refused")
 def _():
     try:
-        sp.create_stream("v2test/prefix", SCHEMA, store="s3://bucket/some/prefix")
+        sp.create_stream("v2test/prefix", SCHEMA, archive="s3://bucket/some/prefix")
         assert False, "a prefix must be refused"
     except ValueError as e:
         assert "whole bucket" in str(e), e
     try:
-        sp.connect("v2test/prefix", store="s3://bucket/some/prefix")
+        sp.connect("v2test/prefix", archive="s3://bucket/some/prefix")
         assert False, "a prefix must be refused"
     except ValueError as e:
         assert "whole bucket" in str(e), e
@@ -920,7 +920,7 @@ def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as root:
         # a publisher wrote two files and died, leaving a stale ticket
-        s = sp.create_stream("v2test/dead", flat, memory=MemoryOptions(rows=500), store=root,
+        s = sp.create_stream("v2test/dead", flat, memory=MemoryOptions(rows=500), archive=root,
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         s.append(pa.record_batch([pa.array(range(100))], schema=flat))
         s.cut()
@@ -931,7 +931,7 @@ def _():
         with open(tpath, "w") as f:
             _json.dump({"name": "v2test/dead", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 3600, "run": "x"}, f)
-        a = sp.connect("v2test/dead", store=root, memory=MemoryOptions(rows=500))
+        a = sp.connect("v2test/dead", archive=root, memory=MemoryOptions(rows=500))
         wait_for(lambda: a.state == "waiting", what="stale ticket seen")
         assert a.reason and "stale" in a.reason, a.reason
         con = view_con()
@@ -954,7 +954,7 @@ def _():
         with open(path, "w") as f:
             _json.dump({"name": "v2test/stale", "host": "127.0.0.1",
                         "port": 1, "ts": time.time() - 3600}, f)
-        a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), store=root)
+        a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.state == "waiting", what="stale ticket seen")
         a.close()
 
@@ -963,7 +963,7 @@ def _():
 def _():
     import tempfile
     with tempfile.TemporaryDirectory() as root:
-        s = sp.create_stream("v2test/epoch", SCHEMA, memory=MemoryOptions(rows=500), store=root)
+        s = sp.create_stream("v2test/epoch", SCHEMA, memory=MemoryOptions(rows=500), archive=root)
         # through the URI so the feeder path is exercised, not the local face
         a = sp.connect(f"file://{root}/streams/v2test/epoch", memory=MemoryOptions(rows=500))
         wait_for(lambda: a.state == "streaming", what="first epoch connect")
@@ -972,7 +972,7 @@ def _():
         s.close()   # deletes the ticket AND unregisters the name
         # respawn: same name, new epoch, seq axis restarts at 0 — the
         # feeder must resync (fresh ring), not livelock on regression
-        s2 = sp.create_stream("v2test/epoch", SCHEMA, memory=MemoryOptions(rows=500), store=root)
+        s2 = sp.create_stream("v2test/epoch", SCHEMA, memory=MemoryOptions(rows=500), archive=root)
         # a real publisher keeps publishing through the reconnect; feed
         # a row at a time until an epoch-2 row (tv >= 100, offset makes
         # them distinguishable from epoch-1's) lands in the fresh ring
@@ -1005,7 +1005,7 @@ def _():
     with tempfile.TemporaryDirectory() as root:
         def write_run(start):
             s = sp.create_stream("v2test/run", flat,
-                                        memory=MemoryOptions(rows=500), store=root,
+                                        memory=MemoryOptions(rows=500), archive=root,
                                         parquet=ParquetOptions(checkpoint_seconds=0.05))
             run = s._ticket["run"]
             s.append(pa.record_batch([pa.array(range(start, start + 10))],
@@ -1138,10 +1138,12 @@ def _():
     from parquet_checkpoint import FakeS3
     with tempfile.TemporaryDirectory() as tmp:
         only = FakeS3(part_min=4096)
-        s = sp.create_stream("v2test/only", SCHEMA, memory=MemoryOptions(rows=500), store=only, spool=None, parquet=ParquetOptions(checkpoint_seconds=0.05))
-        assert s.archive_state() == ArchiveState(failing=False, error=None, lost_rows=0,
+        s = sp.create_stream("v2test/only", SCHEMA, memory=MemoryOptions(rows=500), archive=only, local_dir=None, parquet=ParquetOptions(checkpoint_seconds=0.05))
+        assert s.archive_state() == ArchiveState(failing=False, error=None,
                                                  location='fake-s3://streams/v2test/only/',
-                                                 file=None)
+                                                 not_archived=[], catalog_error=None)
+        assert s.local_dir_state() is None, "no local dir was given"
+        assert s.get_in_progress_parquet_file() is None
         s.start_parquet("ONLY")
         fill(s, 25)
         time.sleep(0.1)
@@ -1161,7 +1163,7 @@ def _():
     from parquet_checkpoint import FakeS3
     with tempfile.TemporaryDirectory() as tmp:
         only = FakeS3(part_min=4096)
-        s = sp.create_stream("v2test/arch", SCHEMA, memory=MemoryOptions(rows=500), store=only, spool=None, parquet=ParquetOptions(checkpoint_seconds=0.05))
+        s = sp.create_stream("v2test/arch", SCHEMA, memory=MemoryOptions(rows=500), archive=only, local_dir=None, parquet=ParquetOptions(checkpoint_seconds=0.05))
         s.start_parquet("ARCH")
         only.fail_next('put:streams/', n=3)   # the files' writes, not the ticket's
         fill(s, 10)
@@ -1178,17 +1180,17 @@ def _():
 @test("archive state: rows recycled before their flush count as lost, forever")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/lost", SCHEMA, memory=MemoryOptions(rows=64), store=tmp, parquet=ParquetOptions(row_group_rows=32))
+        s = sp.create_stream("v2test/lost", SCHEMA, memory=MemoryOptions(rows=64), archive=tmp, parquet=ParquetOptions(row_group_rows=32))
         s.start_parquet("LOST")
         # 200 rows in ONE commit into a 64-row ring: the flush pins the
         # pending region at the commit, and by then rows 0..135 are
         # recycled.
         fill(s, 200)
-        st = s.archive_state()
+        st = s.memory_state()
         assert st.lost_rows == 136, st
         lost = st.lost_rows
         fill(s, 5, start=200)
-        assert s.archive_state().lost_rows == lost, "never resets"
+        assert s.memory_state().lost_rows == lost, "never resets"
         s.close()                        # before the directory goes
 
 
@@ -1198,8 +1200,8 @@ def _():
     from parquet_checkpoint import FakeS3
     with tempfile.TemporaryDirectory() as tmp:
         remote = FakeS3(part_min=4096)
-        s = sp.create_stream("v2test/rem", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, upload_seconds=0.02))
-        pq_dir = s.archive_state().location
+        s = sp.create_stream("v2test/rem", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=0.02))
+        pq_dir = s.local_dir_state().location
         s.start_parquet("REM")
         fill(s, 30)
         time.sleep(0.1)
@@ -1223,7 +1225,7 @@ def _():
         assert not any(f.endswith('.parquet') for f in _local_names(pq_dir, 'REM')), \
             "local must not assemble before its checkpoint is on the remote"
         assert _remote_ckpt_rows(remote, 'REM') == 42
-        assert s._parquet.get_in_flight()
+        assert s._parquet.get_archive_owed()
         # link back; the remote assembly fails ONCE more (retry path)
         remote.clear_faults()
         remote.fail_next('assemble:', n=1)
@@ -1231,7 +1233,7 @@ def _():
              and not any(f.endswith('.ckpt') for f in _local_names(pq_dir, 'REM'))
              and any(n.endswith('.parquet') and 'REM' in n for n in remote.list('')),
              what="both copies assembled")
-        pump(s, lambda: not s._parquet.get_in_flight(), what="nothing in flight")
+        pump(s, lambda: not s._parquet.get_archive_owed(), what="nothing in flight")
         final = [f for f in _local_names(pq_dir, 'REM') if f.endswith('.parquet')][0]
         local_bytes = open(os.path.join(pq_dir, final), 'rb').read()
         key = "streams/v2test/rem/" + final
@@ -1259,24 +1261,27 @@ def _():
 
     with tempfile.TemporaryDirectory() as tmp:
         remote = Dark(part_min=4096)
-        s = sp.create_stream("v2test/dark", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, upload_seconds=0.02))
+        s = sp.create_stream("v2test/dark", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=0.02))
         s.start_parquet("DARK")
         fill(s, 30)
         time.sleep(0.1)
-        pq_dir = s.archive_state().location
+        pq_dir = s.local_dir_state().location
         wait_for(lambda: any(f.endswith('.ckpt') for f in _local_names(pq_dir, 'DARK')),
                  what="local checkpoint with the remote dark")
         for _ in range(10):              # the upload keeps failing, quietly after the first
             time.sleep(0.02)
         assert not [n for n in FakeS3.list(remote, '') if 'DARK' in n], \
             "nothing may reach a dark remote"
-        m = s.upload_state()
+        m = s.archive_state()
         assert m.failing and 'credentials' in m.error, m
+        assert not s.local_dir_state().failing, "the local dir is fine"
         remote.down = False              # link up: the sweep, then the catch-up
         pump(s, lambda: _remote_ckpt_rows(remote, 'DARK') == 30,
              what="remote checkpoint after the link returned")
-        pump(s, lambda: not s.upload_state().failing, what="upload recovered")
-        assert s.upload_state() == UploadState(failing=False, error=None, pending=[])
+        pump(s, lambda: not s.archive_state().failing, what="the archive pass recovered")
+        assert s.archive_state() == ArchiveState(
+            failing=False, error=None, location='fake-s3://streams/v2test/dark/',
+            not_archived=[], catalog_error=None)
 
 
 @test("remote upload: a checkpoint left on the remote by a crash between the assemblies is finished by the next start")
@@ -1286,7 +1291,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         remote = FakeS3(part_min=4096)
         pq_dir = os.path.join(tmp, "streams", "v2test/half")
-        s = sp.create_stream("v2test/half", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, upload_seconds=0.02))
+        s = sp.create_stream("v2test/half", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=0.02))
         s.start_parquet("HALF")
         fill(s, 20)
         time.sleep(0.1)
@@ -1299,9 +1304,9 @@ def _():
         sp.close()                # the closing pass fails the same way
         assert [n for n in remote.list('') if n.endswith('.ckpt') and 'HALF' in n]
         remote.clear_faults()
-        s2 = sp.create_stream("v2test/half", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(upload_seconds=0.02))
+        s2 = sp.create_stream("v2test/half", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(archive_seconds=0.02))
         s2.stop_parquet()                # nothing local in flight: the sweep alone
-        pump(s2, lambda: not s2._parquet.get_in_flight()
+        pump(s2, lambda: not s2._parquet.get_archive_owed()
              and any(n.endswith('.parquet') and 'HALF' in n for n in remote.list(''))
              and not [n for n in remote.list('') if '.ckpt' in n or '.chunks/' in n],
              what="remote finished by the next start")
@@ -1317,7 +1322,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         remote = FakeS3(part_min=4096)
         pq_dir = os.path.join(tmp, "streams", "v2test/boot")
-        s = sp.create_stream("v2test/boot", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, upload_seconds=0.02))
+        s = sp.create_stream("v2test/boot", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(checkpoint_seconds=0.05, archive_seconds=0.02))
         s.start_parquet("BOOT")
         fill(s, 20)
         time.sleep(0.1)
@@ -1336,10 +1341,10 @@ def _():
         # file and the first upload passes finish it
         remote.clear_faults()
         # (the checkpoint is seconds old: the owner finishes it anyway)
-        s2 = sp.create_stream("v2test/boot", SCHEMA, memory=MemoryOptions(rows=500), store=remote, spool=tmp, parquet=ParquetOptions(upload_seconds=0.02))
-        assert s2._parquet.get_in_flight(), "boot sweep must register the pending file"
+        s2 = sp.create_stream("v2test/boot", SCHEMA, memory=MemoryOptions(rows=500), archive=remote, local_dir=tmp, parquet=ParquetOptions(archive_seconds=0.02))
+        assert s2._parquet.get_archive_owed(), "boot sweep must register the pending file"
         s2.stop_parquet()                # recording off: the heartbeat alone drives the upload
-        pump(s2, lambda: not s2._parquet.get_in_flight(), what="pending file finished")
+        pump(s2, lambda: not s2._parquet.get_archive_owed(), what="pending file finished")
         final = [f for f in _local_names(pq_dir, 'BOOT') if f.endswith('.parquet')][0]
         local_bytes = open(os.path.join(pq_dir, final), 'rb').read()
         assert remote.get("streams/v2test/boot/" + final) == local_bytes
@@ -1353,7 +1358,7 @@ import pyarrow as pa
 import streaming_parquet as sp
 root, mode = sys.argv[1], sys.argv[2]
 flat = pa.schema([("n", pa.int64())])
-s = sp.create_stream("v2test/own", flat, store=root,
+s = sp.create_stream("v2test/own", flat, archive=root,
                      memory=sp.MemoryOptions(rows=500),
                      parquet=sp.ParquetOptions(checkpoint_seconds=0.05))
 s.append(pa.record_batch([pa.array(range(40))], schema=flat))
@@ -1390,7 +1395,7 @@ def _():
         child, pid = _owner_child(root, "hold")
         try:
             try:
-                sp.create_stream("v2test/own", flat, store=root,
+                sp.create_stream("v2test/own", flat, archive=root,
                                         memory=MemoryOptions(rows=500))
                 raise AssertionError("second writer was not refused")
             except RuntimeError as e:
@@ -1399,7 +1404,7 @@ def _():
         finally:
             child.stdin.close()
             child.wait(timeout=30)
-        s = sp.create_stream("v2test/own", flat, store=root,
+        s = sp.create_stream("v2test/own", flat, archive=root,
                                     memory=MemoryOptions(rows=500))
         s.close()
 
@@ -1416,7 +1421,7 @@ def _():
         d = os.path.join(root, "streams", "v2test", "own")
         left = [f for f in os.listdir(d) if f.endswith(".ckpt")]
         assert len(left) == 1, os.listdir(d)
-        s = sp.create_stream("v2test/own", flat, store=root,
+        s = sp.create_stream("v2test/own", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
@@ -1445,21 +1450,21 @@ def _():
                             "run": "2026-10-26T00:00:00.000000Z"}, f)
         ticket(5)
         try:
-            sp.create_stream("v2test/other", flat, store=root,
+            sp.create_stream("v2test/other", flat, archive=root,
                                     memory=MemoryOptions(rows=500))
             raise AssertionError("a fresh ticket from another server was not refused")
         except RuntimeError as e:
             assert "the server at 10.9.9.9:4242 writes this stream" in str(e), e
         ticket(3600)
-        s = sp.create_stream("v2test/other", flat, store=root,
+        s = sp.create_stream("v2test/other", flat, archive=root,
                                     memory=MemoryOptions(rows=500))
         s.close()
 
 
-@test("ticket: written as the store's data changes -- stored row, the "
+@test("ticket: written as the archive's data changes -- archived row, the "
       "unfinished file as its newest checkpoint version's path, the beat "
       "and stale_after "
-      "(directory store)")
+      "(directory archive)")
 def _():
     import json as _json
     import tempfile
@@ -1472,18 +1477,18 @@ def _():
                     return _json.load(f)
             except (FileNotFoundError, ValueError):
                 return None
-        s = sp.create_stream("v2test/tk", flat, store=root,
+        s = sp.create_stream("v2test/tk", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
             s.append(pa.record_batch([pa.array(range(30))], schema=flat))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 29,
-                     what="ticket stored_row 29")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 29,
+                     what="ticket archived_row 29")
             t = ticket()
             assert t["run"] == s._run and t["beat_seconds"] == 0.05, t
             assert t["stale_after"] == 30.0, t
-            assert t["checkpoint_seconds"] == 0.05 and t["upload_seconds"] is None, t
-            assert isinstance(t["stored_at"], float), t
+            assert t["checkpoint_seconds"] == 0.05 and t["archive_seconds"] is None, t
+            assert isinstance(t["archived_at"], float), t
             d = os.path.join(root, "streams", "v2test", "tk")
             assert len(t["unfinished"]) == 1, t
             u = t["unfinished"][0]
@@ -1494,7 +1499,7 @@ def _():
             wait_for(lambda: (ticket() or {}).get("unfinished") == [],
                      what="the cut file finished: nothing unfinished")
             s.append(pa.record_batch([pa.array(range(30, 35))], schema=flat))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 34 and
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 34 and
                      len(ticket()["unfinished"]) == 1, what="next file in the ticket")
             assert ticket()["unfinished"] != [u], "a new file, a new name"
         finally:
@@ -1502,25 +1507,25 @@ def _():
         assert ticket() is None, "close deletes the ticket"
 
 
-@test("ticket: a bucket behind a spool lists what the bucket holds -- "
+@test("ticket: a bucket behind a local dir lists what the bucket holds -- "
       "rows uploaded, the remote checkpoint's path, the upload interval as the beat")
 def _():
     import tempfile
     from parquet_checkpoint import FakeS3
     flat = pa.schema([("n", pa.int64())])
-    with tempfile.TemporaryDirectory() as spool:
+    with tempfile.TemporaryDirectory() as local_dir:
         remote = FakeS3(part_min=4096)
-        s = sp.create_stream("v2test/tkr", flat, store=remote, spool=spool,
+        s = sp.create_stream("v2test/tkr", flat, archive=remote, local_dir=local_dir,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05,
-                                                    upload_seconds=0.05))
+                                                    archive_seconds=0.05))
         try:
             s.append(pa.record_batch([pa.array(range(20))], schema=flat))
             def t():
                 return sp._tickets.get_ticket(remote, "v2test/tkr") or {}
-            wait_for(lambda: t().get("stored_row") == 19, what="uploaded rows in the ticket")
+            wait_for(lambda: t().get("archived_row") == 19, what="uploaded rows in the ticket")
             tk = t()
-            assert tk["beat_seconds"] == 0.05 and tk["upload_seconds"] == 0.05, tk
+            assert tk["beat_seconds"] == 0.05 and tk["archive_seconds"] == 0.05, tk
             assert len(tk["unfinished"]) == 1, tk
             u = tk["unfinished"][0]
             want = remote.uri + "streams/v2test/tkr/"
@@ -1543,21 +1548,21 @@ def _():
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 3, "stale_after": 1.0}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), store=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.state == "waiting", what="stale by its own stale_after")
         assert "stale after 1 s" in a.reason, a.reason
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 20}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), store=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.state in ("connecting", "reconnecting"),
                  what="a 20 s old ticket without stale_after is live")
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 40}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), store=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.state == "waiting",
                  what="a 40 s old ticket without stale_after is stale")
         assert "stale after 30 s" in a.reason, a.reason
@@ -1579,7 +1584,7 @@ def _catalog_rows(folder, sql="SELECT count(*), min(n), max(n) FROM b.data"):
 
 
 def _catalog_writer_run(root, schema, batches, name="v2test/cat"):
-    s = sp.create_stream(name, schema, store=root,
+    s = sp.create_stream(name, schema, archive=root,
                                 memory=MemoryOptions(rows=500),
                                 parquet=ParquetOptions(checkpoint_seconds=0.05))
     for b in batches:
@@ -1595,7 +1600,7 @@ def _():
     import json as _json
     flat = pa.schema([("n", pa.int64())])
     with tempfile.TemporaryDirectory() as root:
-        s = sp.create_stream("v2test/cat", flat, store=root,
+        s = sp.create_stream("v2test/cat", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         d = os.path.join(root, "streams", "v2test", "cat")
@@ -1629,7 +1634,7 @@ def _():
                                          [pa.array(range(10, 25))]])
         d = os.path.join(root, "streams", "v2test", "cat")
         os.remove(os.path.join(d, "catalog.sqlite"))
-        s = sp.create_stream("v2test/cat", flat, store=root,
+        s = sp.create_stream("v2test/cat", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
@@ -1651,10 +1656,10 @@ def _():
         assert _catalog_rows(d, "SELECT n, extra FROM b.data ORDER BY n") == \
             [(1, None), (2, None), (3, "x")]
         bad = pa.schema([("n", pa.string())])
-        s = sp.create_stream("v2test/cat", bad, store=root,
+        s = sp.create_stream("v2test/cat", bad, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05,
-                                                    upload_seconds=60))
+                                                    archive_seconds=60))
         try:
             s.append(pa.record_batch([pa.array(["four"])], schema=bad))
             s.cut()
@@ -1672,7 +1677,7 @@ def _():
     import shutil
     flat = pa.schema([("n", pa.int64())])
     with tempfile.TemporaryDirectory() as root:
-        s = sp.create_stream("v2test/cat", flat, store=root,
+        s = sp.create_stream("v2test/cat", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         d = os.path.join(root, "streams", "v2test", "cat")
@@ -1703,10 +1708,10 @@ def _():
         d = os.path.join(root, "streams", "v2test", "copy")
         def copies():
             return sorted(n for n in os.listdir(d) if copy_name.match(n))
-        s = sp.create_stream("v2test/copy", flat, store=root,
+        s = sp.create_stream("v2test/copy", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05,
-                                                    upload_seconds=0.1,
+                                                    archive_seconds=0.1,
                                                     catalog_copy_seconds=1.5))
         try:
             s.append(pa.record_batch([pa.array(range(10))], schema=flat))
@@ -1728,7 +1733,7 @@ def _():
         assert c.sql("SELECT count(*) FROM b.data").fetchall()[0] == (20,)
     with tempfile.TemporaryDirectory() as root:
         _catalog_writer_run(root, flat, [[pa.array([1])]], name="v2test/nocopy")
-        s = sp.create_stream("v2test/nocopy", flat, store=root,
+        s = sp.create_stream("v2test/nocopy", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05,
                                                     catalog_copy_seconds=None))
@@ -1887,7 +1892,7 @@ def _():
         undo = _slow_catalog(0.25)                      # 40 files: about 10 s
         try:
             with _LogLines() as lines:
-                s = sp.create_stream("v2test/cclose", flat, store=root,
+                s = sp.create_stream("v2test/cclose", flat, archive=root,
                                             memory=MemoryOptions(rows=500),
                                             parquet=ParquetOptions(checkpoint_seconds=0.05))
                 wait_for(lambda: s._parquet.catalog.progress[0] >= 2,
@@ -1905,19 +1910,19 @@ def _():
 
 
 @test("close: a slow last upload is named on the console, with its size, "
-      "and a timeout says the file is safe in the spool")
+      "and a timeout says the file is safe in the local dir")
 def _():
     import contextlib
     import io as _io
     from parquet_checkpoint import FakeS3
     _d = sys.modules["streaming_parquet._diag"]
     flat = pa.schema([("n", pa.int64())])
-    with tempfile.TemporaryDirectory() as spool:
+    with tempfile.TemporaryDirectory() as local_dir:
         remote = FakeS3(part_min=4096)
-        s = sp.create_stream("v2test/slowup", flat, store=remote, spool=spool,
+        s = sp.create_stream("v2test/slowup", flat, archive=remote, local_dir=local_dir,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05,
-                                                    upload_seconds=0.05))
+                                                    archive_seconds=0.05))
         s.append(pa.record_batch([pa.array(range(100))], schema=flat))
         wait_for(lambda: s.archive_state() is not None and
                  sp._tickets.get_ticket(remote, "v2test/slowup") is not None,
@@ -1937,8 +1942,8 @@ def _():
             remote.put = put
         out = "\n".join(text for _level, text in lines)
         assert "close: uploading checkpoint" in out and " MB), " in out, out
-        assert "the file is complete in the local spool" in out, out
-        assert "the next start finishes the upload" in out, out
+        assert "the file is complete in the local dir" in out, out
+        assert "the next start archives it" in out, out
 
 
 @test("parquet_checkpoint extension: a connection opened without "
@@ -2017,8 +2022,8 @@ def _():
 
 
 @test("parquet_checkpoint extension: DuckDB reads the ticket's unfinished "
-      "file, by its newest version's path, every stored row; an older kept "
-      "version still reads its own rows (directory store)")
+      "file, by its newest version's path, every archived row; an older kept "
+      "version still reads its own rows (directory archive)")
 def _():
     import json as _json
     import tempfile
@@ -2032,7 +2037,7 @@ def _():
                     return _json.load(f)
             except (FileNotFoundError, ValueError):
                 return None
-        s = sp.create_stream("v2test/ext", flat, store=root,
+        s = sp.create_stream("v2test/ext", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
@@ -2045,15 +2050,15 @@ def _():
                                         pa.array([f"r{i}" for i in range(n, n + 40)])],
                                        schema=flat)
             s.append(rows(0))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 39,
-                     what="ticket stored_row 39")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 39,
+                     what="ticket archived_row 39")
             u = ticket()["unfinished"][0]
             got = con.sql(f"SELECT count(*), sum(n), max(s) FROM "
                           f"read_parquet('pqc://{u}') WHERE n >= 10").fetchall()[0]
             assert got == (30, sum(range(10, 40)), "r39"), got
             s.append(rows(40))                  # the same file grows
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 79,
-                     what="ticket stored_row 79")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 79,
+                     what="ticket archived_row 79")
             u2 = ticket()["unfinished"][0]
             same = parquet_checkpoint.parse_ckpt_object
             assert u2 != u and same(os.path.basename(u2))[0] == \
@@ -2099,7 +2104,7 @@ def _():
                     return _json.load(f)
             except (FileNotFoundError, ValueError):
                 return None
-        s = sp.create_stream("v2test/rev", flat, store=root,
+        s = sp.create_stream("v2test/rev", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
@@ -2109,8 +2114,8 @@ def _():
             s.append(pa.record_batch([pa.array(range(10))], schema=flat))
             wait_for(lambda: a._feeder.ticket_revision is not None,
                      what="a revision on the connection")
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 9,
-                     what="the rows stored")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 9,
+                     what="the rows archived")
             r1 = ticket()["revision"]
             wait_for(lambda: a._feeder.ticket_revision == r1,
                      what="the reader at the ticket's revision")
@@ -2139,14 +2144,14 @@ def _():
             except (FileNotFoundError, ValueError):
                 return None
         undo = _slow_catalog(1.5)        # the catalog pass takes 1.5 s a file
-        s = sp.create_stream("v2test/seqb", flat, store=root,
+        s = sp.create_stream("v2test/seqb", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         s._parquet.superseded_keep_s = 0.5  # 10 minutes in service
         try:
             s.append(pa.record_batch([pa.array(range(20))], schema=flat))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 19,
-                     what="rows stored")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 19,
+                     what="rows archived")
             u = ticket()["unfinished"][0]
             final = parquet_checkpoint.parse_ckpt_object(os.path.basename(u))[0]
             s.cut()
@@ -2196,7 +2201,7 @@ def _():
         w.close(keep_checkpoints=True)   # finished; checkpoints kept, then a crash
         assert sink.exists("20260101-000000.parquet")
         assert parquet_checkpoint.ckpt_versions(sink, "20260101-000000.parquet")
-        s = sp.create_stream("v2test/kept", flat, store=root,
+        s = sp.create_stream("v2test/kept", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=0.05))
         s._parquet.superseded_keep_s = 0.5  # 10 minutes in service
@@ -2216,20 +2221,20 @@ def _():
 @test("archive view without a live connection: follows the ticket on the "
       "schedule its write time and beat give; exact across a cut")
 def _():
-    from streaming_parquet._views import StoreView, TicketSource
+    from streaming_parquet._views import ArchiveView, TicketSource
     flat = pa.schema([("n", pa.int64())])
     with tempfile.TemporaryDirectory() as root:
         # a 1 s beat: the reader polls about every 2 s
-        s = sp.create_stream("v2test/poll", flat, store=root,
+        s = sp.create_stream("v2test/poll", flat, archive=root,
                                     memory=MemoryOptions(rows=500),
                                     parquet=ParquetOptions(checkpoint_seconds=1.0))
         try:
             s.append(pa.record_batch([pa.array(range(30))], schema=flat))
             wait_for(lambda: (sp._tickets.get_ticket(root, "v2test/poll")
-                              or {}).get("stored_row") == 29, timeout=15.0,
-                     what="rows stored")
+                              or {}).get("archived_row") == 29, timeout=15.0,
+                     what="rows archived")
             con = view_con()
-            v = StoreView(con, TicketSource("v2test/poll", root), "sp_poll",
+            v = ArchiveView(con, TicketSource("v2test/poll", root), "sp_poll",
                           flat, with_memory=False)       # no revisions: polls
             q = f"SELECT count(*), count(DISTINCT n), max(n) FROM {v.name}"
             assert con.sql(q).fetchall()[0] == (30, 30, 29)
@@ -2254,7 +2259,7 @@ import streaming_parquet as sp
 from streaming_parquet import MemoryOptions, ParquetOptions
 flat = pa.schema([("n", pa.int64())])
 root = tempfile.mkdtemp()
-s = sp.create_stream("x/exit", flat, store=root, memory=MemoryOptions(rows=500),
+s = sp.create_stream("x/exit", flat, archive=root, memory=MemoryOptions(rows=500),
                      parquet=ParquetOptions(checkpoint_seconds=0.05))
 s.append(pa.record_batch([pa.array(range(10))], schema=flat))
 time.sleep(0.5)
@@ -2270,14 +2275,14 @@ s.close()
 
 print("\n--- views and the ring ---")
 
-@test("the seam: the oldest row boundary the store has that is above the "
+@test("the seam: the oldest row boundary the archive has that is above the "
       "ring's oldest quarter")
 def _():
     from streaming_parquet import _core
 
-    def choose_seam(stored_row, files, window):
+    def choose_seam(archived_row, files, window):
         return _core.view_seam(
-            {"stored_row": stored_row,
+            {"archived_row": archived_row,
              "files": [dict(f, checkpoint=f"d/{k}.parquet.000001.ckpt")
                        for k, f in enumerate(files)]}, window)
     one = [{"first_row": 500, "final_rows": 250, "rows": 480}]
@@ -2287,7 +2292,7 @@ def _():
     assert choose_seam(990, one, (0, -1, 400)) == (990, True, None), "empty ring"
     # the end of the file's finished row groups, row 749
     assert choose_seam(990, one, full) == (749, True, None)
-    # that boundary inside the oldest quarter: the next one is stored_row
+    # that boundary inside the oldest quarter: the next one is archived_row
     low = [{"first_row": 500, "final_rows": 150, "rows": 480}]
     assert choose_seam(990, low, full) == (990, True, None)
     # two files: the older file's finished rows end at 749, the newer
@@ -2295,16 +2300,16 @@ def _():
     two = one + [{"first_row": 800, "final_rows": 0, "rows": 190}]
     assert choose_seam(990, two, full) == (749, True, None)
     assert choose_seam(990, low + [two[1]], full) == (799, True, None)
-    # the store far behind: only stored_row is left, inside the quarter
+    # the archive far behind: only archived_row is left, inside the quarter
     assert choose_seam(650, [], full) == (650, True, 'tight')
-    # the ring begins after the store ends: full = too short, else late
+    # the ring begins after the archive ends: full = too short, else late
     assert choose_seam(500, [], full) == (500, False, 'short')
     assert choose_seam(500, [], (600, 700, 400)) == (500, False, 'late')
     # a ring that is not full has its free rows as time too: the whole
-    # unfinished file comes from the ring, nothing of it from the store
+    # unfinished file comes from the ring, nothing of it from the archive
     young = [{"first_row": 0, "final_rows": 0, "rows": 90}]
     assert choose_seam(90, young, (0, 100, 400)) == (-1, True, None)
-    # a file whose place on the row numbers is not known: stored_row only
+    # a file whose place on the row numbers is not known: archived_row only
     old = [{"first_row": None, "final_rows": None, "rows": None}]
     assert choose_seam(990, old, full) == (990, True, None)
     assert _core.view_seam(None, full) == (-1, False, 'short'), "no ticket"
@@ -2324,7 +2329,7 @@ def _():
                     return _json.load(f)
             except (FileNotFoundError, ValueError):
                 return None
-        s = sp.create_stream("v2test/tfiles", flat, store=root,
+        s = sp.create_stream("v2test/tfiles", flat, archive=root,
                              memory=MemoryOptions(rows=400),
                              parquet=ParquetOptions(checkpoint_seconds=0.05,
                                              row_group_rows=200))
@@ -2334,8 +2339,8 @@ def _():
             for k in range(0, 250, 10):
                 s.append(pa.record_batch([pa.array(range(k, k + 10))],
                                          schema=flat))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 249,
-                     what="250 rows stored")
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 249,
+                     what="250 rows archived")
             t = ticket()
             assert t["keep_seconds"] == parquet_checkpoint.SUPERSEDED_KEEP_S, t
             assert t["files"] == [{"checkpoint": t["unfinished"][0],
@@ -2343,7 +2348,7 @@ def _():
                                    "rows": 250}], t
             s.cut()
             s.append(pa.record_batch([pa.array(range(250, 260))], schema=flat))
-            wait_for(lambda: (ticket() or {}).get("stored_row") == 259
+            wait_for(lambda: (ticket() or {}).get("archived_row") == 259
                      and [f["first_row"] for f in ticket()["files"]][-1:] == [250],
                      what="the next file in the ticket, from row 250")
             last = ticket()["files"][-1]
@@ -2358,7 +2363,7 @@ def _():
 def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/ringseam", flat, store=tmp,
+        s = sp.create_stream("v2test/ringseam", flat, archive=tmp,
                              memory=MemoryOptions(rows=400),
                              parquet=ParquetOptions(checkpoint_seconds=0.05,
                                              row_group_rows=200))
@@ -2397,7 +2402,7 @@ def _():
 def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/ringgone", flat, store=tmp,
+        s = sp.create_stream("v2test/ringgone", flat, archive=tmp,
                              memory=MemoryOptions(rows=400),
                              parquet=ParquetOptions(checkpoint_seconds=0.05,
                                              row_group_rows=200))
@@ -2442,12 +2447,12 @@ def _():
             s.close()
 
 
-@test("a ring too short for the store's lag: the view says so, and names "
+@test("a ring too short for the archive's lag: the view says so, and names "
       "the setting")
 def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/ringshort", flat, store=tmp,
+        s = sp.create_stream("v2test/ringshort", flat, archive=tmp,
                              memory=MemoryOptions(rows=400),
                              parquet=ParquetOptions(checkpoint_seconds=0.05,
                                              row_group_rows=200))
@@ -2464,18 +2469,18 @@ def _():
             v.close()
         finally:
             s.close()
-    # the rule, with a ring that begins 190 rows after the store ends
+    # the rule, with a ring that begins 190 rows after the archive ends
     from streaming_parquet import _core
     rules = _core.View("sp_x", "v2test/ringshort", "__mem", "__empty")
     t = {"name": "v2test/ringshort", "run": "r1", "revision": 3,
-         "ts": 1000.0, "stale_after": 45.0, "stored_row": 10, "files": []}
+         "ts": 1000.0, "stale_after": 45.0, "archived_row": 10, "files": []}
 
     def look(window):
         rules.plan(t, [], "r1", window, 30.0, 600.0)
         return rules.messages()
     _core.test_set_clock(1001.0, 5.0)
     said = look((200, 599, 400))
-    assert "too short for the store's lag of 589 rows" in rules.ring_note, rules.ring_note
+    assert "too short for the archive's lag of 589 rows" in rules.ring_note, rules.ring_note
     assert "MemoryOptions(rows=786)" in rules.ring_note, rules.ring_note
     assert [lv for lv, _ in said] == [_core.LOG_WARNING] and \
         said[0][1] == f"[v2test/ringshort] view sp_x: {rules.ring_note}", said
@@ -2504,7 +2509,7 @@ def _():
         run1 = s._run
         # run 2: two finished files, then rows in the unfinished file
         # and in memory; n = 1000 + the row number
-        s = sp.create_stream("v2test/rid", flat, store=root,
+        s = sp.create_stream("v2test/rid", flat, archive=root,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=0.05))
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -2521,7 +2526,7 @@ def _():
                 s.append(pa.record_batch(
                     [pa.array(range(1020 + k * 5, 1025 + k * 5))], schema=flat))
                 time.sleep(0.2)
-            a = sp.connect("v2test/rid", store=root,
+            a = sp.connect("v2test/rid", archive=root,
                            memory=MemoryOptions(rows=500))
             wait_for(lambda: a.state == "streaming" and a.newest_row() is not None
                      and a.newest_row().n == 1034, what="the reader has every row")
@@ -2555,7 +2560,7 @@ def _():
                 views.append(v)
                 wait_for(lambda: con.sql(f"SELECT count(*) FROM arch_{tag}"
                                          ).fetchall() == [(65,)],
-                         what="every row in the store")
+                         what="every row in the archive")
                 check(v, 65, both)
                 v = who.duckdb_live(con, name=f"live_{tag}", row_ids=True)
                 views.append(v)
@@ -2566,7 +2571,7 @@ def _():
                 "sp_run_start_time").fetchall() == [(7,), (1007,)]
             # a stream with a column of one of the two names is refused
             clash = pa.schema([("n", pa.int64()), ("sp_run_row_number", pa.int64())])
-            c = sp.create_stream("v2test/ridclash", clash, store=root,
+            c = sp.create_stream("v2test/ridclash", clash, archive=root,
                                  memory=MemoryOptions(rows=100))
             try:
                 for make in (c.duckdb_live, c.duckdb_all):
@@ -2605,7 +2610,7 @@ def _():
     import json as _json
     flat = pa.schema([("n", pa.int64())])
     with tempfile.TemporaryDirectory() as root:
-        s = sp.create_stream("v2test/twice", flat, store=root,
+        s = sp.create_stream("v2test/twice", flat, archive=root,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=0.05))
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -2615,7 +2620,7 @@ def _():
             s.cut()
             cat = s._parquet.catalog
             wait_for(lambda: cat.files == 1, what="the first file listed")
-            a = sp.connect("v2test/twice", store=root,
+            a = sp.connect("v2test/twice", archive=root,
                            memory=MemoryOptions(rows=500))
             w = s.duckdb_all(con, name="tw_w")
             r = a.duckdb_archive(con, name="tw_r")
@@ -2668,7 +2673,7 @@ def _():
         _catalog_writer_run(root, flat, [[pa.array(range(10))]],
                             name="v2test/vclose")
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-        a = sp.connect("v2test/vclose", store=root)
+        a = sp.connect("v2test/vclose", archive=root)
         view = a.duckdb_archive(con)
         try:
             assert con.sql(f"SELECT count(*) FROM {view.name}").fetchall() == [(10,)]
@@ -2688,7 +2693,7 @@ def _():
 def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/outlive", flat, store=tmp,
+        s = sp.create_stream("v2test/outlive", flat, archive=tmp,
                              memory=MemoryOptions(rows=400),
                              parquet=ParquetOptions(checkpoint_seconds=0.05,
                                              row_group_rows=200))
@@ -2734,7 +2739,7 @@ def _():
     _files.FILE_CUT_BYTES = 10_000      # about two row groups of these rows
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            s = sp.create_stream("v2test/bytecut", flat, store=tmp,
+            s = sp.create_stream("v2test/bytecut", flat, archive=tmp,
                                  memory=MemoryOptions(rows=400),
                                  parquet=ParquetOptions(checkpoint_seconds=0.05,
                                                  row_group_rows=200))
@@ -2873,7 +2878,7 @@ def files_rows(folder):
 @test("start_parquet on a recording stream is a mark: the open file ends there, no row is lost")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/mark", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/mark", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions())
         fill(s, 25)
@@ -2891,10 +2896,10 @@ def _():
 @test("a stream created with parquet=None writes no file until start_parquet, then only the later rows")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/late", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/late", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500))
         assert s.parquet_options is None
-        assert s.archive_state().location is None
+        assert s.get_in_progress_parquet_file() is None
         fill(s, 25)
         folder = os.path.join(tmp, "streams", "v2test/late")
         assert files_rows(folder) == {}
@@ -2904,7 +2909,7 @@ def _():
         wait_for(lambda: list(files_rows(folder).values()) == [list(range(25, 40))],
                  what="the file with the rows after the mark")
         assert s.parquet_options == ParquetOptions()
-        assert s.archive_state().location is not None
+        assert s.archive_state().location == folder
         fill(s, 5, start=40)             # off again: these rows are in no file
         s.close()
         assert list(files_rows(folder).values()) == [list(range(25, 40))]
@@ -2913,7 +2918,7 @@ def _():
 @test("start_parquet(options=...) replaces the stream's options whole, from that file on")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/opts", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/opts", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=7.0))
         fill(s, 10)
@@ -2939,7 +2944,7 @@ def _():
 @test("start_parquet refuses a row group the ring cannot hold")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/toobig", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/toobig", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500))
         try:
             s.start_parquet(options=ParquetOptions(row_group_rows=400))
@@ -2953,7 +2958,7 @@ def _():
 @test("start_parquet then stop_parquet at once: the rows between are in the file, the stream is off")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/quick", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/quick", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500))
         fill(s, 5)
         s.start_parquet("Q")
@@ -2967,9 +2972,9 @@ def _():
         assert list(files_rows(folder).values()) == [list(range(5, 10))]
 
 
-@test("start_parquet with no store and no spool is refused at the call")
+@test("start_parquet with no archive and no local_dir is refused at the call")
 def _():
-    s = sp.create_stream("v2test/nowhere", SCHEMA, spool=None,
+    s = sp.create_stream("v2test/nowhere", SCHEMA, local_dir=None,
                          memory=MemoryOptions(rows=500))
     try:
         s.start_parquet()
@@ -2982,10 +2987,10 @@ def _():
 @test("module start_parquet leaves a stream with no parquet options alone")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        on = sp.create_stream("v2test/mod-on", SCHEMA, store=tmp,
+        on = sp.create_stream("v2test/mod-on", SCHEMA, archive=tmp,
                               memory=MemoryOptions(rows=500),
                               parquet=ParquetOptions())
-        off = sp.create_stream("v2test/mod-off", SCHEMA, store=tmp,
+        off = sp.create_stream("v2test/mod-off", SCHEMA, archive=tmp,
                                memory=MemoryOptions(rows=500))
         sp.start_parquet("M")
         fill(on, 5)
@@ -2999,10 +3004,10 @@ def _():
 @test("module start_parquet with options starts every stream, with those options")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        on = sp.create_stream("v2test/all-on", SCHEMA, store=tmp,
+        on = sp.create_stream("v2test/all-on", SCHEMA, archive=tmp,
                               memory=MemoryOptions(rows=500),
                               parquet=ParquetOptions())
-        off = sp.create_stream("v2test/all-off", SCHEMA, store=tmp,
+        off = sp.create_stream("v2test/all-off", SCHEMA, archive=tmp,
                                memory=MemoryOptions(rows=500))
         given = ParquetOptions(checkpoint_seconds=3.0)
         sp.start_parquet("M", options=given)
@@ -3019,7 +3024,7 @@ def _():
 @test("new options change the ticket's beat")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/beat", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/beat", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500))
         wait_for(lambda: sp._tickets.get_ticket(tmp, "v2test/beat") is not None,
                  what="the first ticket")
@@ -3036,7 +3041,7 @@ print("\n--- published or internal ---")
 @test("an internal stream has no ticket and is not served; this process reads it by name")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/int", SCHEMA, store=tmp, publish=False,
+        s = sp.create_stream("v2test/int", SCHEMA, archive=tmp, publish=False,
                              memory=MemoryOptions(rows=500))
         assert not s.published
         fill(s, 10)
@@ -3058,7 +3063,7 @@ def _():
 @test("publish() and unpublish() change a running stream")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/pub", SCHEMA, store=tmp, publish=False,
+        s = sp.create_stream("v2test/pub", SCHEMA, archive=tmp, publish=False,
                              memory=MemoryOptions(rows=500))
         fill(s, 10)
         s.publish()
@@ -3083,10 +3088,10 @@ def _():
         assert sp.connect("v2test/pub")._newest_seq == 19
 
 
-@test("an internal stream writes parquet and its own views read the files, with no ticket in the store")
+@test("an internal stream writes parquet and its own views read the files, with no ticket in the archive")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/intpq", SCHEMA, store=tmp, publish=False,
+        s = sp.create_stream("v2test/intpq", SCHEMA, archive=tmp, publish=False,
                              memory=MemoryOptions(rows=500))
         s.start_parquet("DBG", options=ParquetOptions(row_group_rows=50))
         fill(s, 120)
@@ -3108,7 +3113,7 @@ def _():
     child = (
         "import sys, pyarrow as pa, streaming_parquet as sp\n"
         "s = sp.create_stream('v2test/shared', pa.schema([('tv', pa.float64())]),\n"
-        "                     store=sys.argv[1], publish=False)\n"
+        "                     archive=sys.argv[1], publish=False)\n"
         "print('CREATED', flush=True); sys.stdin.readline()\n"
         "s.start_parquet('C')\n"
         "print('STARTED', flush=True); sys.stdin.readline()\n")
@@ -3121,7 +3126,7 @@ def _():
         try:
             assert proc.stdout.readline().strip() == "CREATED"
             # the same internal name here: no lock, so no refusal
-            s = sp.create_stream("v2test/shared", SCHEMA, store=tmp, publish=False,
+            s = sp.create_stream("v2test/shared", SCHEMA, archive=tmp, publish=False,
                                  memory=MemoryOptions(rows=500))
             proc.stdin.write("\n"); proc.stdin.flush()
             assert proc.stdout.readline().strip() == "STARTED"
@@ -3141,28 +3146,28 @@ def _():
 
 print("\n--- the durable row number ---")
 
-@test("get_durable_row_number: -1 before a row is written, then the newest "
+@test("get_archive_row_number: -1 before a row is written, then the newest "
       "row in a checkpoint; get_newest_row_number is the last committed row")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/durable", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/durable", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
             assert s.get_newest_row_number() == -1
-            assert s.get_durable_row_number() == -1
+            assert s.get_archive_row_number() == -1
             fill(s, 10)
             assert s.get_newest_row_number() == 9
             deadline = time.time() + 5
-            while s.get_durable_row_number() < 9 and time.time() < deadline:
+            while s.get_archive_row_number() < 9 and time.time() < deadline:
                 time.sleep(0.01)
-            assert s.get_durable_row_number() == 9, s.get_durable_row_number()
+            assert s.get_archive_row_number() == 9, s.get_archive_row_number()
             fill(s, 5)
             wrote = s.get_newest_row_number()
             assert wrote == 14
-            while s.get_durable_row_number() < wrote and time.time() < deadline:
+            while s.get_archive_row_number() < wrote and time.time() < deadline:
                 time.sleep(0.01)
-            assert s.get_durable_row_number() == 14
+            assert s.get_archive_row_number() == 14
         finally:
             s.close()
         # a stream that writes no files: no row is ever durable
@@ -3171,49 +3176,50 @@ def _():
         try:
             fill(s, 5)
             assert s.get_newest_row_number() == 4
-            assert s.get_durable_row_number() == -1
+            assert s.get_archive_row_number() == -1
         finally:
             s.close()
 
 
 print("\n--- a reader that writes files ---")
 
-def _copy_rows(store, name):
+def _copy_rows(archive, name):
     """(the rows of every finished file of a reader's copy as one table
     sorted by tv, the files' names, the files' metadata)."""
     import pyarrow.parquet as pq
-    folder = os.path.join(store, "streams", *name.split("/"))
+    folder = os.path.join(archive, "streams", *name.split("/"))
     names = sorted(f for f in os.listdir(folder) if f.endswith(".parquet"))
     tables = [pq.read_table(os.path.join(folder, f)) for f in names]
     meta = [pq.read_schema(os.path.join(folder, f)).metadata for f in names]
     return pa.concat_tables(tables).sort_by("tv"), names, meta
 
 
-@test("a reader with parquet_store writes the rows it receives to files "
+@test("a reader with own_archive writes the rows it receives to files "
       "of its own: every row once, the writer's run and row numbers, a "
       "cut with a label, the durable row number")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        store, copies = os.path.join(tmp, "store"), os.path.join(tmp, "copies")
-        s = sp.create_stream("v2test/copy", SCHEMA, store=store,
+        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
+        s = sp.create_stream("v2test/copy", SCHEMA, archive=archive,
                              memory=MemoryOptions(rows=500))
-        a = sp.connect("v2test/copy", store=store, parquet_store=copies,
+        a = sp.connect("v2test/copy", archive=archive, own_archive=copies,
                        memory=MemoryOptions(rows=500),
                        parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
             fill(s, 7)              # before the reader streams: not its rows
             wait_for(lambda: a.state == "streaming", what="the reader streams")
-            assert a.get_durable_row_number() == -1
+            assert a.get_archive_row_number() == -1
             fill(s, 30, start=7)
-            wait_for(lambda: a.get_durable_row_number() == 36,
+            wait_for(lambda: a.get_archive_row_number() == 36,
                      what="row 36 in a checkpoint of the copy")
             st = a.archive_state()
-            assert not st.failing and st.file and st.location.startswith(copies), st
+            assert not st.failing and st.location.startswith(copies), st
+            assert a.get_in_progress_parquet_file()
             a.cut("second")
             fill(s, 13, start=37)
-            wait_for(lambda: a.get_durable_row_number() == 49,
+            wait_for(lambda: a.get_archive_row_number() == 49,
                      what="row 49 in the second file")
-            assert a.memory_state().rows_unarchived == 0
+            assert a.memory_state().rows_only_in_memory == 0
         finally:
             a.close()
             run = s._run
@@ -3237,23 +3243,23 @@ def _():
       "after it in a file with its label, and stop_parquet ends the file")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        store, copies = os.path.join(tmp, "store"), os.path.join(tmp, "copies")
-        s = sp.create_stream("v2test/copy2", SCHEMA, store=store,
+        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
+        s = sp.create_stream("v2test/copy2", SCHEMA, archive=archive,
                              memory=MemoryOptions(rows=500))
-        a = sp.connect("v2test/copy2", store=store, parquet_store=copies,
+        a = sp.connect("v2test/copy2", archive=archive, own_archive=copies,
                        memory=MemoryOptions(rows=500))
         try:
             wait_for(lambda: a.state == "streaming", what="the reader streams")
             fill(s, 10)
             wait_for(lambda: a.memory_state().rows == 10, what="10 rows received")
-            assert a.archive_state().file is None
+            assert a.get_in_progress_parquet_file() is None
             a.start_parquet("job", ParquetOptions(checkpoint_seconds=0.05))
             fill(s, 10, start=10)
-            wait_for(lambda: a.get_durable_row_number() == 19, what="row 19 stored")
+            wait_for(lambda: a.get_archive_row_number() == 19, what="row 19 archived")
             a.stop_parquet()
             fill(s, 5, start=20)
             wait_for(lambda: a.memory_state().rows == 25, what="25 rows received")
-            wait_for(lambda: a.archive_state().file is None, what="the file ended")
+            wait_for(lambda: a.get_in_progress_parquet_file() is None, what="the file ended")
         finally:
             a.close()
             s.close()
@@ -3262,8 +3268,8 @@ def _():
         assert rows.column("tv").to_pylist() == [float(i) for i in range(10, 20)]
 
 
-@test("a reader's files: refused with no store for them, in the writer's "
-      "store, on a reader of this process's stream, and for a second "
+@test("a reader's files: refused with no archive for them, in the writer's "
+      "archive, on a reader of this process's stream, and for a second "
       "reader of the same folder")
 def _():
     def refused(what, fn, part, kind=ValueError):
@@ -3275,33 +3281,33 @@ def _():
             raise AssertionError(f"{what}: not refused")
 
     with tempfile.TemporaryDirectory() as tmp:
-        store, copies = os.path.join(tmp, "store"), os.path.join(tmp, "copies")
-        s = sp.create_stream("v2test/copy3", SCHEMA, store=store,
+        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
+        s = sp.create_stream("v2test/copy3", SCHEMA, archive=archive,
                              memory=MemoryOptions(rows=500))
         try:
-            refused("parquet with no parquet_store",
-                    lambda: sp.connect("v2test/copy3", store=store,
+            refused("parquet with no own_archive",
+                    lambda: sp.connect("v2test/copy3", archive=archive,
                                        parquet=ParquetOptions()),
-                    "needs parquet_store=")
-            refused("the writer's store",
-                    lambda: sp.connect("v2test/copy3", store=store,
-                                       parquet_store="file://" + store + "/"),
-                    "a store of its own")
+                    "needs own_archive=")
+            refused("the writer's archive",
+                    lambda: sp.connect("v2test/copy3", archive=archive,
+                                       own_archive="file://" + archive + "/"),
+                    "an archive of its own")
             refused("a row group the reader's memory cannot hold",
-                    lambda: sp.connect("v2test/copy3", store=store,
-                                       parquet_store=copies,
+                    lambda: sp.connect("v2test/copy3", archive=archive,
+                                       own_archive=copies,
                                        memory=MemoryOptions(rows=500),
                                        parquet=ParquetOptions(row_group_rows=300)),
                     "less than two row groups")
-            plain = sp.connect("v2test/copy3", store=store)
+            plain = sp.connect("v2test/copy3", archive=archive)
             refused("a reader of this process's stream",
                     lambda: plain.start_parquet("x"), "in place")
             plain.close()
 
-            a = sp.connect("v2test/copy3", store=store, parquet_store=copies,
+            a = sp.connect("v2test/copy3", archive=archive, own_archive=copies,
                            memory=MemoryOptions(rows=500),
                            parquet=ParquetOptions(checkpoint_seconds=0.05))
-            b = sp.connect("v2test/copy3", store=store, parquet_store=copies,
+            b = sp.connect("v2test/copy3", archive=archive, own_archive=copies,
                            memory=MemoryOptions(rows=500),
                            parquet=ParquetOptions(checkpoint_seconds=0.05))
             try:
@@ -3315,8 +3321,8 @@ def _():
                 bad = [st for st in states if st.failing]
                 assert len(bad) == 1 and "writer.lock" in bad[0].error, states
                 good = a if not a.archive_state().failing else b
-                wait_for(lambda: good.get_durable_row_number() == 9,
-                         what="the first reader's rows stored")
+                wait_for(lambda: good.get_archive_row_number() == 9,
+                         what="the first reader's rows archived")
             finally:
                 a.close()
                 b.close()
@@ -3326,11 +3332,11 @@ def _():
 
 print("\n--- the stream core, side by side ---")
 
-@test("the ticket in the store is the core's text, with every member")
+@test("the ticket in the archive is the core's text, with every member")
 def _():
     from streaming_parquet import _core
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("v2test/coretk", SCHEMA, store=tmp,
+        s = sp.create_stream("v2test/coretk", SCHEMA, archive=tmp,
                              memory=MemoryOptions(rows=500),
                              parquet=ParquetOptions(checkpoint_seconds=0.1))
         fill(s, 10)
@@ -3341,7 +3347,7 @@ def _():
         text = open(path).read()
         t = _core.ticket_from_text(text)
         assert _core.ticket_text(t) == text
-        assert set(t) == set(_core.TICKET_FIELDS) - {"archive"} | {"files", "unfinished"}, sorted(t)
+        assert set(t) == set(_core.TICKET_FIELDS) | {"files", "unfinished"}, sorted(t)
         assert t["unfinished"] == [f["checkpoint"] for f in t["files"]]
 
 
@@ -3359,8 +3365,8 @@ def _():
         else:
             raise AssertionError(f"{text} was read")
     old = _core.ticket_from_text('{"name": "a", "host": "h", "port": 1, '
-                                 '"ts": 5.0, "archive": "s3://b/x", "new": [1]}')
-    assert old["archive"] == "s3://b/x" and old["run"] is None
+                                 '"ts": 5.0, "new": [1]}')
+    assert old["host"] == "h" and old["run"] is None and "new" not in old
     try:
         _core.test_set_clock(35.0, 0.0)
         assert _core.ticket_is_stale(old, 30.0)
@@ -3398,16 +3404,16 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         t0 = time.monotonic()
         try:
-            sp.connect("no/such/place", store=tmp)
+            sp.connect("no/such/place", archive=tmp)
         except ValueError as e:
-            assert "connect('no/such/place'): the folder no/such does not exist in the store " in str(e), e
+            assert "connect('no/such/place'): the folder no/such does not exist in the archive " in str(e), e
             assert "made the first time a writer of a stream under no/such runs" in str(e), e
             assert "the folder no/such" in str(e) and "check the path" in str(e), e
         else:
             raise AssertionError("connect waited for a name in no folder")
         assert time.monotonic() - t0 < 1.0
-        # a name with no folder is in the store itself: it waits
-        a = sp.connect("alone", store=tmp)
+        # a name with no folder is in the archive itself: it waits
+        a = sp.connect("alone", archive=tmp)
         assert a.state == "no-ticket", a.state
         a.close()
 
@@ -3416,11 +3422,11 @@ def _():
 def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
-        s = sp.create_stream("rd/shop/one", flat, store=tmp)
+        s = sp.create_stream("rd/shop/one", flat, archive=tmp)
         try:
             with _Lines() as lines:
                 # the folder rd/shop has a ticket: a wrong last part waits
-                a = sp.connect("rd/shop/two", store=tmp + "/")      # another store text: not the local path
+                a = sp.connect("rd/shop/two", archive=tmp + "/")      # another archive text: not the local path
                 assert a.state == "no-ticket", a.state
                 assert "no ticket for rd/shop/two" in a.reason, a.reason
                 time.sleep(2.3)                                     # two more polls
@@ -3431,7 +3437,7 @@ def _():
             s.close()
         # the folder has files and no ticket now: still waits
         os.makedirs(os.path.join(tmp, "streams", "rd", "old", "x"))
-        a = sp.connect("rd/old/y", store=tmp)
+        a = sp.connect("rd/old/y", archive=tmp)
         assert a.state == "no-ticket"
         a.close()
 
@@ -3441,9 +3447,9 @@ def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
         other = sp.create_stream("rd/late/other", flat, publish=False)    # the folder exists in this process alone
-        a = sp.connect("rd/late/s", store=tmp)
+        a = sp.connect("rd/late/s", archive=tmp)
         assert a.state == "no-ticket", a.state
-        s = sp.create_stream("rd/late/s", flat, store=tmp, publish=False) # internal: no ticket, no Flight
+        s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False) # internal: no ticket, no Flight
         s.append(pa.record_batch([pa.array(range(10))], schema=flat))
         s.commit()
         wait_for(lambda: a.state == "streaming", what="the reader finds the local stream")
@@ -3456,7 +3462,7 @@ def _():
         s.close()
         wait_for(lambda: a.state == "no-ticket", what="the reader waits again")
         # a new stream of the name: found again, a fresh ring
-        s = sp.create_stream("rd/late/s", flat, store=tmp, publish=False)
+        s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False)
         s.append(pa.record_batch([pa.array(range(3))], schema=flat))
         s.commit()
         wait_for(lambda: a.state == "streaming" and a.arrow_table().num_rows == 3,

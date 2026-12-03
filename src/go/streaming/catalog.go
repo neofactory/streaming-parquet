@@ -1,7 +1,7 @@
 package streaming
 
 // The catalog of a stream's finished files (sp.h: THE CATALOG): one
-// object in the store, <store>/streams/<name>/catalog.sqlite, a DuckLake
+// object in the archive, <archive>/streams/<name>/catalog.sqlite, a DuckLake
 // 1.0 catalog in SQLite. The core writes it; this file does the reads
 // and writes, the same way the Python host does (_catalog.py).
 //
@@ -9,14 +9,14 @@ package streaming
 // sp_core.c is of sp.c. SQLite's own source is compiled inside it
 // (sqlite3.inc, a copy too): no SQLite of the system is used.
 //
-// A pass brings the catalog's bytes from the store, lists the stream's
+// A pass brings the catalog's bytes from the archive, lists the stream's
 // finished files, reads the footer of each file the catalog lacks,
-// gives it to the core, and publishes the new bytes only if the stored
+// gives it to the core, and publishes the new bytes only if the archived
 // object is still the version it read. The files are the source of
 // truth: every pass adds each finished file the catalog does not list.
 //
 // A finished file stays in the ticket, with its checkpoints in the
-// store, until a published catalog lists it. Then the ticket is written
+// archive, until a published catalog lists it. Then the ticket is written
 // without it and with the catalog's version, and its checkpoints are
 // deleted once the keep time has passed.
 //
@@ -57,12 +57,12 @@ const catalogCloseWait = 3 * time.Second
 var errCatalogStopped = errors.New("stopped by close")
 
 type catalog struct {
-	name   string
-	folder string // the stream's folder in the store, ending in "/"
-	sink   pqc.Sink
-	vs     pqc.Versioned
-	store  *storeState
-	log    *slog.Logger
+	name    string
+	folder  string // the stream's folder in the archive, ending in "/"
+	sink    pqc.Sink
+	vs      pqc.Versioned
+	archive *archiveState
+	log     *slog.Logger
 	// writeTicket writes the stream's ticket now; false when it could
 	// not. Nil: the stream has no ticket.
 	writeTicket func() bool
@@ -91,12 +91,12 @@ type catalog struct {
 	cat *C.SpCatalog // the pass goroutine's alone
 }
 
-func newCatalog(name, folder string, sink pqc.Sink, store *storeState, writeTicket func() bool, log *slog.Logger) *catalog {
+func newCatalog(name, folder string, sink pqc.Sink, archive *archiveState, writeTicket func() bool, log *slog.Logger) *catalog {
 	vs, ok := sink.(pqc.Versioned)
 	if !ok {
 		return nil // a sink that cannot publish by version: no catalog
 	}
-	return &catalog{name: name, folder: folder, sink: sink, vs: vs, store: store,
+	return &catalog{name: name, folder: folder, sink: sink, vs: vs, archive: archive,
 		writeTicket: writeTicket, awaiting: map[string]bool{}, wanted: true, log: log,
 		copySeconds: defaultCatalogCopySeconds}
 }
@@ -207,14 +207,14 @@ func (c *catalog) state() (files int, errText string) {
 	return c.files, c.errText
 }
 
-// await: the file is finished in the store, its checkpoints kept. It
+// await: the file is finished in the archive, its checkpoints kept. It
 // stays in the ticket until the catalog lists it.
 func (c *catalog) await(file string) {
 	c.mu.Lock()
 	c.awaiting[file] = true
 	c.wanted = true
 	c.mu.Unlock()
-	c.store.awaits(file)
+	c.archive.awaits(file)
 	c.poke()
 }
 
@@ -271,7 +271,7 @@ func (c *catalog) run() {
 }
 
 // drop forgets the catalog in memory: it may hold files never
-// published, and the next pass starts again from the store's.
+// published, and the next pass starts again from the archive's.
 func (c *catalog) drop() {
 	if c.cat != nil {
 		C.sp_catalog_free(c.cat)
@@ -365,7 +365,7 @@ func (c *catalog) passOnce() (map[string]bool, error) {
 		c.files = count
 		c.mu.Unlock()
 		if !published {
-			return map[string]bool{}, nil // no catalog in the store lists them
+			return map[string]bool{}, nil // no catalog in the archive lists them
 		}
 		return names, nil
 	}
@@ -426,7 +426,7 @@ func (c *catalog) add(name string) error {
 		}
 	}
 	if int64(len(footer)) != n || n == 0 {
-		return fmt.Errorf("%s%s: the footer is %d bytes and the store gave %d",
+		return fmt.Errorf("%s%s: the footer is %d bytes and the archive gave %d",
 			c.folder, name, n, len(footer))
 	}
 	cp := C.CString(c.folder + name)
@@ -451,7 +451,7 @@ func (c *catalog) listed(names map[string]bool) {
 	}
 	newer := c.etag != c.ticketEtag
 	c.ticketEtag = c.etag
-	if c.store.listed(files, c.etag) {
+	if c.archive.listed(files, c.etag) {
 		c.dropOwed = true
 	}
 	owed := c.dropOwed
@@ -465,7 +465,7 @@ func (c *catalog) listed(names map[string]bool) {
 		c.mu.Lock()
 		c.dropOwed = false
 		c.mu.Unlock()
-		c.store.dropped()
+		c.archive.dropped()
 	}
 	c.discardDue()
 }
@@ -473,7 +473,7 @@ func (c *catalog) listed(names map[string]bool) {
 // discardDue deletes the checkpoints of the files the ticket dropped at
 // least the keep time ago.
 func (c *catalog) discardDue() {
-	for _, n := range c.store.due() {
+	for _, n := range c.archive.due() {
 		c.mu.Lock()
 		mine := c.awaiting[n]
 		c.mu.Unlock()
@@ -485,7 +485,7 @@ func (c *catalog) discardDue() {
 				"the ticket dropped it: %v; the next checkpoint retries", c.name, n, err))
 			continue
 		}
-		c.store.discarded(n)
+		c.archive.discarded(n)
 		c.mu.Lock()
 		delete(c.awaiting, n)
 		c.mu.Unlock()

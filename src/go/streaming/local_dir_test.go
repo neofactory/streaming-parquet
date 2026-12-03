@@ -79,9 +79,9 @@ func (b *fakeBucket) PutIfVersion(name string, data []byte, version string) (str
 	return b.dir.PutIfVersion(name, data, version)
 }
 
-const fakeStore = "s3://fake-bucket"
+const fakeArchive = "s3://fake-bucket"
 
-// withFakeBucket makes a process whose store "s3://fake-bucket" is a
+// withFakeBucket makes a process whose archive "s3://fake-bucket" is a
 // directory: its files through the fake bucket, its tickets as files.
 func withFakeBucket(t *testing.T) (*process, *fakeBucket, string) {
 	t.Helper()
@@ -92,8 +92,8 @@ func withFakeBucket(t *testing.T) (*process, *fakeBucket, string) {
 	dir := t.TempDir()
 	ds, _ := pqc.NewDirSink(dir)
 	bucket := &fakeBucket{dir: ds, down: &atomic.Bool{}}
-	tel.sinks[fakeStore] = bucket
-	tel.stores[fakeStore] = &fileStore{base: filepath.Join(dir, "tickets")}
+	tel.sinks[fakeArchive] = bucket
+	tel.archives[fakeArchive] = &fileArchive{base: filepath.Join(dir, "tickets")}
 	return tel, bucket, dir
 }
 
@@ -104,79 +104,79 @@ func parquetFiles(t *testing.T, folder string) []string {
 	return found
 }
 
-// A bucket store is written through the spool. The upload copies it;
+// A bucket archive is written through the local dir. The upload copies it;
 // while the bucket is away the writer goes on, a file ends locally and
 // waits, the ticket says only what the bucket holds; when the bucket is
 // back the upload catches up, and both copies end with the same files.
-func TestSpoolAndUpload(t *testing.T) {
+func TestLocalDirAndUpload(t *testing.T) {
 	tel, bucket, bucketDir := withFakeBucket(t)
 	defer tel.Close()
-	spool := t.TempDir()
-	s, err := tel.CreateStream("t/spool", testSchema(), StreamOptions{Store: fakeStore, Spool: spool,
+	localDir := t.TempDir()
+	s, err := tel.CreateStream("t/localdir", testSchema(), StreamOptions{Archive: fakeArchive, LocalDir: localDir,
 		Memory:  &MemoryOptions{Rows: 400},
-		Parquet: &ParquetOptions{CheckpointSeconds: 0.05, UploadSeconds: 0.05}})
+		Parquet: &ParquetOptions{CheckpointSeconds: 0.05, ArchiveSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored := func() int64 {
-		tk, err := ticketsOf2(tel).get("t/spool")
-		if err != nil || tk == nil || tk.StoredRow == nil {
+	archived := func() int64 {
+		tk, err := ticketsOf2(tel).get("t/localdir")
+		if err != nil || tk == nil || tk.ArchivedRow == nil {
 			return -2
 		}
-		return *tk.StoredRow
+		return *tk.ArchivedRow
 	}
 	if st := s.UploadState(); st == nil || st.Failing {
 		t.Fatalf("upload state at start: %+v", st)
 	}
 	writeRows(t, s, 0, 10)
-	waitUntil(t, "row 9 in the spool", func() bool { return s.DurableRowNumber() == 9 })
-	waitUntil(t, "row 9 in the bucket, by the ticket", func() bool { return stored() == 9 })
-	if tk, _ := ticketsOf2(tel).get("t/spool"); tk.UploadSeconds != 0.05 ||
+	waitUntil(t, "row 9 in the local dir", func() bool { return s.DurableRowNumber() == 9 })
+	waitUntil(t, "row 9 in the bucket, by the ticket", func() bool { return archived() == 9 })
+	if tk, _ := ticketsOf2(tel).get("t/localdir"); tk.ArchiveSeconds != 0.05 ||
 		len(tk.Files) != 1 || !strings.HasPrefix(tk.Files[0].Checkpoint, "s3://fake-bucket/") {
 		t.Fatalf("the ticket of an uploaded stream: %+v", tk)
 	}
-	if st := s.ArchiveState(); !strings.HasPrefix(st.Location, "file://"+spool) &&
-		!strings.HasPrefix(st.Location, spool) {
-		t.Fatalf("the first copy is the spool; state says %q", st.Location)
+	if st := s.ArchiveState(); !strings.HasPrefix(st.Location, "file://"+local dir) &&
+		!strings.HasPrefix(st.Location, localDir) {
+		t.Fatalf("the first copy is the local dir; state says %q", st.Location)
 	}
 
 	// the bucket goes away
-	bucket.down.Store(true)
+	bucket.down.Archive(true)
 	writeRows(t, s, 10, 10)
-	waitUntil(t, "row 19 in the spool", func() bool { return s.DurableRowNumber() == 19 })
+	waitUntil(t, "row 19 in the local dir", func() bool { return s.DurableRowNumber() == 19 })
 	waitUntil(t, "the upload says it fails", func() bool { return s.UploadState().Failing })
 	if st := s.ArchiveState(); st.Failing {
 		t.Fatalf("the files fail while only the bucket is away: %+v", st)
 	}
-	bucket.down.Store(false) // to read the ticket: its store is the same directory
-	if got := stored(); got != 9 {
-		bucket.down.Store(true)
-		t.Fatalf("the ticket's stored row while the bucket was away: %d, want 9", got)
+	bucket.down.Archive(false) // to read the ticket: its archive is the same directory
+	if got := archived(); got != 9 {
+		bucket.down.Archive(true)
+		t.Fatalf("the ticket's archived row while the bucket was away: %d, want 9", got)
 	}
-	bucket.down.Store(true)
+	bucket.down.Archive(true)
 	s.Cut() // the file ends locally, and waits for the bucket
 	writeRows(t, s, 20, 5)
-	waitUntil(t, "row 24 in the spool", func() bool { return s.DurableRowNumber() == 24 })
+	waitUntil(t, "row 24 in the local dir", func() bool { return s.DurableRowNumber() == 24 })
 	waitUntil(t, "one file pending", func() bool { return len(s.UploadState().Pending) == 1 })
 	if st := s.UploadState(); !st.Failing || st.Error == "" {
 		t.Fatalf("upload state during the outage: %+v", st)
 	}
 
 	// the bucket is back
-	bucket.down.Store(false)
+	bucket.down.Archive(false)
 	waitUntil(t, "the upload recovered and nothing is pending", func() bool {
 		st := s.UploadState()
 		return !st.Failing && len(st.Pending) == 0
 	})
-	waitUntil(t, "row 24 in the bucket, by the ticket", func() bool { return stored() == 24 })
+	waitUntil(t, "row 24 in the bucket, by the ticket", func() bool { return archived() == 24 })
 	waitCatalog(t, s, 1)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	local := parquetFiles(t, filepath.Join(spool, "streams", "t", "spool"))
-	far := parquetFiles(t, filepath.Join(bucketDir, "streams", "t", "spool"))
+	local := parquetFiles(t, filepath.Join(localDir, "streams", "t", "localdir"))
+	far := parquetFiles(t, filepath.Join(bucketDir, "streams", "t", "localdir"))
 	if len(local) != 2 || len(far) != 2 {
-		t.Fatalf("finished files: %v in the spool, %v in the bucket", local, far)
+		t.Fatalf("finished files: %v in the localDir, %v in the bucket", local, far)
 	}
 	for i := range local {
 		a, _ := os.ReadFile(local[i])
@@ -185,18 +185,18 @@ func TestSpoolAndUpload(t *testing.T) {
 			t.Fatalf("%s and %s differ", local[i], far[i])
 		}
 	}
-	if _, err := os.Stat(filepath.Join(bucketDir, "streams", "t", "spool", catalogObject)); err != nil {
+	if _, err := os.Stat(filepath.Join(bucketDir, "streams", "t", "localdir", catalogObject)); err != nil {
 		t.Fatalf("the catalog is not in the bucket: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(spool, "streams", "t", "spool", catalogObject)); err == nil {
-		t.Fatal("a catalog was written in the spool")
+	if _, err := os.Stat(filepath.Join(localDir, "streams", "t", "localdir", catalogObject)); err == nil {
+		t.Fatal("a catalog was written in the local dir")
 	}
 }
 
-// ticketsOf2 is the ticket store of the fake bucket.
-func ticketsOf2(t *process) ticketStore { return t.stores[fakeStore] }
+// ticketsOf2 is the ticket archive of the fake bucket.
+func ticketsOf2(t *process) ticketArchive { return t.archives[fakeArchive] }
 
-type spoolRow struct {
+type localDirRow struct {
 	N int64   `parquet:"n"`
 	X float64 `parquet:"x"`
 }
@@ -209,9 +209,9 @@ func leftover(t *testing.T, sink pqc.Sink, name string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := make([]spoolRow, 500)
+	rows := make([]localDirRow, 500)
 	for i := range rows {
-		rows[i] = spoolRow{int64(i), float64(i) * 0.5}
+		rows[i] = localDirRow{int64(i), float64(i) * 0.5}
 	}
 	if _, err := pqc.WriteRows(w, rows); err != nil {
 		t.Fatal(err)
@@ -219,19 +219,19 @@ func leftover(t *testing.T, sink pqc.Sink, name string) {
 	w.Free()
 }
 
-// THE SWEEP AT START, with a spool. A file an earlier run left in the
-// spool is sent and ended by the first passes. A file whose local copy
+// THE SWEEP AT START, with a local dir. A file an earlier run left in the
+// local dir is sent and ended by the first passes. A file whose local copy
 // was assembled, and whose bucket copy was not, is ended from the
 // bucket's own objects.
-func TestSpoolSweepAtStart(t *testing.T) {
+func TestLocalDirSweepAtStart(t *testing.T) {
 	tel, _, bucketDir := withFakeBucket(t)
 	defer tel.Close()
-	spool := t.TempDir()
-	local, _ := pqc.NewDirSink(filepath.Join(spool, "streams", "t", "left"))
+	localDir := t.TempDir()
+	local, _ := pqc.NewDirSink(filepath.Join(localDir, "streams", "t", "left"))
 	far, _ := pqc.NewDirSink(filepath.Join(bucketDir, "streams", "t", "left"))
-	// one: in the spool only, not assembled
+	// one: in the local dir only, not assembled
 	leftover(t, local, "20260101-000000.parquet")
-	// two: sent to the bucket, assembled in the spool, the crash before
+	// two: sent to the bucket, assembled in the local dir, the crash before
 	// the bucket's assembly
 	leftover(t, local, "20260101-000001.parquet")
 	names, _ := local.List("20260101-000001.parquet.")
@@ -245,9 +245,9 @@ func TestSpoolSweepAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err := tel.CreateStream("t/left", testSchema(), StreamOptions{Store: fakeStore, Spool: spool,
+	s, err := tel.CreateStream("t/left", testSchema(), StreamOptions{Archive: fakeArchive, LocalDir: localDir,
 		Memory:  &MemoryOptions{Rows: 400},
-		Parquet: &ParquetOptions{UploadSeconds: 0.05}})
+		Parquet: &ParquetOptions{ArchiveSeconds: 0.05}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,13 +259,13 @@ func TestSpoolSweepAtStart(t *testing.T) {
 		a, _ := local.Get(name, 0, -1)
 		b, _ := far.Get(name, 0, -1)
 		if len(a) == 0 || !bytes.Equal(a, b) {
-			t.Fatalf("%s: %d bytes in the spool, %d in the bucket", name, len(a), len(b))
+			t.Fatalf("%s: %d bytes in the localDir, %d in the bucket", name, len(a), len(b))
 		}
 	}
 	left, _ := local.List("")
 	for _, n := range left {
 		if strings.Contains(n, ".ckpt") {
-			t.Fatalf("the spool still has %s", n)
+			t.Fatalf("the local dir still has %s", n)
 		}
 	}
 	waitCatalog(t, s, 2)
@@ -274,35 +274,35 @@ func TestSpoolSweepAtStart(t *testing.T) {
 	}
 }
 
-// A stream with no store writes its files to the spool alone: no
+// A stream with no archive writes its files to the local dir alone: no
 // upload, no ticket, no catalog.
-func TestNoStoreWritesToTheSpool(t *testing.T) {
+func TestNoArchiveWritesToTheLocalDir(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	spool := t.TempDir()
-	s, err := tel.CreateStream("t/alone", testSchema(), StreamOptions{Spool: spool,
+	localDir := t.TempDir()
+	s, err := tel.CreateStream("t/alone", testSchema(), StreamOptions{LocalDir: localDir,
 		Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.UploadState() != nil {
-		t.Fatal("a stream with no store has an upload")
+		t.Fatal("a stream with no archive has an upload")
 	}
 	writeRows(t, s, 0, 10)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	folder := filepath.Join(spool, "streams", "t", "alone")
+	folder := filepath.Join(localDir, "streams", "t", "alone")
 	if got := parquetFiles(t, folder); len(got) != 1 {
-		t.Fatalf("the spool's files: %v", got)
+		t.Fatalf("the local dir's files: %v", got)
 	}
 	if _, err := os.Stat(filepath.Join(folder, catalogObject)); err == nil {
-		t.Fatal("a stream with no store wrote a catalog")
+		t.Fatal("a stream with no archive wrote a catalog")
 	}
-	if _, err := os.Stat(filepath.Join(spool, "tickets")); err == nil {
-		t.Fatal("a stream with no store wrote a ticket")
+	if _, err := os.Stat(filepath.Join(localDir, "tickets")); err == nil {
+		t.Fatal("a stream with no archive wrote a ticket")
 	}
 }

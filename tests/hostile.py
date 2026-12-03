@@ -3,7 +3,7 @@
 The suites' historical blind spot (failure-modes.md): friendly data —
 monotone ints, ASCII, no nulls, no NaN. This module generates the
 unfriendly version, DETERMINISTICALLY from (start, count), so exact
-verification needs no stored expectation:
+verification needs no archived expectation:
 
   n     int64, not null      start..start+count (the identity)
   f     float64, nullable    cycle: n*0.5, nan, +inf, -inf, null,

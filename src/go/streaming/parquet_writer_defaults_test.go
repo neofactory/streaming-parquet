@@ -12,10 +12,10 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 )
 
-// The archiver's parquet defaults match the Python writer's: zstd,
+// The parquetWriter's parquet defaults match the Python writer's: zstd,
 // delta on integers, BYTE_STREAM_SPLIT on floats, dictionary only on
 // the named columns.
-func TestArchiverDefaultEncodings(t *testing.T) {
+func TestParquetWriterDefaultEncodings(t *testing.T) {
 	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "tv", Type: arrow.PrimitiveTypes.Float64},
 		{Name: "servo", Type: arrow.StructOf(
@@ -42,7 +42,7 @@ func TestArchiverDefaultEncodings(t *testing.T) {
 	rec := b.NewRecordBatch()
 	defer rec.Release()
 
-	a := &archiver{schema: schema, compression: compress.Codecs.Zstd,
+	a := &parquetWriter{schema: schema, compression: compress.Codecs.Zstd,
 		dictionary: []string{"kind"}}
 	data, err := a.encodeMini([]arrow.RecordBatch{rec})
 	if err != nil {

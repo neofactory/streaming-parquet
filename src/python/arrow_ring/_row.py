@@ -9,7 +9,7 @@ Generated per ring from the flatten tree:
                attribute per column, `row.tv`, `row.servo.pos`.
   MutableRow -- returned by Ring.get_mutable_row(): a subclass of Row
                whose leaves are writable. `row.field = value` is ONE
-               descriptor call that stores straight into the leaf's
+               descriptor call that archives straight into the leaf's
                ring buffer at the open slot (a memoryview over the
                core's own storage, no call into C per field); the
                setter functions come from Ring._make_setter. The slot
@@ -17,7 +17,7 @@ Generated per ring from the flatten tree:
                until commit; read committed rows through the readers.
 
 Struct fields produce sub-handles at the same slot: `row.servo.pos =
-100` is one attribute fetch plus one leaf store. A ring has ONE
+100` is one attribute fetch plus one leaf archive. A ring has ONE
 mutable handle tree, reused for every row: get_mutable_row() moves
 every node of the tree to the new slot. Handles are not to be held
 across commits.
@@ -74,7 +74,7 @@ class _MutableSubHandle:
 
 def _mutable_leaf(setter):
     """A descriptor type whose __set__ IS the leaf's setter: one Python
-    call from `row.x = v` to the store."""
+    call from `row.x = v` to the archive."""
     def _get(self, row, owner):
         if row is None:
             return self
@@ -123,7 +123,7 @@ def _build_mutable(tree, type_name, setters, nodes, read_cls):
 def make_row_classes(tree, type_name, setters):
     """(the mutable handle tree's root, every node of it, the Row class)
     for a flatten tree. `setters[leaf_index]` is a function
-    (descriptor, row, value) that stores into the leaf at row._slot."""
+    (descriptor, row, value) that archives into the leaf at row._slot."""
     read_cls = _build_read(tree, f"{type_name}Row")
     nodes = []
     root = _build_mutable(tree, f"{type_name}MutableRow", setters, nodes,

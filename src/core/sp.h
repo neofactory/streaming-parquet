@@ -3,7 +3,7 @@
  *
  * The core holds formats and rules. It does no input and no output: no
  * disk, no network. A host (Python through cffi, Go through cgo) reads
- * and writes the store, runs the threads, does the waiting and writes
+ * and writes the archive, runs the threads, does the waiting and writes
  * the log. A rule that is here is in no host.
  *
  * How a function reports is in report.h, the same for the three cores:
@@ -17,7 +17,7 @@
  *
  * THE TICKET
  *
- * A stream's ticket is one small JSON object in the store, at
+ * A stream's ticket is one small JSON object in the archive, at
  * tickets/<name>.json. The writer writes it when what it says changes,
  * and at least once a beat. A reader finds the writer through it. No
  * ticket means no writer; a ticket older than its stale_after means a
@@ -26,7 +26,7 @@
  * Its members, in the order the core writes them. Every one is written,
  * as null when the writer does not know it:
  *
- *   name                text    the stream's whole path under the store
+ *   name                text    the stream's whole path under the archive
  *   host                text    where the writer's Flight server listens
  *   port                integer
  *   run                 text    the writer's start time, UTC to the
@@ -37,16 +37,17 @@
  *                               the ticket
  *   stale_after         number  seconds after ts at which a reader
  *                               calls the writer dead
- *   checkpoint_seconds  number  the writer's checkpoint cadence
- *   upload_seconds      number  the cadence of its uploads from a spool
- *   stored_row          integer the newest row of this run the store
+ *   checkpoint_seconds  number  the writer's checkpoint interval
+ *   archive_seconds     number  how often it copies its local dir to
+ *                               the archive
+ *   archived_row        integer the newest row of this run the archive
  *                               holds; -1 for none
- *   stored_at           number  when that row got there
+ *   archived_at         number  when that row got there
  *   unfinished          array   the checkpoint paths of files, below,
  *                               alone: what a reader from before
  *                               `files` knows. The core writes it from
  *                               `files`; a host does not set it.
- *   files               array   the files not finished in the store,
+ *   files               array   the files not finished in the archive,
  *                               each {checkpoint, first_row, final_rows,
  *                               rows}: the path of its newest checkpoint
  *                               version, the stream row number of its
@@ -54,12 +55,9 @@
  *                               groups, and its rows
  *   keep_seconds        number  how long a superseded checkpoint stays
  *   catalog_etag        text    the version of the catalog of finished
- *                               files that the store holds
+ *                               files that the archive holds
  *   revision            integer counts this run's writes of the ticket
  *   ts                  number  when the ticket was written
- *
- * One more member is read and never written with a value unless a host
- * sets it: `archive` (text), which writers before 2026-11 wrote.
  *
  * A reader ignores members it does not know. A known member of the
  * wrong kind is an error: the ticket is refused, with the member named.
@@ -87,14 +85,13 @@ typedef enum {
     SP_T_BEAT_SECONDS,
     SP_T_STALE_AFTER,
     SP_T_CHECKPOINT_SECONDS,
-    SP_T_UPLOAD_SECONDS,
-    SP_T_STORED_ROW,
-    SP_T_STORED_AT,
+    SP_T_ARCHIVE_SECONDS,
+    SP_T_ARCHIVED_ROW,
+    SP_T_ARCHIVED_AT,
     SP_T_KEEP_SECONDS,
     SP_T_CATALOG_ETAG,
     SP_T_REVISION,
     SP_T_TS,
-    SP_T_ARCHIVE,
     SP_T_FIELDS            /* the count */
 } SpTicketField;
 
@@ -144,12 +141,12 @@ int sp_ticket_file(const SpTicket *t, int32_t index, const char **checkpoint,
                    int64_t *final_rows, int *has_final_rows,
                    int64_t *rows, int *has_rows);
 
-/* The ticket as JSON text in *out, for the host to store: sp_free it.
+/* The ticket as JSON text in *out, for the host to write: sp_free it.
  * *out_len is its length without the final 0. */
 int sp_ticket_write(const SpTicket *t, char **out, size_t *out_len,
                     Report *report);
 
-/* A ticket in *out from the text a host read from the store. Refused
+/* A ticket in *out from the text a host read from the archive. Refused
  * (REPORT_REFUSED, with the member named) when the text is not a JSON
  * object, or a known member is of the wrong kind. The text needs no
  * final 0. */
@@ -181,14 +178,14 @@ int sp_ticket_is_stale(const SpTicket *t, double if_absent);
  *                   the lock is refused, and sp_lock_refusal names the
  *                   holder from that record.
  *   the ticket      another SERVER. The host reads the stream's ticket
- *                   from the store and asks sp_ownership. No ticket, or
+ *                   from the archive and asks sp_ownership. No ticket, or
  *                   a ticket with this host's address: own. A ticket of
  *                   another host that is not stale: refused, naming it.
  *                   A stale one: that server is gone, take over.
  *
  * A host that could not read the ticket still owns the stream on its
  * lock alone, and logs the line of sp_ownership_unread: an unreachable
- * store at start delays the uploads and never the stream.
+ * archive at start delays the archiving and never the stream.
  *
  * `who` in each message is the host's own call, as its user wrote it:
  * create_stream('a/b') in Python, CreateStream("a/b") in Go.
@@ -216,15 +213,15 @@ typedef enum {
 } SpOwnership;
 
 /* The ticket check: *decision is the SpOwnership. ticket: what the
- * store holds, NULL for none. host: this writer's address. if_absent:
+ * archive holds, NULL for none. host: this writer's address. if_absent:
  * as sp_ticket_is_stale. */
-int sp_ownership(const char *who, const char *name, const char *store,
+int sp_ownership(const char *who, const char *name, const char *archive,
                  const SpTicket *ticket, const char *host,
                  double if_absent, int *decision, Report *report);
 
 /* A ticket the host could not read (`why`: its error): the report gets
  * the warning line to log. */
-int sp_ownership_unread(const char *name, const char *store,
+int sp_ownership_unread(const char *name, const char *archive,
                         const char *why, Report *report);
 
 /* THE WRITE PLAN
@@ -286,14 +283,14 @@ typedef struct {
     int64_t lost;
 } SpWrite;
 
-/* A plan that is off, at row 0, with row_group_rows 1 and no cadences. */
+/* A plan that is off, at row 0, with row_group_rows 1 and no intervals. */
 int sp_writes_new(SpWrites **out, Report *report);
 void sp_writes_free(SpWrites *w);
 
-/* The cadences, from now on. A NULL seconds is none: no row group by
+/* The intervals, from now on. A NULL seconds is none: no row group by
  * time, no checkpoints. REPORT_INVALID: row_group_rows under 1,
  * seconds negative or not finite. New options start the checkpoint
- * cadence again. */
+ * interval again. */
 int sp_writes_set_options(SpWrites *w, int64_t row_group_rows,
                           const double *row_group_seconds,
                           const double *checkpoint_seconds,
@@ -327,118 +324,122 @@ int64_t sp_writes_cursor(const SpWrites *w);
 int64_t sp_writes_planned(const SpWrites *w);
 int64_t sp_writes_lost(const SpWrites *w);
 
-/* WHAT THE STORE HOLDS
+/* WHAT THE ARCHIVE HOLDS
  *
  * The part of the ticket that says what a reader can take from the
- * store, and the rule for when a file's old checkpoints are deleted.
- * One SpStore per stream; the host tells it each thing that lands in
- * the store, and asks it for the ticket's values. The host does the
+ * archive, and the rule for when a file's old checkpoints are deleted.
+ * One SpArchive per stream; the host tells it each thing that lands in
+ * the archive, and asks it for the ticket's values. The host does the
  * writes and the deletes.
  *
  * A file of this run is named by its object name in the stream's
  * folder (20261114-174256.parquet). While it is written it is in the
- * store as checkpoint versions, numbered from 1; a version's object
+ * archive as checkpoint versions, numbered from 1; a version's object
  * name is `checkpoint` here. The host takes a version's number from
  * its name by the checkpoint core's rule and gives both.
  *
  * The life of a file, as the host tells it:
  *
- *   sp_store_begins     the file's first row has a stream row number
- *   sp_store_covers     a checkpoint version was written: the rows of
- *                       its finished row groups, and its rows
- *   sp_store_stored     a version is in the store (at once when the
- *                       first copy is the store; after its upload when
- *                       the first copy is a spool). The file is in the
- *                       ticket's `files` with this version. What the
- *                       plan knew of older versions is dropped: no
- *                       later ticket names them. The newest stored row
- *                       moves up when this version holds a later one.
+ *   sp_archive_begins     the file's first row has a stream row number
+ *   sp_archive_covers     a checkpoint version was written: the rows of
+ *                         its finished row groups, and its rows
+ *   sp_archive_archived   a version is in the archive (at once when the
+ *                         stream has no local dir; after the local dir
+ *                         is copied when it has one). The file is in
+ *                         the ticket's `files` with this version. What
+ *                         the plan knew of older versions is dropped:
+ *                         no later ticket names them. The newest
+ *                         archived row moves up when this version holds
+ *                         a later one.
  *   then one of:
- *   sp_store_finished   the file is finished in the store and nothing
- *                       lists finished files: it leaves the ticket.
- *   sp_store_awaits     the file is finished in the store and a catalog
- *                       will list it: it STAYS in the ticket, with its
- *                       last checkpoint version, until the catalog
- *                       lists it, so no reader is between the two.
- *   sp_store_listed     a published catalog lists the file: it leaves
- *                       the ticket. The host writes the ticket, and
- *   sp_store_dropped    when that write worked: the file's checkpoints
- *                       are superseded from that moment.
- *   sp_store_due        the files whose checkpoints were superseded
- *                       keep_seconds ago or more: a reader told of them
- *                       has had that long. The host deletes them and
- *   sp_store_discarded  says so.
+ *   sp_archive_finished   the file is finished in the archive and
+ *                         nothing lists finished files: it leaves the
+ *                         ticket.
+ *   sp_archive_awaits     the file is finished in the archive and a
+ *                         catalog will list it: it STAYS in the ticket,
+ *                         with its last checkpoint version, until the
+ *                         catalog lists it, so no reader is between the
+ *                         two.
+ *   sp_archive_listed     a published catalog lists the file: it leaves
+ *                         the ticket. The host writes the ticket, and
+ *   sp_archive_dropped    when that write worked: the file's checkpoints
+ *                         are superseded from that moment.
+ *   sp_archive_due        the files whose checkpoints were superseded
+ *                         keep_seconds ago or more: a reader told of
+ *                         them has had that long. The host deletes them
+ *                         and
+ *   sp_archive_discarded  says so.
  *
- * Two clocks: the time the ticket shows (stored_at) is the wall
+ * Two clocks: the time the ticket shows (archived_at) is the wall
  * clock's; the keep time is counted on the monotonic clock.
  */
-typedef struct SpStore SpStore;
+typedef struct SpArchive SpArchive;
 
 /* keep_seconds: how long a superseded checkpoint stays.
  * REPORT_INVALID when it is negative or not finite. */
-int sp_store_new(double keep_seconds, SpStore **out, Report *report);
-void sp_store_free(SpStore *s);
+int sp_archive_new(double keep_seconds, SpArchive **out, Report *report);
+void sp_archive_free(SpArchive *s);
 
 /* The keep time from now on. REPORT_INVALID for a value that is
  * negative or not finite. */
-int sp_store_set_keep_seconds(SpStore *s, double keep_seconds,
+int sp_archive_set_keep_seconds(SpArchive *s, double keep_seconds,
                               Report *report);
-double sp_store_keep_seconds(const SpStore *s);
+double sp_archive_keep_seconds(const SpArchive *s);
 
 /* Each fails only when a name is NULL or memory is out. */
-int sp_store_begins(SpStore *s, const char *file, int64_t first_row,
+int sp_archive_begins(SpArchive *s, const char *file, int64_t first_row,
                     Report *report);
-int sp_store_covers(SpStore *s, const char *file, int64_t version,
+int sp_archive_covers(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t final_rows, int64_t rows,
                     Report *report);
-int sp_store_stored(SpStore *s, const char *file, int64_t version,
+int sp_archive_archived(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t rows, Report *report);
-int sp_store_finished(SpStore *s, const char *file, Report *report);
-int sp_store_awaits(SpStore *s, const char *file, Report *report);
+int sp_archive_finished(SpArchive *s, const char *file, Report *report);
+int sp_archive_awaits(SpArchive *s, const char *file, Report *report);
 
 /* 1 when the file was awaiting its catalog (it now leaves the ticket,
- * and waits for sp_store_dropped); 0 when it was not. */
-int sp_store_listed(SpStore *s, const char *file);
+ * and waits for sp_archive_dropped); 0 when it was not. */
+int sp_archive_listed(SpArchive *s, const char *file);
 
 /* The catalog version the ticket names from now on (NULL: none);
- * sp_store_fill puts it in the ticket. The host calls it with the
+ * sp_archive_fill puts it in the ticket. The host calls it with the
  * version a pass published, in the same step (under the same lock) as
- * sp_store_listed for the files that version lists. A ticket then never
+ * sp_archive_listed for the files that version lists. A ticket then never
  * names a catalog version together with a file that version lists: a
  * view would read that file's rows twice. */
-int sp_store_catalog(SpStore *s, const char *version, Report *report);
+int sp_archive_catalog(SpArchive *s, const char *version, Report *report);
 
 /* The ticket without the listed files is written: their checkpoints are
  * superseded from now. Returns how many files that is. */
-int sp_store_dropped(SpStore *s);
+int sp_archive_dropped(SpArchive *s);
 
 /* The index-th file (from 0) whose checkpoints are due for deletion
  * now; NULL past the last. The pointer holds until the next call that
- * changes the store. */
-const char *sp_store_due(const SpStore *s, int32_t index);
-int sp_store_discarded(SpStore *s, const char *file, Report *report);
+ * changes the archive. */
+const char *sp_archive_due(const SpArchive *s, int32_t index);
+int sp_archive_discarded(SpArchive *s, const char *file, Report *report);
 
-/* The newest row of this run the store holds, -1 for none; 1 and *wall
+/* The newest row of this run the archive holds, -1 for none; 1 and *wall
  * filled when one is there, else 0. */
-int64_t sp_store_stored_row(const SpStore *s);
-int sp_store_stored_at(const SpStore *s, double *wall);
+int64_t sp_archive_archived_row(const SpArchive *s);
+int sp_archive_archived_at(const SpArchive *s, double *wall);
 
-/* Put what the store holds into a ticket: stored_row, stored_at,
+/* Put what the archive holds into a ticket: archived_row, archived_at,
  * keep_seconds, and `files` (replaced), in the order of the files'
- * names. `where` is the stream's folder in the store, ending in '/':
+ * names. `where` is the stream's folder in the archive, ending in '/':
  * each checkpoint is written as where + its object name. */
-int sp_store_fill(const SpStore *s, SpTicket *t, const char *where,
+int sp_archive_fill(const SpArchive *s, SpTicket *t, const char *where,
                   Report *report);
 
-/* How many files the store's state holds (in the ticket, awaiting, or
+/* How many files the archive's state holds (in the ticket, awaiting, or
  * with checkpoints to delete): what a long run must not let grow. */
-int32_t sp_store_files(const SpStore *s);
+int32_t sp_archive_files(const SpArchive *s);
 
 /* THE READER
  *
  * A reader of a stream by name: where it finds the writer, when it
  * waits, when it starts again. One SpReader per reader holds the state;
- * the host runs the thread, reads the store, makes the connection, and
+ * the host runs the thread, reads the archive, makes the connection, and
  * tells the reader what each of those found. The reader answers with
  * the next step. It does no I/O and no waiting: a step says how long
  * to wait, and the host waits.
@@ -447,7 +448,7 @@ int32_t sp_store_files(const SpStore *s);
  *
  *   the process's own streams   a stream of that name in this process
  *                               is read in place: no connection
- *   the store                   the stream's ticket names the writer
+ *   the archive                 the stream's ticket names the writer
  *
  * What a poll finds, and the step:
  *
@@ -460,7 +461,7 @@ int32_t sp_store_files(const SpStore *s);
  *   no ticket          wait for a writer -- when the folder above the
  *                      name exists. At the first poll of a name with a
  *                      folder ("a/b/c": the folder is "a/b") the host
- *                      is asked to look (SP_DO_LIST): does the store
+ *                      is asked to look (SP_DO_LIST): does the archive
  *                      hold anything under tickets/<folder>/ or
  *                      streams/<folder>/, or has this process a stream
  *                      in the folder? If not, the path is wrong and the
@@ -468,7 +469,7 @@ int32_t sp_store_files(const SpStore *s);
  *                      reader's reason. A wrong last part of a name
  *                      still waits: the folder is there. A reader that
  *                      has waited once is not asked again.
- *   an unreadable store  wait; the reader cannot tell
+ *   an unreadable archive  wait; the reader cannot tell
  *
  * A ticket with another run than the one this reader last connected to:
  * the writer started again, and its row numbers start again at 0. The
@@ -481,7 +482,7 @@ int32_t sp_store_files(const SpStore *s);
  *
  * What a reader says (the lines of a step's report, for the host's
  * log): one line when a wait for a writer starts, one warning when the wait has lasted
- * SP_READER_WARN_SECONDS, an error when the store cannot be read and a
+ * SP_READER_WARN_SECONDS, an error when the archive cannot be read and a
  * line when it can again, an error for each failed connection, and an
  * error when the writer started again.
  */
@@ -492,7 +493,7 @@ typedef struct SpReader SpReader;
 
 typedef enum {
     SP_R_NO_TICKET = 0,       /* "no-ticket" */
-    SP_R_STORE_UNREACHABLE,    /* "store-unreachable": the store cannot be read */
+    SP_R_ARCHIVE_UNREACHABLE, /* "archive-unreachable": it cannot be read */
     SP_R_WAITING,             /* "waiting": a stale ticket */
     SP_R_CONNECTING,          /* "connecting" */
     SP_R_STREAMING,           /* "streaming" */
@@ -502,10 +503,10 @@ typedef enum {
 
 /* What a poll found. */
 typedef enum {
-    SP_FOUND_NONE = 0,        /* the store was read; it has no ticket */
+    SP_FOUND_NONE = 0,        /* the archive was read; it has no ticket */
     SP_FOUND_TICKET,
     SP_FOUND_LOCAL,           /* a stream of this process */
-    SP_FOUND_UNREADABLE       /* the store could not be read */
+    SP_FOUND_UNREADABLE       /* the archive could not be read */
 } SpFound;
 
 typedef enum {
@@ -524,9 +525,9 @@ typedef struct {
 } SpStep;
 
 /* who: the host's own call, as its user wrote it (connect('a/b')).
- * store: where the reader looks, for the messages; NULL for a reader
+ * archive: where the reader looks, for the messages; NULL for a reader
  * with a direct ticket. */
-int sp_reader_new(const char *who, const char *name, const char *store,
+int sp_reader_new(const char *who, const char *name, const char *archive,
                   int direct, SpReader **out, Report *report);
 void sp_reader_free(SpReader *r);
 
@@ -541,7 +542,7 @@ int sp_reader_poll(SpReader *r, int found, const SpTicket *ticket,
                    const char *why, double if_absent, SpStep *step,
                    Report *report);
 
-/* The answer to SP_DO_LIST: 1 when the folder exists (in the store or
+/* The answer to SP_DO_LIST: 1 when the folder exists (in the archive or
  * among this process's streams), 0 when not. A host that could not
  * list polls with SP_FOUND_UNREADABLE instead. */
 int sp_reader_folder_is(SpReader *r, int exists, SpStep *step,
@@ -569,7 +570,7 @@ const char *sp_reader_run(const SpReader *r);
 
 /* THE VIEW
  *
- * One SQL view over a stream: the store's rows up to one row, the
+ * One SQL view over a stream: the archive's rows up to one row, the
  * ring's rows after it. One SpView per view holds the rules' state.
  * The host reads the ticket, fetches and attaches the catalog, runs
  * the SQL and the thread; the view decides what the text names, writes
@@ -585,30 +586,30 @@ const char *sp_reader_run(const SpReader *r);
  *   the ring          the rows after the seam (a view with a ring, of
  *                     the ticket's run)
  *
- * THE SEAM is the row where the view changes from the store to the
+ * THE SEAM is the row where the view changes from the archive to the
  * ring. To the extent that rows are in the ring, the view uses them:
- * the seam is the oldest row boundary the store has (the start of an
- * unfinished file, the end of its finished row groups, the stored row)
+ * the seam is the oldest row boundary the archive has (the start of an
+ * unfinished file, the end of its finished row groups, the archived row)
  * that the ring covers and that is above the ring's oldest quarter.
  * The oldest quarter is the time a running query has before the writer
  * reuses the rows after its seam. When no boundary is there:
  *
- *   SP_SEAM_TIGHT  the ring reaches the stored row: the seam is the
- *                  stored row, and a running query has less than a
+ *   SP_SEAM_TIGHT  the ring reaches the archived row: the seam is the
+ *                  archived row, and a running query has less than a
  *                  quarter of the ring
- *   SP_SEAM_SHORT  the ring is full and begins after the stored row:
- *                  too short for the store's lag. No ring piece.
- *   SP_SEAM_LATE   the ring is not full and begins after the stored row
+ *   SP_SEAM_SHORT  the ring is full and begins after the archived row:
+ *                  too short for the archive's lag. No ring piece.
+ *   SP_SEAM_LATE   the ring is not full and begins after the archived row
  *                  (a reader that connected after the ticket's
  *                  checkpoint). No ring piece; a later ticket ends it.
  *
  * A view with no ring, or of another run than the ring's, or of a
- * writer that is not live, has its seam at the stored row.
+ * writer that is not live, has its seam at the archived row.
  *
  * A LIVE writer's ticket (not stale, with a revision) names the catalog
  * version to read (SP_CATALOG_EXACT) or none (SP_CATALOG_NONE). No
  * ticket, or one that is not live, vouches for none: the view reads the
- * store's current catalog (SP_CATALOG_CURRENT), and is made again at
+ * archive's current catalog (SP_CATALOG_CURRENT), and is made again at
  * every look.
  *
  * THE TEXT changes when what it names changes: the seam, the catalog,
@@ -672,7 +673,7 @@ int sp_view_new(const char *view, const char *stream, const char *memory,
                 const char *empty, SpView **out, Report *report);
 void sp_view_free(SpView *v);
 
-/* Plan the text for a ticket (NULL: the store has none); the report has
+/* Plan the text for a ticket (NULL: the archive has none); the report has
  * the lines the look made. files: for each of the ticket's files, in
  * order, the path of the file its checkpoint belongs to (the checkpoint
  * core's rule); NULL when the ticket has none. ring_run: the run of the
@@ -740,8 +741,8 @@ int sp_view_followed(SpView *v, Report *report);
 
 /* THE CATALOG
  *
- * The list of a stream's finished files: one object in the store,
- * <store>/streams/<name>/catalog.sqlite. It is a SQLite database that
+ * The list of a stream's finished files: one object in the archive,
+ * <archive>/streams/<name>/catalog.sqlite. It is a SQLite database that
  * holds a DuckLake 1.0 catalog with one table, `data`, whose files are
  * the stream's finished parquet files, each by its full path. DuckDB
  * reads it with ATTACH 'ducklake:sqlite:<file>' and opens only the
@@ -751,13 +752,13 @@ int sp_view_followed(SpView *v, Report *report);
  *
  * The host does the reads and writes: it brings the catalog's bytes
  * (none: a new catalog), brings each new file's footer, takes the new
- * bytes, and stores them (on a bucket: only if the stored object is
+ * bytes, and writes them (on a bucket: only if the object there is
  * still the version it read). The files are the source of truth: a pass
  * adds every finished file the catalog does not list.
  *
  * A pass:
- *   sp_catalog_open     from the stored bytes
- *   sp_catalog_lists    for each finished file in the store: listed?
+ *   sp_catalog_open     from the bytes the archive holds
+ *   sp_catalog_lists    for each finished file in the archive: listed?
  *   read the file's last 8 bytes; sp_parquet_footer_length; read the
  *   footer; sp_catalog_add
  *   sp_catalog_bytes    the new catalog, with one snapshot for the pass
@@ -784,8 +785,8 @@ typedef struct SpCatalog SpCatalog;
 int sp_parquet_footer_length(const uint8_t *tail, size_t len, int64_t *out,
                              Report *report);
 
-/* A catalog, in *out, from the bytes the store holds; len 0: a new one.
- * data_path: the stream's folder in the store, ending in '/'.
+/* A catalog, in *out, from the bytes the archive holds; len 0: a new one.
+ * data_path: the stream's folder in the archive, ending in '/'.
  * REPORT_REFUSED for bytes that are not a stream's catalog. */
 int sp_catalog_open(const uint8_t *bytes, size_t len, const char *data_path,
                     SpCatalog **out, Report *report);
@@ -810,7 +811,7 @@ int sp_catalog_add(SpCatalog *c, const char *path, int64_t file_size,
 /* Files added since the last sp_catalog_bytes. */
 int64_t sp_catalog_staged(const SpCatalog *c);
 
-/* The catalog as bytes in *out, for the host to store: sp_free them.
+/* The catalog as bytes in *out, for the host to write: sp_free them.
  * The files added since the last call are in one snapshot, of the time
  * of this call. */
 int sp_catalog_bytes(SpCatalog *c, uint8_t **out, size_t *out_len,

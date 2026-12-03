@@ -116,14 +116,14 @@ func TestAttachedArchivesParquet(t *testing.T) {
 	}
 	defer tel.Close()
 	subDir := t.TempDir()
-	s, err := tel.CreateStream("t/arch", testSchema(),
+	s, err := tel.CreateStream("t/pw", testSchema(),
 		StreamOptions{Memory: &MemoryOptions{Rows: 2000}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := tel.Connect("t/arch", ConnectOptions{
-		Ticket:       &Ticket{Name: "t/arch", Host: "127.0.0.1", Port: tel.FlightPort()},
-		ParquetStore: subDir,
+	a, err := tel.Connect("t/pw", ConnectOptions{
+		Ticket:     &Ticket{Name: "t/pw", Host: "127.0.0.1", Port: tel.FlightPort()},
+		OwnArchive: subDir,
 		Parquet: &ParquetOptions{RowGroupRows: 200,
 			CheckpointSeconds: 0.05},
 	})
@@ -155,7 +155,7 @@ func TestAttachedArchivesParquet(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the attached side produced an ordinary finalized parquet file
-	pqDir := filepath.Join(subDir, "streams", "t", "arch")
+	pqDir := filepath.Join(subDir, "streams", "t", "pw")
 	entries, err := os.ReadDir(pqDir)
 	if err != nil {
 		t.Fatal(err)

@@ -23,8 +23,8 @@ static SpTicket *full_ticket(void) {
     CHECK(t_ticket_set_number(t, SP_T_BEAT_SECONDS, 15, err, sizeof err) == 0);
     CHECK(t_ticket_set_number(t, SP_T_STALE_AFTER, 45, err, sizeof err) == 0);
     CHECK(t_ticket_set_number(t, SP_T_CHECKPOINT_SECONDS, 0.1, err, sizeof err) == 0);
-    CHECK(t_ticket_set_integer(t, SP_T_STORED_ROW, 123456789012345LL, err, sizeof err) == 0);
-    CHECK(t_ticket_set_number(t, SP_T_STORED_AT, 1762979472.123456, err, sizeof err) == 0);
+    CHECK(t_ticket_set_integer(t, SP_T_ARCHIVED_ROW, 123456789012345LL, err, sizeof err) == 0);
+    CHECK(t_ticket_set_number(t, SP_T_ARCHIVED_AT, 1762979472.123456, err, sizeof err) == 0);
     CHECK(t_ticket_set_number(t, SP_T_KEEP_SECONDS, 600, err, sizeof err) == 0);
     CHECK(t_ticket_set_text(t, SP_T_CATALOG_ETAG, "\"abc-1\"", err, sizeof err) == 0);
     CHECK(t_ticket_set_integer(t, SP_T_REVISION, 7, err, sizeof err) == 0);
@@ -83,7 +83,7 @@ int main(void) {
     size_t len;
     char *text = t_ticket_write(t, &len);
     CHECK(text != NULL && strlen(text) == len);
-    CHECK(strstr(text, "\"upload_seconds\": null") != NULL);  /* unknown: null */
+    CHECK(strstr(text, "\"archive_seconds\": null") != NULL);  /* unknown: null */
     CHECK(strstr(text, "\"archive\"") == NULL);             /* not set: absent */
     CHECK(strstr(text, "\"unfinished\": [\"s3://b/streams/x/a.parquet.000003.ckpt\", ") != NULL);
     SpTicket *back = t_ticket_read(text, len, err, sizeof err);
@@ -107,9 +107,9 @@ int main(void) {
     sp_ticket_free(t);
 
     /* an old ticket: few members, one the core does not know, escapes */
-    const char *old = " {\"name\":\"air/dfw\",\"host\":\"10.0.0.5\","
-        "\"port\":8815.0,\"ts\":1.7607456e9,\"extra\":{\"a\":[1,true,null,\"x\"]},"
-        "\"archive\":\"s3:\\/\\/b\\u00e9\\ud83c\\udfaf\"} ";
+    const char *old = " {\"name\":\"air/dfw\","
+        "\"host\":\"h:\\/\\/b\\u00e9\\ud83c\\udfaf\","
+        "\"port\":8815.0,\"ts\":1.7607456e9,\"extra\":{\"a\":[1,true,null,\"x\"]}} ";
     t = t_ticket_read(old, strlen(old), err, sizeof err);
     CHECK(t != NULL);
     if (t) {
@@ -117,12 +117,12 @@ int main(void) {
         double ts;
         CHECK(sp_ticket_integer(t, SP_T_PORT, &port) && port == 8815);
         CHECK(sp_ticket_number(t, SP_T_TS, &ts) && ts == 1760745600.0);
-        CHECK(strcmp(sp_ticket_text(t, SP_T_ARCHIVE),
-                     "s3://b\xc3\xa9\xf0\x9f\x8e\xaf") == 0);
+        CHECK(strcmp(sp_ticket_text(t, SP_T_HOST),
+                     "h://b\xc3\xa9\xf0\x9f\x8e\xaf") == 0);
         CHECK(sp_ticket_text(t, SP_T_RUN) == NULL);
         CHECK(sp_ticket_file_count(t) == 0);
         text = t_ticket_write(t, NULL);
-        CHECK(text && strstr(text, "\"archive\": \"s3://b") != NULL);
+        CHECK(text && strstr(text, "\"host\": \"h://b") != NULL);
         sp_free(text);
     }
     sp_ticket_free(t);
@@ -257,7 +257,7 @@ int main(void) {
         /* the first pending row starts the clock; the answer is from before */
         CHECK(t_writes_commit(w, 510, 1, &begins) == SP_W_NOTHING && begins);
         CHECK(t_writes_commit(w, 520, 2, &begins) == SP_W_NOTHING && !begins);
-        /* a checkpoint: cadence from the first pending row */
+        /* a checkpoint: interval from the first pending row */
         CHECK(t_writes_due(w, 520, 2.9) == SP_W_NOTHING);
         CHECK(t_writes_due(w, 520, 3.0) == SP_W_CHECKPOINT);
         t_writes_plan(w, 0, 500, 520, 3.0, &o);
@@ -265,7 +265,7 @@ int main(void) {
         CHECK(sp_writes_cursor(w) == 500 && sp_writes_planned(w) == 520);
         /* no new rows: nothing to claim, however long */
         CHECK(t_writes_due(w, 520, 9.0) == SP_W_NOTHING);
-        /* new rows: the cadence runs from the last planned write */
+        /* new rows: the interval runs from the last planned write */
         CHECK(t_writes_due(w, 530, 4.9) == SP_W_NOTHING);
         CHECK(t_writes_due(w, 530, 5.0) == SP_W_CHECKPOINT);
         /* the row group by time, from the first pending row (at 1) */
@@ -312,11 +312,11 @@ int main(void) {
         sp_writes_start(w, 6000);                 /* on already: no change */
         CHECK(sp_writes_cursor(w) == 5000);
 
-        /* no cadences: only rows make a write due */
+        /* no intervals: only rows make a write due */
         CHECK(t_writes_set_options(w, 100, NULL, NULL, err, sizeof err) == 0);
         CHECK(t_writes_commit(w, 5050, 100, &begins) == SP_W_NOTHING && begins);
         CHECK(t_writes_due(w, 5050, 1e9) == SP_W_NOTHING);
-        /* new options start the checkpoint cadence again, from the
+        /* new options start the checkpoint interval again, from the
          * first pending row */
         t_writes_set_options(w, 100, NULL, &cs, err, sizeof err);
         CHECK(t_writes_due(w, 5050, 101.9) == SP_W_NOTHING);
@@ -367,44 +367,44 @@ int main(void) {
         sp_writes_free(w);
     }
 
-    /* ---- what the store holds ---- */
+    /* ---- what the archive holds ---- */
     {
         double at;
-        CHECK(t_store_new(-1) == NULL && t_store_new(NAN) == NULL);
-        SpStore *st = t_store_new(600);
+        CHECK(t_archive_new(-1) == NULL && t_archive_new(NAN) == NULL);
+        SpArchive *st = t_archive_new(600);
         SpTicket *k = t_ticket_new();
-        CHECK(sp_store_stored_row(st) == -1 && !sp_store_stored_at(st, &at));
-        CHECK(t_store_fill(st, k, "s3://b/x/", err, sizeof err) == 0);
+        CHECK(sp_archive_archived_row(st) == -1 && !sp_archive_archived_at(st, &at));
+        CHECK(t_archive_fill(st, k, "s3://b/x/", err, sizeof err) == 0);
         char *text = t_ticket_write(k, NULL);
-        CHECK(strstr(text, "\"stored_row\": -1") && strstr(text, "\"stored_at\": null"));
+        CHECK(strstr(text, "\"archived_row\": -1") && strstr(text, "\"archived_at\": null"));
         CHECK(strstr(text, "\"files\": []") && strstr(text, "\"keep_seconds\": 600"));
         sp_free(text);
 
-        /* file b begins at row 1000; two versions written, the first stored */
-        CHECK(t_store_begins(st, "b.parquet", 1000) == 0);
-        CHECK(t_store_covers(st, "b.parquet", 1, "b.parquet.000001.ckpt", 0, 50) == 0);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
-        CHECK(sp_ticket_file_count(k) == 0);       /* written, not yet in the store */
-        CHECK(t_store_stored(st, "b.parquet", 1, "b.parquet.000001.ckpt", 50, 111.5) == 0);
-        CHECK(sp_store_stored_row(st) == 1049);
-        CHECK(sp_store_stored_at(st, &at) && at == 111.5);
-        CHECK(t_store_covers(st, "b.parquet", 2, "b.parquet.000002.ckpt", 64, 80) == 0);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
+        /* file b begins at row 1000; two versions written, the first archived */
+        CHECK(t_archive_begins(st, "b.parquet", 1000) == 0);
+        CHECK(t_archive_covers(st, "b.parquet", 1, "b.parquet.000001.ckpt", 0, 50) == 0);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
+        CHECK(sp_ticket_file_count(k) == 0);       /* written, not yet in the archive */
+        CHECK(t_archive_archived(st, "b.parquet", 1, "b.parquet.000001.ckpt", 50, 111.5) == 0);
+        CHECK(sp_archive_archived_row(st) == 1049);
+        CHECK(sp_archive_archived_at(st, &at) && at == 111.5);
+        CHECK(t_archive_covers(st, "b.parquet", 2, "b.parquet.000002.ckpt", 64, 80) == 0);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
         const char *cp; int64_t fr, fin, rows; int hf, hfin, hr;
         CHECK(sp_ticket_file_count(k) == 1);
         sp_ticket_file(k, 0, &cp, &fr, &hf, &fin, &hfin, &rows, &hr);
         CHECK(strcmp(cp, "w/b.parquet.000001.ckpt") == 0 && hf && fr == 1000);
         CHECK(hfin && fin == 0 && hr && rows == 50);
         /* the second lands: the ticket names it; the first is forgotten */
-        CHECK(t_store_stored(st, "b.parquet", 2, "b.parquet.000002.ckpt", 80, 112.5) == 0);
-        CHECK(sp_store_stored_row(st) == 1079);
-        /* a version that holds no later row does not move the stored row */
-        CHECK(t_store_stored(st, "b.parquet", 2, "b.parquet.000002.ckpt", 80, 999) == 0);
-        CHECK(sp_store_stored_at(st, &at) && at == 112.5);
+        CHECK(t_archive_archived(st, "b.parquet", 2, "b.parquet.000002.ckpt", 80, 112.5) == 0);
+        CHECK(sp_archive_archived_row(st) == 1079);
+        /* a version that holds no later row does not move the archived row */
+        CHECK(t_archive_archived(st, "b.parquet", 2, "b.parquet.000002.ckpt", 80, 999) == 0);
+        CHECK(sp_archive_archived_at(st, &at) && at == 112.5);
         /* file a: found by a start-up sweep, nothing known of it */
-        CHECK(t_store_stored(st, "a.parquet", 7, "a.parquet.000007.ckpt", 0, 113) == 0);
-        CHECK(sp_store_stored_row(st) == 1079);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
+        CHECK(t_archive_archived(st, "a.parquet", 7, "a.parquet.000007.ckpt", 0, 113) == 0);
+        CHECK(sp_archive_archived_row(st) == 1079);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
         CHECK(sp_ticket_file_count(k) == 2);       /* in the order of the names */
         sp_ticket_file(k, 0, &cp, &fr, &hf, &fin, &hfin, &rows, &hr);
         CHECK(strcmp(cp, "w/a.parquet.000007.ckpt") == 0 && !hf && !hfin && !hr);
@@ -412,82 +412,82 @@ int main(void) {
         CHECK(strcmp(cp, "w/b.parquet.000002.ckpt") == 0 && fin == 64 && rows == 80);
 
         /* a is finished and nothing lists finished files: it is gone */
-        CHECK(t_store_finished(st, "a.parquet") == 0);
-        CHECK(sp_store_files(st) == 1);
+        CHECK(t_archive_finished(st, "a.parquet") == 0);
+        CHECK(sp_archive_files(st) == 1);
         /* b is finished and awaits its catalog: it stays in the ticket */
-        CHECK(t_store_awaits(st, "b.parquet") == 0);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
+        CHECK(t_archive_awaits(st, "b.parquet") == 0);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
         CHECK(sp_ticket_file_count(k) == 1);
         /* the ticket names no catalog version until the host gives one */
         CHECK(sp_ticket_text(k, SP_T_CATALOG_ETAG) == NULL);
-        CHECK(sp_store_listed(st, "zzz.parquet") == 0);
-        CHECK(sp_store_listed(st, "b.parquet") == 1);
-        CHECK(t_store_catalog(st, "\"v2\"") == 0);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
+        CHECK(sp_archive_listed(st, "zzz.parquet") == 0);
+        CHECK(sp_archive_listed(st, "b.parquet") == 1);
+        CHECK(t_archive_catalog(st, "\"v2\"") == 0);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
         CHECK(sp_ticket_file_count(k) == 0);
         CHECK(strcmp(sp_ticket_text(k, SP_T_CATALOG_ETAG), "\"v2\"") == 0);
-        CHECK(t_store_catalog(st, NULL) == 0);
-        CHECK(t_store_fill(st, k, "w/", err, sizeof err) == 0);
+        CHECK(t_archive_catalog(st, NULL) == 0);
+        CHECK(t_archive_fill(st, k, "w/", err, sizeof err) == 0);
         CHECK(sp_ticket_text(k, SP_T_CATALOG_ETAG) == NULL);
-        CHECK(t_store_catalog(st, "\"v2\"") == 0);
+        CHECK(t_archive_catalog(st, "\"v2\"") == 0);
         /* the ticket write failed: nothing is superseded; a second
          * catalog pass finds it again */
-        CHECK(t_store_due(st, 1e9, 0) == NULL);
-        CHECK(sp_store_listed(st, "b.parquet") == 1);
-        CHECK(t_store_dropped(st, 50.0) == 1);
-        CHECK(t_store_dropped(st, 60.0) == 0);
-        CHECK(sp_store_listed(st, "b.parquet") == 0);
+        CHECK(t_archive_due(st, 1e9, 0) == NULL);
+        CHECK(sp_archive_listed(st, "b.parquet") == 1);
+        CHECK(t_archive_dropped(st, 50.0) == 1);
+        CHECK(t_archive_dropped(st, 60.0) == 0);
+        CHECK(sp_archive_listed(st, "b.parquet") == 0);
         /* its checkpoints stay keep_seconds, then are due */
-        CHECK(t_store_due(st, 649.9, 0) == NULL);
-        CHECK(strcmp(t_store_due(st, 650.0, 0), "b.parquet") == 0);
-        CHECK(t_store_due(st, 650.0, 1) == NULL);
+        CHECK(t_archive_due(st, 649.9, 0) == NULL);
+        CHECK(strcmp(t_archive_due(st, 650.0, 0), "b.parquet") == 0);
+        CHECK(t_archive_due(st, 650.0, 1) == NULL);
         /* a shorter keep time counts from the same moment */
-        CHECK(t_store_set_keep_seconds(st, -1) == -1);
-        CHECK(t_store_set_keep_seconds(st, 10) == 0 && sp_store_keep_seconds(st) == 10);
-        CHECK(strcmp(t_store_due(st, 60.0, 0), "b.parquet") == 0);
-        CHECK(t_store_set_keep_seconds(st, 600) == 0);
+        CHECK(t_archive_set_keep_seconds(st, -1) == -1);
+        CHECK(t_archive_set_keep_seconds(st, 10) == 0 && sp_archive_keep_seconds(st) == 10);
+        CHECK(strcmp(t_archive_due(st, 60.0, 0), "b.parquet") == 0);
+        CHECK(t_archive_set_keep_seconds(st, 600) == 0);
         /* a delete that failed leaves it due; a delete that worked ends it */
-        CHECK(strcmp(t_store_due(st, 700.0, 0), "b.parquet") == 0);
-        CHECK(t_store_discarded(st, "b.parquet") == 0);
-        CHECK(t_store_due(st, 700.0, 0) == NULL && sp_store_files(st) == 0);
-        /* the stored row outlives its file */
-        CHECK(sp_store_stored_row(st) == 1079);
+        CHECK(strcmp(t_archive_due(st, 700.0, 0), "b.parquet") == 0);
+        CHECK(t_archive_discarded(st, "b.parquet") == 0);
+        CHECK(t_archive_due(st, 700.0, 0) == NULL && sp_archive_files(st) == 0);
+        /* the archived row outlives its file */
+        CHECK(sp_archive_archived_row(st) == 1079);
 
         /* a long run does not grow the state */
         for (int i = 0; i < 5000; i++) {
             char name[40], ck[60];
             snprintf(name, sizeof name, "f%06d.parquet", i);
             snprintf(ck, sizeof ck, "%s.000001.ckpt", name);
-            CHECK(t_store_begins(st, name, 2000 + (int64_t)i * 10) == 0);
-            CHECK(t_store_covers(st, name, 1, ck, 10, 10) == 0);
-            CHECK(t_store_stored(st, name, 1, ck, 10, 200.0 + i) == 0);
+            CHECK(t_archive_begins(st, name, 2000 + (int64_t)i * 10) == 0);
+            CHECK(t_archive_covers(st, name, 1, ck, 10, 10) == 0);
+            CHECK(t_archive_archived(st, name, 1, ck, 10, 200.0 + i) == 0);
             if (i % 2) {
-                CHECK(t_store_finished(st, name) == 0);
+                CHECK(t_archive_finished(st, name) == 0);
             } else {
-                CHECK(t_store_awaits(st, name) == 0);
-                CHECK(sp_store_listed(st, name) == 1);
-                CHECK(t_store_dropped(st, (double)i) == 1);
+                CHECK(t_archive_awaits(st, name) == 0);
+                CHECK(sp_archive_listed(st, name) == 1);
+                CHECK(t_archive_dropped(st, (double)i) == 1);
                 const char *due;
-                while ((due = t_store_due(st, (double)i + 600, 0)) != NULL)
-                    CHECK(t_store_discarded(st, due) == 0);
+                while ((due = t_archive_due(st, (double)i + 600, 0)) != NULL)
+                    CHECK(t_archive_discarded(st, due) == 0);
             }
-            CHECK(sp_store_files(st) <= 1);
+            CHECK(sp_archive_files(st) <= 1);
         }
-        CHECK(sp_store_stored_row(st) == 2000 + 4999 * 10 + 9);
-        CHECK(sp_store_files(st) == 0);
+        CHECK(sp_archive_archived_row(st) == 2000 + 4999 * 10 + 9);
+        CHECK(sp_archive_files(st) == 0);
 
         /* NULL is taken everywhere */
-        CHECK(t_store_begins(NULL, "a", 0) == -1 && t_store_begins(st, NULL, 0) == -1);
-        CHECK(t_store_covers(st, "a", 1, NULL, 0, 0) == -1);
-        CHECK(t_store_stored(st, "a", 1, NULL, 0, 0) == -1);
-        CHECK(t_store_finished(st, "nothing") == 0 && t_store_discarded(st, "nothing") == 0);
-        CHECK(sp_store_listed(NULL, "a") == 0 && t_store_dropped(NULL, 0) == 0);
-        CHECK(t_store_due(NULL, 0, 0) == NULL && t_store_due(st, 0, -1) == NULL);
-        CHECK(t_store_fill(NULL, k, "", err, sizeof err) == -1);
-        CHECK(sp_store_stored_row(NULL) == -1 && sp_store_files(NULL) == 0);
-        sp_store_free(NULL);
+        CHECK(t_archive_begins(NULL, "a", 0) == -1 && t_archive_begins(st, NULL, 0) == -1);
+        CHECK(t_archive_covers(st, "a", 1, NULL, 0, 0) == -1);
+        CHECK(t_archive_archived(st, "a", 1, NULL, 0, 0) == -1);
+        CHECK(t_archive_finished(st, "nothing") == 0 && t_archive_discarded(st, "nothing") == 0);
+        CHECK(sp_archive_listed(NULL, "a") == 0 && t_archive_dropped(NULL, 0) == 0);
+        CHECK(t_archive_due(NULL, 0, 0) == NULL && t_archive_due(st, 0, -1) == NULL);
+        CHECK(t_archive_fill(NULL, k, "", err, sizeof err) == -1);
+        CHECK(sp_archive_archived_row(NULL) == -1 && sp_archive_files(NULL) == 0);
+        sp_archive_free(NULL);
         sp_ticket_free(k);
-        sp_store_free(st);
+        sp_archive_free(st);
     }
 
     /* ---- the reader ---- */
@@ -501,7 +501,7 @@ int main(void) {
         SpReader *r = t_reader_new("connect('a/b/c')", "a/b/c", "/data", 0);
         CHECK(r && strcmp(sp_reader_folder(r), "a/b") == 0);
         CHECK(sp_reader_state(r) == SP_R_NO_TICKET);
-        CHECK(strcmp(sp_reader_state_name(SP_R_STORE_UNREACHABLE), "store-unreachable") == 0);
+        CHECK(strcmp(sp_reader_state_name(SP_R_ARCHIVE_UNREACHABLE), "archive-unreachable") == 0);
         CHECK(sp_reader_state_name(99) == NULL && sp_reader_state_name(-1) == NULL);
 
         /* no ticket at the first poll: look for the folder; none: fail */
@@ -510,7 +510,7 @@ int main(void) {
         CHECK(t_reader_message(r, msg, sizeof msg) == 0);
         t_reader_folder_is(r, 0, 100, &st);
         CHECK(st.action == SP_DO_FAIL && st.state == SP_R_CLOSED);
-        CHECK(strstr(sp_reader_reason(r), "connect('a/b/c'): the folder a/b does not exist in the store /data: ") != NULL);
+        CHECK(strstr(sp_reader_reason(r), "connect('a/b/c'): the folder a/b does not exist in the archive /data: ") != NULL);
         CHECK(strstr(sp_reader_reason(r), "the folder a/b") != NULL);
         sp_reader_free(r);
 
@@ -577,21 +577,21 @@ int main(void) {
         CHECK(t_reader_message(r, msg, sizeof msg) == 0);
         sp_reader_connected(r);
 
-        /* the store cannot be read: one error, then a line when it can */
+        /* the archive cannot be read: one error, then a line when it can */
         t_reader_lost(r, NULL, 600, &st);
         t_reader_poll(r, SP_FOUND_UNREADABLE, NULL, "timed out", T0, 600, 30, &st);
-        CHECK(st.action == SP_DO_WAIT && st.state == SP_R_STORE_UNREACHABLE);
+        CHECK(st.action == SP_DO_WAIT && st.state == SP_R_ARCHIVE_UNREACHABLE);
         CHECK(t_reader_message(r, msg, sizeof msg) == REPORT_ERROR);
-        CHECK(strcmp(msg, "[a/b/c] STORE UNREADABLE: /data: timed out") == 0);
+        CHECK(strcmp(msg, "[a/b/c] ARCHIVE UNREADABLE: /data: timed out") == 0);
         t_reader_poll(r, SP_FOUND_UNREADABLE, NULL, "timed out", T0, 601, 30, &st);
         CHECK(t_reader_message(r, msg, sizeof msg) == 0);
-        CHECK(strcmp(sp_reader_reason(r), "store /data unreadable: timed out") == 0);
+        CHECK(strcmp(sp_reader_reason(r), "archive /data unreadable: timed out") == 0);
         t_reader_poll(r, SP_FOUND_UNREADABLE, NULL, "timed out", T0, 631, 30, &st);
         CHECK(t_reader_message(r, msg, sizeof msg) == REPORT_WARNING);
         t_reader_poll(r, SP_FOUND_TICKET, k, NULL, T0 + 1, 632, 30, &st);
         CHECK(st.action == SP_DO_CONNECT && st.fresh_ring == 0);
         CHECK(t_reader_message(r, msg, sizeof msg) == REPORT_INFO);
-        CHECK(strcmp(msg, "[a/b/c] store readable again: /data") == 0);
+        CHECK(strcmp(msg, "[a/b/c] archive readable again: /data") == 0);
         sp_reader_connected(r);
 
         /* a local stream wins: the ring in hand is dropped; it closes: poll again */
@@ -618,7 +618,7 @@ int main(void) {
         CHECK(sp_reader_state(r) == SP_R_CLOSED);
         sp_reader_free(r);
 
-        /* an unreadable store at the first poll says nothing of the folder */
+        /* an unreadable archive at the first poll says nothing of the folder */
         r = t_reader_new("connect('a/b/c')", "a/b/c", "/data", 0);
         t_reader_poll(r, SP_FOUND_UNREADABLE, NULL, "down", T0, 0, 30, &st);
         CHECK(st.action == SP_DO_WAIT);
@@ -696,7 +696,7 @@ int main(void) {
         t_ticket_set_number(t, SP_T_STALE_AFTER, 45.0, err, sizeof err);
         t_ticket_set_number(t, SP_T_BEAT_SECONDS, 10.0, err, sizeof err);
         t_ticket_set_number(t, SP_T_KEEP_SECONDS, 100.0, err, sizeof err);
-        t_ticket_set_integer(t, SP_T_STORED_ROW, 990, err, sizeof err);
+        t_ticket_set_integer(t, SP_T_ARCHIVED_ROW, 990, err, sizeof err);
         t_ticket_set_text(t, SP_T_CATALOG_ETAG, "e1", err, sizeof err);
         t_ticket_add_file(t, "/d/a.parquet.000003.ckpt", &first, &final, &rows,
                            err, sizeof err);
@@ -709,9 +709,9 @@ int main(void) {
         CHECK(sp_view_seam(NULL, NULL, NULL, NULL) == -1);
         {
             SpTicket *k = t_ticket_new();
-            t_ticket_set_integer(k, SP_T_STORED_ROW, 650, err, sizeof err);
+            t_ticket_set_integer(k, SP_T_ARCHIVED_ROW, 650, err, sizeof err);
             CHECK(sp_view_seam(k, full, &use, &why) == 650 && use && why == SP_SEAM_TIGHT);
-            t_ticket_set_integer(k, SP_T_STORED_ROW, 500, err, sizeof err);
+            t_ticket_set_integer(k, SP_T_ARCHIVED_ROW, 500, err, sizeof err);
             CHECK(sp_view_seam(k, full, &use, &why) == 500 && !use && why == SP_SEAM_SHORT);
             int64_t part[3] = {600, 700, 400};
             CHECK(sp_view_seam(k, part, &use, &why) == 500 && !use && why == SP_SEAM_LATE);
@@ -734,7 +734,7 @@ int main(void) {
                                  "(SELECT * EXCLUDE (_seq, _first) FROM \"__mem\" WHERE _seq > 749 "
                                  "AND CASE WHEN _first > 750 THEN error('sp_x: the ring does not hold "
                                  "row 750; it begins at row ' || _first || '. This query read the rows "
-                                 "up to 749 from the store.") == sql);
+                                 "up to 749 from the archive.") == sql);
         sp_free(sql);
         /* the same view with row ids: each piece gives the two columns */
         sp_view_set_row_ids(v, 1);
@@ -778,7 +778,7 @@ int main(void) {
         /* a newer checkpoint version, the seam where it was: the text
          * keeps the version it names for half the keep time */
         const char *text2 = "{\"run\":\"r1\",\"revision\":4,\"ts\":1003,"
-            "\"stale_after\":45,\"beat_seconds\":10,\"keep_seconds\":100,\"stored_row\":995,"
+            "\"stale_after\":45,\"beat_seconds\":10,\"keep_seconds\":100,\"archived_row\":995,"
             "\"catalog_etag\":\"e1\",\"files\":[{\"checkpoint\":\"/d/a.parquet.000004.ckpt\","
             "\"first_row\":500,\"final_rows\":250,\"rows\":496}]}";
         SpTicket *t2 = t_ticket_read(text2, strlen(text2), err, sizeof err);
@@ -798,12 +798,12 @@ int main(void) {
         CHECK(sql && strstr(sql, "000003.ckpt") && strstr(sql, "file_row_number <= 490"));
         sp_free(sql);
 
-        /* another run in the ring: no ring piece, the seam at stored_row */
+        /* another run in the ring: no ring piece, the seam at archived_row */
         CHECK(t_view_plan(v, t, files, "r0", full, 1003, 104, 30, 600, &p) == 0);
         CHECK(p.build && p.seam == 990 && !p.use_ring);
         CHECK(t_view_plan(v, t, files, NULL, full, 1003, 104, 30, 600, &p) == 0 && !p.use_ring);
 
-        /* a stale ticket: the store's current catalog, built at every look */
+        /* a stale ticket: the archive's current catalog, built at every look */
         CHECK(t_view_plan(v, t, files, "r1", full, 1045, 105, 30, 600, &p) == 0);
         CHECK(p.build && p.catalog == SP_CATALOG_CURRENT && !p.use_ring
               && sp_view_catalog_etag(v) == NULL);
@@ -824,7 +824,7 @@ int main(void) {
         while (t_view_message(v, msg, sizeof msg)) {}
 
         /* the ring too short: said once, and once when it ends */
-        t_ticket_set_integer(t, SP_T_STORED_ROW, 10, err, sizeof err);
+        t_ticket_set_integer(t, SP_T_ARCHIVED_ROW, 10, err, sizeof err);
         int64_t shortw[3] = {200, 599, 400}, good[3] = {0, 20, 400};
         t_view_plan(v, t, files, "r1", shortw, 1001, 108, 30, 600, &p);
         CHECK(!p.use_ring && strstr(sp_view_ring_note(v), "lag of 589 rows")
@@ -1007,12 +1007,12 @@ int main(void) {
         /* a line has its level and the core's two clocks; the core
          * reads the system's clocks when no test has set them */
         sp_test_set_clock(1, 5000.25, 77.5);
-        CHECK(sp_ownership_unread("a/b", "/store", "timeout", &r) == REPORT_OK);
+        CHECK(sp_ownership_unread("a/b", "/archive", "timeout", &r) == REPORT_OK);
         CHECK(r.lines == 1 && r.line[0].level == REPORT_WARNING);
         CHECK(r.line[0].wall == 5000.25 && r.line[0].mono == 77.5);
-        CHECK(strstr(r.line[0].text, "[a/b] ownership: the ticket in /store"));
+        CHECK(strstr(r.line[0].text, "[a/b] ownership: the ticket in /archive"));
         sp_test_set_clock(0, 0, 0);
-        CHECK(sp_ownership_unread("a/b", "/store", "timeout", &r) == REPORT_OK);
+        CHECK(sp_ownership_unread("a/b", "/archive", "timeout", &r) == REPORT_OK);
         CHECK(r.line[0].wall > 1.7e9 && r.line[0].mono > 0);
         sp_test_set_clock(1, t_wall, t_mono);
 

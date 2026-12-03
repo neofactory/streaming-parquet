@@ -1,6 +1,6 @@
 package ring
 
-// direct.go — the per-field store without a cgo call. The core owns the
+// direct.go — the per-field archive without a cgo call. The core owns the
 // storage and the open row; RowBegin (cgo) opens the slot, and the Go
 // host then writes fixed-width values straight into the leaf's buffer
 // at that slot and sets the validity bit itself, exactly as the core's
@@ -38,7 +38,7 @@ const (
 	classFloat
 )
 
-// leafInfo is what a direct store needs about one leaf: its storage
+// leafInfo is what a direct archive needs about one leaf: its storage
 // shape from the schema, and the core's buffer addresses.
 type leafInfo struct {
 	path     string
@@ -116,7 +116,7 @@ func flattenLeaves(fields []arrow.Field, prefix string, out map[string]*leafInfo
 		default:
 			class, size, ok := primShape(f.Type)
 			if !ok {
-				return fmt.Errorf("ring: leaf %q: type %s has no direct store", path, f.Type)
+				return fmt.Errorf("ring: leaf %q: type %s has no direct archive", path, f.Type)
 			}
 			li.kind, li.class, li.itemsize = kindPrim, class, size
 		}
@@ -143,7 +143,7 @@ func (li *leafInfo) markValid(slot int64) {
 }
 
 // storeInt mirrors the core's store_int: the same range refusals, then
-// a little-endian store of itemsize bytes.
+// a little-endian archive of itemsize bytes.
 func (r *Ring) storeInt(li *leafInfo, slot int64, v int64, fromUnsigned bool, uv uint64) error {
 	p := unsafe.Add(li.data, slot*li.itemsize)
 	switch li.class {

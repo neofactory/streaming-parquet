@@ -65,10 +65,10 @@ func TestCatalogRealS3(t *testing.T) {
 		}
 		defer tel.Close()
 		t00 := time.Now()
-		// no spool: the bucket is the first copy, and the catalog's
+		// no local dir: the bucket is the first copy, and the catalog's
 		// conditional upload is what this test is about
-		s, err := tel.CreateStream(name, testSchema(), StreamOptions{Store: "s3://" + bucket,
-			NoSpool: true, Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})
+		s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket,
+			NoLocalDir: true, Memory: &MemoryOptions{Rows: 400}, Parquet: &ParquetOptions{}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestCatalogRealS3(t *testing.T) {
 		t.Logf("close took %.1f s", time.Since(t1).Seconds())
 	}
 	run(0, 2, 2)
-	run(20, 1, 3) // a second writer: the stored catalog gains a file
+	run(20, 1, 3) // a second writer: the archived catalog gains a file
 	names, err := mine.List("")
 	if err != nil {
 		t.Fatal(err)
@@ -99,16 +99,16 @@ func TestCatalogRealS3(t *testing.T) {
 		}
 	}
 	if finished != 3 || !mine.Exists(catalogObject) {
-		t.Fatalf("the store holds %v", names)
+		t.Fatalf("the archive holds %v", names)
 	}
 }
 
-// A spool uploaded to a real bucket: the uploads, the assembly in the
+// A local dir uploaded to a real bucket: the uploads, the assembly in the
 // bucket and the catalog as S3 does them. Runs only when
 // SP_TEST_S3_BUCKET names a bucket; it writes under
-// streams/test/go-spool-check/ there, and the stream's ticket at
-// tickets/test/go-spool-check.json, and deletes every object it wrote.
-func TestSpoolRealS3(t *testing.T) {
+// streams/test/go-local dir-check/ there, and the stream's ticket at
+// tickets/test/go-local dir-check.json, and deletes every object it wrote.
+func TestLocalDirRealS3(t *testing.T) {
 	bucket := os.Getenv("SP_TEST_S3_BUCKET")
 	if bucket == "" {
 		t.Skip("SP_TEST_S3_BUCKET is not set")
@@ -118,7 +118,7 @@ func TestSpoolRealS3(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := pqc.NewS3Sink(s3.NewFromConfig(cfg), bucket, "")
-	const name = "test/go-spool-check"
+	const name = "test/go-local-dir-check"
 	mine := root.Sub("streams/" + name)
 	if left, err := mine.List(""); err != nil || len(left) != 0 {
 		t.Fatalf("streams/%s/ is not empty, or cannot be listed: %v %v", name, left, err)
@@ -148,10 +148,10 @@ func TestSpoolRealS3(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	spool := t.TempDir()
-	s, err := tel.CreateStream(name, testSchema(), StreamOptions{Store: "s3://" + bucket, Spool: spool,
+	localDir := t.TempDir()
+	s, err := tel.CreateStream(name, testSchema(), StreamOptions{Archive: "s3://" + bucket, LocalDir: local dir,
 		Memory:  &MemoryOptions{Rows: 2000},
-		Parquet: &ParquetOptions{CheckpointSeconds: 0.5, UploadSeconds: 1}})
+		Parquet: &ParquetOptions{CheckpointSeconds: 0.5, ArchiveSeconds: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSpoolRealS3(t *testing.T) {
 	}
 	t0 := time.Now()
 	writeRows(t, s, 0, 300)
-	wait("row 299 in the spool", func() bool { return s.DurableRowNumber() == 299 })
+	wait("row 299 in the local dir", func() bool { return s.DurableRowNumber() == 299 })
 	wait("the first version in the bucket", func() bool {
 		names, err := mine.List("")
 		if err != nil {
@@ -201,10 +201,10 @@ func TestSpoolRealS3(t *testing.T) {
 	for _, n := range names {
 		if strings.HasSuffix(n, ".parquet") {
 			finished++
-			local, _ := os.ReadFile(filepath.Join(spool, "streams", filepath.FromSlash(name), n))
+			local, _ := os.ReadFile(filepath.Join(localDir, "streams", filepath.FromSlash(name), n))
 			far, err := mine.Get(n, 0, -1)
 			if err != nil || len(local) == 0 || !bytes.Equal(local, far) {
-				t.Fatalf("%s: %d bytes in the spool, %d in the bucket (%v)", n, len(local), len(far), err)
+				t.Fatalf("%s: %d bytes in the localDir, %d in the bucket (%v)", n, len(local), len(far), err)
 			}
 		}
 	}

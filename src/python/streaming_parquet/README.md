@@ -14,7 +14,7 @@ working name telemetry_v2 and renamed on 2026-08-22.
 ## The model: objects and checkpoint versions, in two places
 
 Data lives in two kinds of artifact, in one format, wherever they are
-stored:
+archived:
 
 - **Objects**: immutable pieces of the parquet file, whole row groups,
   each written once and never changed. A file while it is written is a
@@ -29,7 +29,7 @@ stored:
   and its footer. Each checkpoint is a new version.
 
 A checkpoint costs what its new rows cost, not what the file holds: it
-stores one object with those rows and the checkpoint version.
+archives one object with those rows and the checkpoint version.
 
 ```
   checkpoint version layout
@@ -49,8 +49,8 @@ describes the whole. It is ordinary parquet: objects + data region,
 concatenated, is the file. Relative names make the set relocatable.
 
 **Two copies, one format.** The same bytes are written to local disk
-(the spool: fsync, tight cadence, never waits on the network) and to
-the store (S3, uploaded at whatever cadence the link allows). Local
+(the local_dir: fsync, tight interval, never waits on the network) and to
+the archive (S3, uploaded at whatever interval the link allows). Local
 disk is WAN-outage buffering and machine-local tooling, not a separate
 tier or mode.
 
@@ -65,7 +65,7 @@ tier or mode.
              |  frozen spans -> objects + checkpoint versions
              v
   DURABLE +======================+    +==========================+
-          | spool (local disk)   |    | the store (S3)           |
+          | local dir (local disk)   |    | the archive (S3)           |
           | object files         |    | objects                  |
           | checkpoint versions  |    | checkpoint versions      |
           +======================+    | ticket, catalog          |
@@ -81,20 +81,20 @@ tier or mode.
   immutable -- no append, no truncate -- so no ragged states exist on
   S3 and no truncation machinery is needed anywhere.
 - Ordering, every layer: data durable first, claim second. An object
-  is stored before any checkpoint version that names it; a version is
-  stored whole before the ticket names it.
+  is archived before any checkpoint version that names it; a version is
+  archived whole before the ticket names it.
 - A checkpoint version never changes once written: a reader that opened
   one reads one consistent file. A version superseded for 10 minutes
   (by the next version, or by the ticket dropping a finished file) is
   deleted in the step that uploads a later one, and an object with the
   last kept version that names it; nothing runs on a timer.
 - Crash loss: zero committed rows past the last checkpoint. The
-  checkpoint cadence is the loss window -- seconds -- independent of
+  checkpoint interval is the loss window -- seconds -- independent of
   row-group and chunk sizes.
-- A view changes from the store to memory at a row the store has and
+- A view changes from the archive to memory at a row the archive has and
   the ring still holds (see "The views"). Three quarters of the ring
   must hold the unfinished row group and the rows written during the
-  store's lag. The default ring, two row groups, does that below about
+  archive's lag. The default ring, two row groups, does that below about
   3,000 rows per second; a view whose ring is too short says so
   (`ring_note`) and names the `MemoryOptions(rows=...)` to set.
 
@@ -105,7 +105,7 @@ One margin for each hazard:
 | What it guards | Margin | Where |
 |---|---|---|
 | A reader and the ring | A quarter of the ring | `SP_VIEW_RING_MARGIN_SHARE` (src/core/sp.h) |
-| A reader and the store | 10 minutes: the store keeps an object that long after the list stops naming it, and a view looks again every 5 | `parquet_checkpoint.SUPERSEDED_KEEP_S`, `SP_VIEW_REPOINT_SHARE` (src/core/sp.h) |
+| A reader and the archive | 10 minutes: the archive keeps an object that long after the list stops naming it, and a view looks again every 5 | `parquet_checkpoint.SUPERSEDED_KEEP_S`, `SP_VIEW_REPOINT_SHARE` (src/core/sp.h) |
 | A dead writer | Three beats, at least 30 seconds | `pqc_dead_after` in the C core (`parquet_checkpoint.dead_after`, Go `pqc.DeadAfter`) |
 
 A beat is the longest time between two writes of the writer's ticket
@@ -188,14 +188,14 @@ each time: O(n^2)); assemble once.
   floor rises; pre-gap reads are stale). BUILT, both languages.
 - The checkpoint header carries one number: the highest seq it covers
   (the watermark W).
-- Parquet stores no seq column. Each file records sp_base_seq (the
+- Parquet archives no seq column. Each file records sp_base_seq (the
   stream seq of its first row) in its KV metadata; a row's seq =
   base + file_row_number, virtualized. BUILT, both languages.
 - Each file also records sp_run, the run (the writer's start time,
   UTC to the microsecond) that wrote it; row numbers restart each run.
-- The seam in duckdb_all is a row boundary the store has, above the
+- The seam in duckdb_all is a row boundary the archive has, above the
   ring's oldest quarter: the start of an unfinished file, the end of
-  its finished row groups, or the ticket's stored_row. Files up to it,
+  its finished row groups, or the ticket's archived_row. Files up to it,
   memory after it, the same run only.
 - write_table implies a checkpoint (the cheapest moment). A timed
   checkpoint(tail) covers the rows between writes. checkpoint_seconds
@@ -212,14 +212,14 @@ each time: O(n^2)); assemble once.
 ## The views (connect -> SQL over everything)
 
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    a = streaming_parquet.connect("probe/voltages", store=STORE)
+    a = streaming_parquet.connect("probe/voltages", archive=ARCHIVE)
     view = a.duckdb_all(con)                 # register once
     con.sql(f"SELECT ... FROM {view.name}")  # every query sees one state
 
 `duckdb_all(con)` is one DuckDB view over three pieces: the finished
 files of the catalog version the ticket names (downloaded with boto3 at
 exactly that ETag and attached from a local copy; DuckDB reads the
-files' byte ranges from the store), the unfinished files the ticket
+files' byte ranges from the archive), the unfinished files the ticket
 lists, each up to the seam (read through the parquet_checkpoint
 extension, so the connection is opened with
 `allow_unsigned_extensions`), and memory: the ring's rows after the
@@ -250,23 +250,23 @@ the stream opens only the files that can hold it, as without row ids.
 
 **How long a view lives.** Until `view.close()`, or the end of the
 process. Closing the stream or the reader it was made from does not
-close it: the view goes on answering from what is there (the store's
+close it: the view goes on answering from what is there (the archive's
 files; for `duckdb_live`, the rows the ring held), and with no live
-writer it looks at the store every 15 seconds. The rules of the view
+writer it looks at the archive every 15 seconds. The rules of the view
 (the seam, the versions its text names, the text, when it looks again)
 are in the stream core (`src/core/sp.h`, THE VIEW).
 
 **The seam.** To the extent that rows are in the ring, the view uses
-them. The seam is the oldest row boundary the store has that is above
+them. The seam is the oldest row boundary the archive has that is above
 the ring's oldest quarter; the boundaries are the start of each
 unfinished file, the end of its finished row groups, and the ticket's
-`stored_row`. A view uses the newest three quarters of the ring. The
+`archived_row`. A view uses the newest three quarters of the ring. The
 oldest quarter is the time a running query has: a query keeps the seam
 it began with, and the row after that seam must still be in the ring
 when the query's scan gets there. A query that arrives too late fails
 and says so; it never answers with rows missing. With the default ring
 of two row groups the ring always holds the unfinished row group, so
-the view reads finished row groups from the store, each once, and never
+the view reads finished row groups from the archive, each once, and never
 the rows a checkpoint adds. This is the same for a remote reader, whose
 ring is fed over Flight, and for the process that writes the stream.
 
@@ -275,10 +275,10 @@ checkpoint versions and the seam, so a query never mixes two states.
 One background thread per view replaces the text when it must change:
 the seam moved (about once for each row group), the catalog changed, or
 a checkpoint version it names has been replaced for half the time the
-store keeps one. A view with no ring follows every ticket. The thread
+archive keeps one. A view with no ring follows every ticket. The thread
 learns of a ticket at once on a live reader, which sees the revision on
 its connection, and on the ticket's own schedule (its write time plus
-its beat) on a reader without one. A catalog version the store no
+its beat) on a reader without one. A catalog version the archive no
 longer holds means a newer ticket: the view reads it again. Every
 checkpoint version, a live file's and a finished file's, stays 10
 minutes after it is superseded (by the next version, or by the ticket
@@ -287,21 +287,21 @@ a later one deletes it, nothing on a timer. So a view never names a
 deleted one. Memory is read a chunk at a time, zero copy, pinning only
 the chunk in hand, so a query holds nothing of the ring between chunks
 however long it runs, and the writer never waits. Without a live writer
-(no ticket, or a stale one) the views read the store's current catalog.
+(no ticket, or a stale one) the views read the archive's current catalog.
 
-The archive is `<store>/streams/<name>` under the store the reader
-connected through; a direct-ticket connect passes `store=`. A Stream
+The archive is `<archive>/streams/<name>` under the archive the reader
+connected through; a direct-ticket connect passes `archive=`. A Stream
 reads through the same face as an Attached, so the writer has its own
 views with the same calls, following its ticket in memory.
 
-## Layout (the store)
+## Layout (the archive)
 
-A store is a whole bucket or a whole directory, and everything in it is
+An archive is a whole bucket or a whole directory, and everything in it is
 one of two kinds, each under its own top-level directory, with the
 stream's name as the path inside:
 
 ```
-<store>/
+<archive>/
   tickets/<name>.json                 the stream's ticket, while it is published
   streams/<name>/<stamp>[-<label>].parquet          finished files
   streams/<name>/<stamp>[-<label>].parquet.<v>.ckpt checkpoint versions (each kept 10 minutes once superseded)
@@ -314,29 +314,29 @@ A name may carry a hierarchy (`plant/line-1/probe/voltages`),
 so a site's streams group under one prefix and access rules fall on
 whole subtrees: tickets readable by every reader, streams by site.
 The same shape holds under a bucket and under a directory, so the
-spool holds the same names as the bucket and a reader derives every
-location from the store it connected through. A prefix inside a
+local dir holds the same names as the bucket and a reader derives every
+location from the archive it connected through. A prefix inside a
 bucket is refused: one shape per deployment. A stream URI is its
-archive directory, `<store>/streams/<name>`, and `connect()` accepts
+archive directory, `<archive>/streams/<name>`, and `connect()` accepts
 it in place of a name.
 
-## Discovery (the store)
+## Discovery (the archive)
 
-A stream's ticket is one JSON object at `<store>/tickets/<name>.json`:
+A stream's ticket is one JSON object at `<archive>/tickets/<name>.json`:
 who writes the stream (`name`, `host`, `port`, `run`), how often the
-store's data changes (`checkpoint_seconds`, `upload_seconds`,
+archive's data changes (`checkpoint_seconds`, `archive_seconds`,
 `beat_seconds`) and when to call the writer dead (`stale_after`: three
 beats, and never under 30 seconds), what
-the store holds of this run (`stored_row`, `stored_at`), the files still
+the archive holds of this run (`archived_row`, `archived_at`), the files still
 unfinished (`unfinished`: each the real path of its newest checkpoint
 version; `files`: the same with each file's `first_row` on the stream's
 row numbers, the rows of its finished row groups `final_rows`, and its
 `rows`, so a view can place its seam with no download), how long the
-store keeps a checkpoint version after a newer one (`keep_seconds`),
+archive keeps a checkpoint version after a newer one (`keep_seconds`),
 the published catalog's `catalog_etag`, a `revision` counting this
 run's ticket writes, and the write time `ts`. The Go host's ticket
 says who writes the stream, when it was written and its `stale_after`,
-and none of the store's facts.
+and none of the archive's facts.
 
 The writer writes it right after each upload and each catalog upload,
 and at least once a beat; it deletes it on clean close. When a file
@@ -351,27 +351,27 @@ than `stale_after` = dead publisher, and `reason` says which it was.
 There is no broker: discovery is the same kind of thing as the archive,
 objects at a location.
 
-The store is named on every call (`store=`), or by the
-`STREAMING_PARQUET_STORE` environment variable; reads with neither fall
+The archive is named on every call (`archive=`), or by the
+`STREAMING_PARQUET_ARCHIVE` environment variable; reads with neither fall
 back to the public demo bucket (`s3://streaming-parquet`). Writers
-never fall back to the public bucket: `create_stream` with no store
+never fall back to the public bucket: `create_stream` with no archive
 disables the ticket, loudly, and the stream is local + direct-ticket
-only. Credentials are not the store's business: the standard AWS
+only. Credentials are not the archive's business: the standard AWS
 chain applies; the public bucket needs none.
 
 ## Who reads what
 
 | reader | needs | sees |
 |---|---|---|
-| `connect()` + `duckdb_all` on the publisher's network | the store + Flight | the catalog, the unfinished files, memory: every row, the live edge in its own ring |
-| `connect()` + `duckdb_archive` anywhere | the store, read-only credentials | every row the store holds, current within a beat |
-| plain DuckDB | the store | finished files, through `ATTACH 'ducklake:sqlite:<store>/streams/<name>/catalog.sqlite'` |
+| `connect()` + `duckdb_all` on the publisher's network | the archive + Flight | the catalog, the unfinished files, memory: every row, the live edge in its own ring |
+| `connect()` + `duckdb_archive` anywhere | the archive, read-only credentials | every row the archive holds, current within a beat |
+| plain DuckDB | the archive | finished files, through `ATTACH 'ducklake:sqlite:<archive>/streams/<name>/catalog.sqlite'` |
 | `live_table()` on the writer's machine | local disk | everything up to the local checkpoint |
-| any parquet tool | the store | finished files |
+| any parquet tool | the archive | finished files |
 
 The views read only what the ticket names: a catalog version, a
 checkpoint version, and a seam at a row number the ticket gives. No
-reader lists the store.
+reader lists the archive.
 
 ## The catalog
 
@@ -383,7 +383,7 @@ writes it: the writer needs no DuckDB. A pass (on a thread of the
 stream's own, never the worker pool; streams' passes run at the same
 time) reads the footer of each finished file the catalog lacks and
 uploads the whole catalog conditioned on the ETag it last saw. Every
-pass reconciles against the files in the store, so a crash, a leftover
+pass reconciles against the files in the archive, so a crash, a leftover
 or files from before the catalog all come out the same way. A long pass
 reports its progress; a stream's close stops it between two files.
 Dated copies, `catalog.<YYYYMMDD-HHMMSS>.sqlite`, are made at
@@ -427,20 +427,20 @@ Go: `ParquetOptions.Dictionary`, `Compression`.
 ## Ownership
 
 One writer per stream. `create_stream` takes an exclusive lock on
-`<spool or directory>/streams/<name>/writer.lock` (a second process on
+`<local dir or directory>/streams/<name>/writer.lock` (a second process on
 the same machine is refused, naming the holder) and checks the ticket's
 host (a fresh ticket from another machine is refused; a stale one is
 taken over). The owner finishes every leftover checkpoint at start,
 whatever its age.
 
-## Storage: the store and the spool (Python)
+## Storage: the archive and the local dir (Python)
 
-A stream is created with a store, a whole bucket (`s3://name`, no
+A stream is created with an archive, a whole bucket (`s3://name`, no
 prefix) or a whole directory, whose contents are the layout. A bucket
-store is written through the spool, the local write-behind copy at
-`/var/tmp/streaming-parquet/<user>/` unless `spool=` says where, or
-`spool=None` for the bucket as the only copy; a directory store is
-written straight into. The Go host has the same spool and the same
+archive is written through the local_dir, the local write-behind copy at
+`/var/tmp/streaming-parquet/<user>/` unless `local_dir=` says where, or
+`local_dir=None` for the bucket as the only copy; a directory archive is
+written straight into. The Go host has the same local dir and the same
 upload: the upload's rules are the C core's (`src/core/pqc.h`, THE
 UPLOAD), and each host does what the core asks. Severity follows the shape: the first copy failing
 means rows are durable nowhere but the ring, and `archive_state()`
@@ -451,10 +451,10 @@ error, the files pending). Both return named objects. A daemon reads
 both each loop and decides what to call them; the library logs each
 transition once, the archive at ERROR, the upload at WARNING.
 
-With a bucket store the writer never waits for the network: chunks and
-the checkpoint land in the spool at the stream's own cadence, and an
+With a bucket archive the writer never waits for the network: chunks and
+the checkpoint land in the local dir at the stream's own interval, and an
 Uploader per file copies them to the bucket on an upload task of the
-worker pool, one pass every `upload_seconds`, submitted by `commit()`'s
+worker pool, one pass every `archive_seconds`, submitted by `commit()`'s
 publish step while any file is live or pending and by the stream's
 heartbeat thread when nothing is being committed, so a session that
 ended during an outage finishes as soon as the link is back.
@@ -493,30 +493,30 @@ one of the reader verbs, and it all just works.
 ```
 log_to_file(path)              # the library's log lines to a file as well
 $STREAMING_PARQUET_DIAG_LOG    # the same, at import, with the path it names
-STORE = "s3://my-bucket"    # a whole bucket, or a whole directory; no prefix
-create_stream(name, schema, store=STORE, spool=DEFAULT_SPOOL, memory=MemoryOptions(...), parquet=ParquetOptions(...), publish=True)
-    # name: the stream's whole path under the store (files at streams/<name>/,
+ARCHIVE = "s3://my-bucket"    # a whole bucket, or a whole directory; no prefix
+create_stream(name, schema, archive=ARCHIVE, local_dir=DEFAULT_LOCK_DIR, memory=MemoryOptions(...), parquet=ParquetOptions(...), publish=True)
+    # name: the stream's whole path under the archive (files at streams/<name>/,
     #       ticket at tickets/<name>.json)
-    # spool: the local write-behind copy a bucket store writes through;
+    # local_dir: the local write-behind copy a bucket archive writes through;
     #        default /var/tmp/streaming-parquet/<user>/, None for none
     # MemoryOptions(rows, segment_bytes): the rows kept in memory
-    # ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, upload_seconds,
+    # ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, archive_seconds,
     #         catalog_copy_seconds, compression): tuning; None = no files
     #         until a start_parquet
     # publish: False = an internal stream: no ticket, not served to other
     #         processes; this process reads it with connect(name)
 create_playback_stream(name, parquet_path, timestamp_column, latency_s, memory)
-connect(name | ticket, store=STORE, memory=MemoryOptions(...), columns,
-        parquet_store=..., parquet=ParquetOptions(...))
-    # parquet_store: a store of the reader's own; the rows it receives
-    #         are written to <parquet_store>/streams/<name>/ as a
+connect(name | ticket, archive=ARCHIVE, memory=MemoryOptions(...), columns,
+        own_archive=..., parquet=ParquetOptions(...))
+    # own_archive: an archive of the reader's own; the rows it receives
+    #         are written to <own_archive>/streams/<name>/ as a
     #         stream's are, with the writer's run and row numbers. No
-    #         ticket, no catalog, no spool. Not the store the stream is in.
+    #         ticket, no catalog, no local dir. Not the archive the stream is in.
     # parquet: files from the first row received; None = none until
     #         a.start_parquet(label, options)
     # the reader then has start_parquet, stop_parquet, cut,
     #         archive_state and get_durable_row_number, as a stream has
-list_streams(store=STORE)
+list_streams(archive=ARCHIVE)
 cut(label) / start_parquet(label, options) / stop_parquet()   # the local streams
 streams ; close()
 
@@ -532,7 +532,7 @@ reading (a stream we write and one we connect to, alike):
                   cursor(since=None, columns=None) -> Cursor
                       for row in cursor ; cursor.arrow_table() ; cursor.lost
                   arrow_table(columns=None, rows=None, since=None) -> pyarrow.Table
-                  duckdb_live(con) duckdb_archive(con, store=) duckdb_all(con, store=) -> View
+                  duckdb_live(con) duckdb_archive(con, archive=) duckdb_all(con, archive=) -> View
                   (each takes row_ids=True: sp_run_start_time, sp_run_row_number)
                       the archive views follow the ticket; con opened with
                       allow_unsigned_extensions (the parquet_checkpoint extension)
@@ -540,7 +540,7 @@ reading (a stream we write and one we connect to, alike):
                   .name .schema .state .reason is_connected() close()
 
 results: ArchiveState(failing, error, lost_rows, location, file, catalog_error)
-         UploadState(failing, error, pending)   MemoryState(rows, rows_unarchived, capacity)
+         UploadState(failing, error, pending)   MemoryState(rows, rows_only_in_memory, capacity)
          View(name, close())
 errors:  StaleReadError, PinStalledError
 ```
@@ -554,9 +554,9 @@ it works, not what it offers.
 import pyarrow as pa
 import streaming_parquet as sp
 
-s = sp.create_stream(name, pa.schema([...]), store="s3://my-bucket",
+s = sp.create_stream(name, pa.schema([...]), archive="s3://my-bucket",
                      memory=sp.MemoryOptions(rows=200_000),
-                     parquet=sp.ParquetOptions(checkpoint_seconds=15, upload_seconds=15))
+                     parquet=sp.ParquetOptions(checkpoint_seconds=15, archive_seconds=15))
 row = s.get_mutable_row()            # the ring vocabulary
 row.servo.pos = 100                  # struct leaves; strings; lists
 s.commit()                           # visible at once; the pool does the rest
@@ -565,7 +565,7 @@ s.cut(label="O0019")                 # end the file; the next carries the label 
                                      # is named by its first row's commit time
 s.start_parquet("O0019"); s.stop_parquet()   # parquet on and off, stream live
 
-a = sp.connect(name, store=...)      # local: the publisher's ring, zero
+a = sp.connect(name, archive=...)      # local: the publisher's ring, zero
                                      # copies. Remote: a ring fed by Flight.
 a.newest_row().tv                    # one row, attribute per column
 for row in a.cursor(): ...           # the rows this reader has not seen
@@ -591,26 +591,26 @@ three `duckdb_*` views), the sequence calls and `ring` on a reader, the
 `archive` field in the ticket.
 
 **Published or internal.** A published stream (the default) has a
-ticket in the store, so other processes find it, and the Flight server
+ticket in the archive, so other processes find it, and the Flight server
 serves it, so they read it. An internal stream (`publish=False`) has
 neither: only code in its own process reads it, with `connect(name)` or
 the `Stream` object. It can still write parquet, and its own views read
 those files. `publish()` and `unpublish()` change a running stream; a
 reader connected at an `unpublish()` sees what it sees when a writer
 closes. In `connect(name)` a stream this process writes is found first,
-so a local name wins over the same name in the store.
+so a local name wins over the same name in the archive.
 
 **Where a reader looks, and when it waits.** `connect(name)` returns at
 once, and the reader looks for its writer once a second until it has
-one: first among this process's own streams, then in the store. So a
+one: first among this process's own streams, then in the archive. So a
 reader may start before its writer, and it finds a stream this process
 creates later. It waits for a name only when the folder above the name
-exists: `connect("plant/line-1/press")` waits when the store holds anything
+exists: `connect("plant/line-1/press")` waits when the archive holds anything
 under `plant/line-1` (a ticket or a file) or this process has a stream
 there, and a name with no folder always waits. A name in a folder that
 does not exist is a wrong path, and `connect` raises `ValueError` at
 once; the error names the folder. A folder is made the first time a
-writer of a stream under it runs, so in a new store the writer starts
+writer of a stream under it runs, so in a new archive the writer starts
 before its readers. A reader that waits says so: one log line when the wait starts,
 one warning when it has waited 30 seconds, and `reason` gives the
 reason at any time. When the writer starts again (a new run in the
@@ -673,27 +673,27 @@ extension writes no log lines: its faults are DuckDB errors.
 ## Go host (go/streaming)
 
 The Go host binds the same C cores as this module, so the ticket,
-the ownership check, the write plan, the store state, a reader's rules
+the ownership check, the write plan, the archive state, a reader's rules
 and the catalog are the same code. What it does not have yet is in the
 repository README ("Not yet the same").
 
-It works with this module: the same tickets in the store, the same
+It works with this module: the same tickets in the archive, the same
 Flight requests, the same files. There is no server role, only the two
 calls, as here.
 
 ```go
 s, _ := streaming.CreateStream("press/fieldbus", schema,
         streaming.StreamOptions{
-            Store: "/data/streams",
+            Archive: "/data/streams",
             Parquet: &streaming.ParquetOptions{
                 CheckpointSeconds: 2}})   // nil = no files until a StartParquet
-// The files go to the store, at <store>/streams/<name>/. A store is a
+// The files go to the archive, at <archive>/streams/<name>/. An archive is a
 // directory or a whole bucket ("s3://my-bucket", on the standard AWS
-// credential chain). A bucket is written through a spool on the local
-// disk (StreamOptions.Spool, default /var/tmp/streaming-parquet/<user>;
-// NoSpool: the bucket is the first copy) and uploaded every
-// ParquetOptions.UploadSeconds; s.UploadState() says how that goes. A
-// stream with no store writes its files to the spool alone.
+// credential chain). A bucket is written through a local dir on the local
+// disk (StreamOptions.LocalDir, default /var/tmp/streaming-parquet/<user>;
+// NoLocalDir: the bucket is the first copy) and uploaded every
+// ParquetOptions.ArchiveSeconds; s.UploadState() says how that goes. A
+// stream with no archive writes its files to the local dir alone.
 // Memory holds two row groups: MemoryOptions.Rows and
 // ParquetOptions.RowGroupRows default to 245,760 and DuckDB's 122,880;
 // give one and the other follows; memory under two row groups is refused.
@@ -716,14 +716,14 @@ s.Commit()                      // readers see the rows at once; the
 // or reads; s.Publish() and s.Unpublish() change it later.
 
 a, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
-        Store: "/data/streams",
+        Archive: "/data/streams",
         Parquet: &streaming.ParquetOptions{},
-        ParquetStore: "/data/copies"})   // a reader's files: a store of its own
+        OwnArchive: "/data/copies"})   // a reader's files: an archive of its own
 a.WaitConnected(5 * time.Second)      // the columns are known from here
 newest, ok := a.NewestRow()           // newest.F64(column)
 cursor := a.Cursor()                  // cursor.Next(): the rows not yet seen
 table, _ := a.ArrowTable()            // every row in memory, no copy; Release it
-a.StartParquet("cal-run", nil)        // a reader with a ParquetStore writes files too
+a.StartParquet("cal-run", nil)        // a reader with a OwnArchive writes files too
 
 streaming.Close()                     // every stream and reader of the process
 ```
@@ -732,7 +732,7 @@ streaming.Close()                     // every stream and reader of the process
 are set before the first stream or reader.
 
 It is built on the other two Go packages, `ring` and `pqc` (pqarrow
-encodes). Stores: a directory, file:// and s3://bucket[/prefix], the same
+encodes). Archives: a directory, file:// and s3://bucket[/prefix], the same
 ticket objects the Python module writes (tickets_s3.go, on the
 standard AWS credential chain). Cross-language gate:
 `run_go_streaming_compat.py` (hermetic file root) — Go publisher ->
@@ -756,7 +756,7 @@ back exactly by pyarrow.
 
 ## State
 
-- Library main carries the store and spool, ownership, the ticket with
+- Library main carries the archive and local_dir, ownership, the ticket with
   its revision, the DuckLake catalog with dated copies, versioned
   checkpoints with the 10-minute rule, the parquet_checkpoint DuckDB
   extension (built for DuckDB 2.0.0) and its loader, and the archive

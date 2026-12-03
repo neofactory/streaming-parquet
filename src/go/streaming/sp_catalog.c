@@ -1,7 +1,7 @@
 /* sp_catalog.c -- the stream core's catalog: the list of a stream's
  * finished files, as a DuckLake 1.0 catalog in a SQLite database. See
  * sp.h, THE CATALOG. No disk and no network: the host brings the
- * catalog's bytes and each file's footer, and stores the bytes it gets
+ * catalog's bytes and each file's footer, and writes the bytes it gets
  * back. SQLite works in memory alone (temp_store is memory too), so it
  * opens no file. */
 

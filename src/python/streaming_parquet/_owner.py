@@ -21,8 +21,8 @@ A writer that passes both owns the stream: every leftover checkpoint
 under it is its own previous run's, and its start sweep finishes them
 all, whatever their age.
 
-The lock lives on local disk: in a directory store's own directory, else
-in the spool (the default spool when the stream has none).
+The lock lives on local disk: in a directory archive's own directory, else
+in the local dir (the default local dir when the stream has none).
 """
 
 import fcntl
@@ -46,11 +46,11 @@ class Ownership:
             self._fd = None
 
 
-def claim(name, lock_dir, store, host, port, run, who=None):
+def claim(name, lock_dir, archive, host, port, run, who=None):
     """Own the stream `name`, or raise naming who does.
 
     lock_dir: the local directory the lock file lives under.
-    store:    the stream's store, for the ticket check; None = no ticket.
+    archive:    the stream's archive, for the ticket check; None = no ticket.
     host, port, run: this writer's identity, written into the lock file.
     """
     who = who or f"create_stream({name!r})"
@@ -66,18 +66,18 @@ def claim(name, lock_dir, store, host, port, run, who=None):
     os.ftruncate(fd, 0)
     os.pwrite(fd, _core.lock_record(os.getpid(), host, port, run), 0)
     owned = Ownership(path, fd)
-    if store is None:
+    if archive is None:
         return owned
 
     try:
-        ticket = _tickets.get_ticket(store, name)
+        ticket = _tickets.get_ticket(archive, name)
     except Exception as e:
-        # The ticket check needs the store; an unreachable bucket at start
+        # The ticket check needs the archive; an unreachable bucket at start
         # delays the upload and never the stream. This server's lock still
         # holds; the other-server check runs again at the next start.
-        _diag.warning(_core.ownership_unread(name, store, e))
+        _diag.warning(_core.ownership_unread(name, archive, e))
         return owned
-    decision, message = _core.ownership(who, name, store, ticket, host,
+    decision, message = _core.ownership(who, name, archive, ticket, host,
                                         _tickets.stale_after({}))
     if decision == _core.REFUSED:
         owned.release()

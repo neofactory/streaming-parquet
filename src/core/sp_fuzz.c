@@ -17,19 +17,19 @@ static uint32_t rnd(void) {
 static const char *SEEDS[] = {
     ("{\"name\": \"plant/line-1/press\", \"host\": \"10.0.0.5\", \"port\": 8815, "
     "\"run\": \"2026-11-12T20:31:12.123456Z\", \"beat_seconds\": 15, "
-    "\"stale_after\": 45, \"checkpoint_seconds\": 0.1, \"upload_seconds\": null, "
-    "\"stored_row\": 12345, \"stored_at\": 1762979472.123456, "
+    "\"stale_after\": 45, \"checkpoint_seconds\": 0.1, \"archive_seconds\": null, "
+    "\"archived_row\": 12345, \"archived_at\": 1762979472.123456, "
     "\"unfinished\": [\"s3://b/streams/x/a.parquet.000003.ckpt\"], "
     "\"files\": [{\"checkpoint\": \"s3://b/streams/x/a.parquet.000003.ckpt\", "
     "\"first_row\": 1000, \"final_rows\": 800, \"rows\": null}], "
     "\"keep_seconds\": 600, \"catalog_etag\": \"\\\"abc-1\\\"\", \"revision\": 7, "
     "\"ts\": 1762979473.5}"),
     ("{\"name\":\"air/dfw\",\"host\":\"h\",\"port\":1,\"ts\":1.5e9,"
-     "\"x\":{\"a\":[1,true,null,\"\\u00e9\\ud83c\\udfaf\"]},\"archive\":\"s3:\\/\\/b\"}"),
+     "\"x\":{\"a\":[1,true,null,\"\\u00e9\\ud83c\\udfaf\"]},\"other\":\"s3:\\/\\/b\"}"),
     "{}",
 };
 
-/* The catalog reads parquet footers from the store: mutate real footers
+/* The catalog reads parquet footers from the archive: mutate real footers
  * (argv[2..]: files of footer bytes) and list each in a catalog. */
 static int fuzz_footers(long iters, int n_seeds, char **seeds) {
     long taken = 0;

@@ -43,7 +43,7 @@ INT_WITHOUT_REPORT = {
     "pqc_finish_source": "1 and the values, or 0 past the last",
     "pqc_sweep_local": "what to do with a file",
     "pqc_sweep_remote": "what to do with a file",
-    # sp.h: reads of a ticket, a plan, a store, a reader, a view
+    # sp.h: reads of a ticket, a plan, an archive, a reader, a view
     "sp_ticket_field_kind": "the kind of a member; -1 for none",
     "sp_ticket_integer": "1 and the value, or 0 for an unknown member",
     "sp_ticket_number": "1 and the value, or 0 for an unknown member",
@@ -52,9 +52,9 @@ INT_WITHOUT_REPORT = {
     "sp_writes_due": "the kind of write due",
     "sp_writes_commit": "the kind of write due",
     "sp_writes_on": "a yes or no",
-    "sp_store_listed": "a yes or no",
-    "sp_store_dropped": "a count",
-    "sp_store_stored_at": "1 and the value, or 0 for none",
+    "sp_archive_listed": "a yes or no",
+    "sp_archive_dropped": "a count",
+    "sp_archive_archived_at": "1 and the value, or 0 for none",
     "sp_reader_state": "the state",
     "sp_catalog_lists": "a yes or no",
     "sp_catalog_copy_due": "a yes or no",

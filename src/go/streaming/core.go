@@ -137,13 +137,12 @@ func coreTicket(t *Ticket) (*C.SpTicket, error) {
 		number(C.SP_T_BEAT_SECONDS, t.BeatSeconds) &&
 		number(C.SP_T_STALE_AFTER, t.StaleAfter) &&
 		number(C.SP_T_CHECKPOINT_SECONDS, t.CheckpointSeconds) &&
-		number(C.SP_T_UPLOAD_SECONDS, t.UploadSeconds) &&
-		integer(C.SP_T_STORED_ROW, t.StoredRow) &&
-		number(C.SP_T_STORED_AT, t.StoredAt) &&
+		number(C.SP_T_ARCHIVE_SECONDS, t.ArchiveSeconds) &&
+		integer(C.SP_T_ARCHIVED_ROW, t.ArchivedRow) &&
+		number(C.SP_T_ARCHIVED_AT, t.ArchivedAt) &&
 		number(C.SP_T_KEEP_SECONDS, t.KeepSeconds) &&
 		text(C.SP_T_CATALOG_ETAG, t.CatalogEtag) &&
-		integer(C.SP_T_REVISION, revision) && number(C.SP_T_TS, t.Ts) &&
-		text(C.SP_T_ARCHIVE, t.Archive)
+		integer(C.SP_T_REVISION, revision) && number(C.SP_T_TS, t.Ts)
 	if !ok {
 		return fail()
 	}
@@ -219,13 +218,12 @@ func ticketFromText(b []byte) (*Ticket, error) {
 		BeatSeconds:       number(C.SP_T_BEAT_SECONDS),
 		StaleAfter:        number(C.SP_T_STALE_AFTER),
 		CheckpointSeconds: number(C.SP_T_CHECKPOINT_SECONDS),
-		UploadSeconds:     number(C.SP_T_UPLOAD_SECONDS),
-		StoredRow:         integer(C.SP_T_STORED_ROW),
-		StoredAt:          number(C.SP_T_STORED_AT),
+		ArchiveSeconds:    number(C.SP_T_ARCHIVE_SECONDS),
+		ArchivedRow:       integer(C.SP_T_ARCHIVED_ROW),
+		ArchivedAt:        number(C.SP_T_ARCHIVED_AT),
 		KeepSeconds:       number(C.SP_T_KEEP_SECONDS),
 		CatalogEtag:       text(C.SP_T_CATALOG_ETAG),
 		Ts:                number(C.SP_T_TS),
-		Archive:           text(C.SP_T_ARCHIVE),
 	}
 	if v := integer(C.SP_T_PORT); v != nil {
 		t.Port = int(*v)
@@ -309,17 +307,17 @@ func lockRefusal(who, lockPath string, holder []byte) string {
 
 // ownershipDecision is the ticket check: own, take over (with the
 // warning to log) or refused (with the error). ticket nil = none there.
-func ownershipDecision(who, name, store string, ticket *Ticket,
+func ownershipDecision(who, name, archive string, ticket *Ticket,
 	host string) (decision int, message string) {
 	var ct *C.SpTicket
 	if ticket != nil {
 		var err error
 		if ct, err = coreTicket(ticket); err != nil {
-			return int(C.SP_REFUSED), fmt.Sprintf("%s: the ticket in %s: %v", who, store, err)
+			return int(C.SP_REFUSED), fmt.Sprintf("%s: the ticket in %s: %v", who, archive, err)
 		}
 		defer C.sp_ticket_free(ct)
 	}
-	cw, cn, cs, ch := C.CString(who), C.CString(name), C.CString(store), C.CString(host)
+	cw, cn, cs, ch := C.CString(who), C.CString(name), C.CString(archive), C.CString(host)
 	defer C.free(unsafe.Pointer(cw))
 	defer C.free(unsafe.Pointer(cn))
 	defer C.free(unsafe.Pointer(cs))
@@ -334,8 +332,8 @@ func ownershipDecision(who, name, store string, ticket *Ticket,
 }
 
 // ownershipUnread is the warning for a ticket that could not be read.
-func ownershipUnread(name, store string, why error) string {
-	cn, cs, cw := C.CString(name), C.CString(store), C.CString(why.Error())
+func ownershipUnread(name, archive string, why error) string {
+	cn, cs, cw := C.CString(name), C.CString(archive), C.CString(why.Error())
 	defer C.free(unsafe.Pointer(cn))
 	defer C.free(unsafe.Pointer(cs))
 	defer C.free(unsafe.Pointer(cw))
@@ -412,124 +410,124 @@ func (w *writePlan) plan(forceRowGroup bool, lo, hi int64) (kind int, from, to, 
 	return int(out.kind), int64(out.lo), int64(out.hi), int64(out.lost)
 }
 
-// ---- what the store holds (sp.h: WHAT THE STORE HOLDS) ----
+// ---- what the archive holds (sp.h: WHAT THE ARCHIVE HOLDS) ----
 
-// storeState is what the store holds of one stream's run, in the core:
-// the ticket's stored row and files. It has its own lock: the stream's
+// archiveState is what the archive holds of one stream's run, in the core:
+// the ticket's archived row and files. It has its own lock: the stream's
 // goroutine writes it and the ticket's goroutine reads it.
 //
 // The calls that tell it what landed fail only when memory is out; the
 // first such error is kept, and fill, which every ticket write makes,
 // returns it.
-type storeState struct {
+type archiveState struct {
 	mu     sync.Mutex
-	p      *C.SpStore
+	p      *C.SpArchive
 	failed error
 }
 
-func newStoreState(keep time.Duration) *storeState {
+func newArchiveState(keep time.Duration) *archiveState {
 	var r report
-	st := &storeState{}
-	if C.sp_store_new(C.double(keep.Seconds()), &st.p, &r.c) != 0 {
-		panic(fmt.Sprintf("streaming: the store state, keep %v: %v", keep, r.err()))
+	st := &archiveState{}
+	if C.sp_archive_new(C.double(keep.Seconds()), &st.p, &r.c) != 0 {
+		panic(fmt.Sprintf("streaming: the archive state, keep %v: %v", keep, r.err()))
 	}
-	runtime.SetFinalizer(st, func(st *storeState) { C.sp_store_free(st.p) })
+	runtime.SetFinalizer(st, func(st *archiveState) { C.sp_archive_free(st.p) })
 	return st
 }
 
 // took notes a call's failure. The caller holds mu.
-func (st *storeState) took(r *report) {
+func (st *archiveState) took(r *report) {
 	if err := r.err(); err != nil && st.failed == nil {
 		st.failed = err
 	}
 }
 
 // begins: the file's first row has the stream row number firstRow.
-func (st *storeState) begins(file string, firstRow int64) {
+func (st *archiveState) begins(file string, firstRow int64) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_begins(st.p, cf, C.int64_t(firstRow), &r.c)
+	C.sp_archive_begins(st.p, cf, C.int64_t(firstRow), &r.c)
 	st.took(&r)
 }
 
-// stored: the checkpoint version is written and in the store; it holds
+// archived: the checkpoint version is written and in the archive; it holds
 // finalRows in finished row groups, and rows in all.
-func (st *storeState) stored(file string, version int, checkpoint string, finalRows, rows int64) {
+func (st *archiveState) archived(file string, version int, checkpoint string, finalRows, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_covers(st.p, cf, C.int64_t(version), cc, C.int64_t(finalRows), C.int64_t(rows), &r.c)
+	C.sp_archive_covers(st.p, cf, C.int64_t(version), cc, C.int64_t(finalRows), C.int64_t(rows), &r.c)
 	st.took(&r)
-	C.sp_store_stored(st.p, cf, C.int64_t(version), cc, C.int64_t(rows), &r.c)
+	C.sp_archive_archived(st.p, cf, C.int64_t(version), cc, C.int64_t(rows), &r.c)
 	st.took(&r)
 }
 
 // covers: a checkpoint version is written in the first copy, which is
-// not the store (a spool): it holds finalRows in finished row groups,
-// and rows in all. The store has it when the upload sends it (inStore).
-func (st *storeState) covers(file string, version int, checkpoint string, finalRows, rows int64) {
+// not the archive (a local dir): it holds finalRows in finished row groups,
+// and rows in all. The archive has it when the upload sends it (inArchive).
+func (st *archiveState) covers(file string, version int, checkpoint string, finalRows, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_covers(st.p, cf, C.int64_t(version), cc, C.int64_t(finalRows), C.int64_t(rows), &r.c)
+	C.sp_archive_covers(st.p, cf, C.int64_t(version), cc, C.int64_t(finalRows), C.int64_t(rows), &r.c)
 	st.took(&r)
 }
 
-// inStore: the upload put the checkpoint version in the store; it holds
+// inArchive: the upload put the checkpoint version in the archive; it holds
 // rows of the file.
-func (st *storeState) inStore(file string, version int, checkpoint string, rows int64) {
+func (st *archiveState) inArchive(file string, version int, checkpoint string, rows int64) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_stored(st.p, cf, C.int64_t(version), cc, C.int64_t(rows), &r.c)
+	C.sp_archive_archived(st.p, cf, C.int64_t(version), cc, C.int64_t(rows), &r.c)
 	st.took(&r)
 }
 
-// finished: the file is finished in the store; it leaves the ticket.
-func (st *storeState) finished(file string) {
+// finished: the file is finished in the archive; it leaves the ticket.
+func (st *archiveState) finished(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_finished(st.p, cf, &r.c)
+	C.sp_archive_finished(st.p, cf, &r.c)
 	st.took(&r)
 }
 
 // kept: a file an earlier run finished, found beside its checkpoint
 // version; readers may have been told of it.
-func (st *storeState) kept(file string, version int, checkpoint string) {
+func (st *archiveState) kept(file string, version int, checkpoint string) {
 	cf, cc := C.CString(file), C.CString(checkpoint)
 	defer C.free(unsafe.Pointer(cf))
 	defer C.free(unsafe.Pointer(cc))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_stored(st.p, cf, C.int64_t(version), cc, 0, &r.c)
+	C.sp_archive_archived(st.p, cf, C.int64_t(version), cc, 0, &r.c)
 	st.took(&r)
 }
 
-// awaits: the file is finished in the store with its checkpoints kept;
+// awaits: the file is finished in the archive with its checkpoints kept;
 // it stays in the ticket until the catalog lists it.
-func (st *storeState) awaits(file string) {
+func (st *archiveState) awaits(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_awaits(st.p, cf, &r.c)
+	C.sp_archive_awaits(st.p, cf, &r.c)
 	st.took(&r)
 }
 
@@ -538,7 +536,7 @@ func (st *storeState) awaits(file string) {
 // and the ticket names that version: a ticket with the version and one
 // of the files would give a view the file's rows twice. True when a
 // file left the ticket.
-func (st *storeState) listed(files []string, version string) bool {
+func (st *archiveState) listed(files []string, version string) bool {
 	cv := C.CString(version)
 	defer C.free(unsafe.Pointer(cv))
 	st.mu.Lock()
@@ -546,35 +544,35 @@ func (st *storeState) listed(files []string, version string) bool {
 	left := false
 	for _, f := range files {
 		cf := C.CString(f)
-		if C.sp_store_listed(st.p, cf) == 1 {
+		if C.sp_archive_listed(st.p, cf) == 1 {
 			left = true
 		}
 		C.free(unsafe.Pointer(cf))
 	}
 	var r report
 	if version == "" {
-		C.sp_store_catalog(st.p, nil, &r.c)
+		C.sp_archive_catalog(st.p, nil, &r.c)
 	} else {
-		C.sp_store_catalog(st.p, cv, &r.c)
+		C.sp_archive_catalog(st.p, cv, &r.c)
 	}
 	st.took(&r)
 	return left
 }
 
 // dropped: the ticket without the listed files is written.
-func (st *storeState) dropped() {
+func (st *archiveState) dropped() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	C.sp_store_dropped(st.p)
+	C.sp_archive_dropped(st.p)
 }
 
 // due: the files whose checkpoints are due for deletion now.
-func (st *storeState) due() []string {
+func (st *archiveState) due() []string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var out []string
 	for i := 0; ; i++ {
-		p := C.sp_store_due(st.p, C.int32_t(i))
+		p := C.sp_archive_due(st.p, C.int32_t(i))
 		if p == nil {
 			return out
 		}
@@ -583,19 +581,19 @@ func (st *storeState) due() []string {
 }
 
 // discarded: the file's checkpoints are deleted.
-func (st *storeState) discarded(file string) {
+func (st *archiveState) discarded(file string) {
 	cf := C.CString(file)
 	defer C.free(unsafe.Pointer(cf))
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var r report
-	C.sp_store_discarded(st.p, cf, &r.c)
+	C.sp_archive_discarded(st.p, cf, &r.c)
 	st.took(&r)
 }
 
-// fill puts what the store holds into t: the stored row and when, the
+// fill puts what the archive holds into t: the archived row and when, the
 // keep time, the files. where is the stream's folder, ending in "/".
-func (st *storeState) fill(t *Ticket, where string) error {
+func (st *archiveState) fill(t *Ticket, where string) error {
 	var r report
 	var ct *C.SpTicket
 	if C.sp_ticket_new(&ct, &r.c) != 0 {
@@ -606,7 +604,7 @@ func (st *storeState) fill(t *Ticket, where string) error {
 	defer C.free(unsafe.Pointer(cw))
 	st.mu.Lock()
 	failed := st.failed
-	rc := C.sp_store_fill(st.p, ct, cw, &r.c)
+	rc := C.sp_archive_fill(st.p, ct, cw, &r.c)
 	st.mu.Unlock()
 	if failed != nil {
 		return failed
@@ -622,7 +620,7 @@ func (st *storeState) fill(t *Ticket, where string) error {
 	if err != nil {
 		return err
 	}
-	t.StoredRow, t.StoredAt = got.StoredRow, got.StoredAt
+	t.ArchivedRow, t.ArchivedAt = got.ArchivedRow, got.ArchivedAt
 	t.KeepSeconds, t.Files = got.KeepSeconds, got.Files
 	t.CatalogEtag = got.CatalogEtag
 	return nil
@@ -661,13 +659,13 @@ type readerRules struct {
 	said []coreLine // the lines of the steps since the last messages()
 }
 
-func newReaderRules(who, name, store string, direct bool) (*readerRules, error) {
+func newReaderRules(who, name, archive string, direct bool) (*readerRules, error) {
 	cw, cn := C.CString(who), C.CString(name)
 	defer C.free(unsafe.Pointer(cw))
 	defer C.free(unsafe.Pointer(cn))
 	var cs *C.char
-	if store != "" {
-		cs = C.CString(store)
+	if archive != "" {
+		cs = C.CString(archive)
 		defer C.free(unsafe.Pointer(cs))
 	}
 	d := C.int(0)

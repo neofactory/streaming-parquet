@@ -15,7 +15,9 @@ ticket), what a new ParquetWriter or new options mean to the user.
 import threading
 
 from ._diag import _diag
-from ._options import ParquetOptions, ArchiveState
+from collections import namedtuple
+
+from ._options import ParquetOptions
 from ._worker_pool import get_pool
 from . import _core
 
@@ -33,8 +35,14 @@ KEEP_LABEL = object()
 FILE_CUT_BYTES = 256_000_000
 
 #: DuckDB's row group, 60 of its 2,048-row vectors: DuckDB, the
-#: archive's main reader, reads row groups in parallel.
+#: main reader of the files, reads row groups in parallel.
 DEFAULT_ROW_GROUP_ROWS = 122_880
+
+
+#: Files.write_state(): the standing of the writes, where the writer
+#: writes. `file` is the name of the file open right now, or None.
+WriteState = namedtuple("WriteState", "failing error lost_rows location file "
+                                      "catalog_error")
 
 
 def _ring_sizes(name, ring_rows, row_group_rows):
@@ -44,8 +52,8 @@ def _ring_sizes(name, ring_rows, row_group_rows):
 
         the newest half      the unfinished row group: its rows stay in
                              the ring until the group is written
-        the next quarter     the store's lag: a view reads from the
-                             ring every row the store does not have yet
+        the next quarter     the archive's lag: a view reads from the
+                             ring every row the archive does not have yet
         the oldest quarter   the time a running query has: a view does
                              not start in it (SP_VIEW_RING_MARGIN_SHARE, src/core/sp.h)
 
@@ -88,18 +96,20 @@ class Files:
     own:         () -> hold the lock of the one writer of these files;
                  raises, naming the holder, when another has it.
     publish:     () -> the user's step after a commit (a stream also
-                 tells its readers and its upload); called where a
+                 tells its readers and its archive pass); called where a
                  boundary call must first see every committed row.
     writer_made: (writer) -> the first writer was built. Under `lock`.
     options_set: (options) -> the options changed. Under `lock`.
-    wrote:       () -> a write landed in the first copy.
+    wrote:       () -> a write landed where the writer writes.
+    ended:       () -> a file was ended (a cut, a stop, a start's mark,
+                 the size limit), on the parquet lane.
     started:     () -> a start is done, on the parquet lane.
     """
 
     def __init__(self, name, data, ring_rows, lock, *, options=None,
                  writer=None, make_writer=None, nowhere=None, own=None,
                  publish=None, writer_made=None, options_set=None,
-                 wrote=None, started=None):
+                 wrote=None, started=None, ended=None):
         self.name = name
         self._data = data
         self._ring = data.ring
@@ -115,17 +125,18 @@ class Files:
         self._options_set = options_set or _nothing
         self._wrote = wrote or _nothing
         self._started = started or _nothing
-        self._durable_row = -1              # durable_row_number
-        # The first copy's last failure. A failing first copy means rows
-        # are not durable anywhere but the ring.
+        self._ended = ended or _nothing
+        self._written_row = -1              # written_row_number
+        # The writer's last failure. A failing writer means rows are
+        # nowhere but the ring.
         self.failing = False
         self.error = None
 
         # The write plan: which committed rows go to the files, and
-        # when. Tail-checkpoint cadence: between row groups, the pending
+        # when. Tail-checkpoint interval: between row groups, the pending
         # rows ride the checkpoint as a provisional row group. Crash
         # loss = checkpoint_seconds, independent of the row-group
-        # cadence. None = durability per row group only. `lock` covers it.
+        # interval. None = durability per row group only. `lock` covers it.
         a = options or ParquetOptions()
         self.row_group_rows = _ring_sizes(name, ring_rows,
                                           a.row_group_rows)[1]
@@ -155,12 +166,12 @@ class Files:
     def lost_rows(self):
         return self.plan.lost
 
-    def rows_unarchived(self):
+    def rows_only_in_memory(self):
         """Committed rows not yet on disk: everything past the last
         durability point. With no file ever started, everything."""
         return max(0, self._ring.newest_seq + 1 - self.plan.planned)
 
-    def cadences(self):
+    def intervals(self):
         """The seconds of the time-driven writes, for the thread that
         wakes for them."""
         if self.writer is None:
@@ -171,37 +182,39 @@ class Files:
     def location(self):
         return self.writer.get_dir() if self.writer is not None else None
 
-    def archive_state(self):
-        """The first copy's standing. A failing first copy means rows are
-        durable nowhere but the ring."""
+    def write_state(self):
+        """The standing of the writes, where the writer writes (the
+        local dir, or the archive of a user with no local dir). A
+        failing writer means rows are nowhere but the ring. The host
+        says it by place: local_dir_state(), archive_state()."""
         if self.writer is None:
-            return ArchiveState(failing=False, error=None, lost_rows=0,
-                                location=None, file=None)
-        return ArchiveState(failing=self.failing,
-                            error=self.error,
-                            lost_rows=self.lost_rows,
-                            location=self.writer.get_dir(),
-                            file=self.writer.get_open_file(),
-                            catalog_error=(self.writer.catalog.error
-                                           if self.writer.catalog else None))
+            return WriteState(failing=False, error=None, lost_rows=0,
+                              location=None, file=None, catalog_error=None)
+        return WriteState(failing=self.failing,
+                          error=self.error,
+                          lost_rows=self.lost_rows,
+                          location=self.writer.get_dir(),
+                          file=self.writer.get_open_file(),
+                          catalog_error=(self.writer.catalog.error
+                                         if self.writer.catalog else None))
 
-    def durable_row_number(self):
+    def written_row_number(self):
         """The newest row in a written piece of a file or in a
-        checkpoint of the first copy; -1 for none."""
+        checkpoint, where the writer writes; -1 for none."""
         w = self.writer
-        if w is not None and w.durable_row > self._durable_row:
-            self._durable_row = w.durable_row
-        return self._durable_row
+        if w is not None and w.written_row > self._written_row:
+            self._written_row = w.written_row
+        return self._written_row
 
     def fail(self, text):
         self.error = text
         if not self.failing:
-            _diag.error(f"[{self.name}] archive failing: {text}")
+            _diag.error(f"[{self.name}] writing parquet is failing: {text}")
             self.failing = True
 
     def ok(self):
         if self.failing:
-            _diag.info(f"[{self.name}] archive recovered")
+            _diag.info(f"[{self.name}] writing parquet recovered")
             self.failing = False
             self.error = None
 
@@ -221,7 +234,7 @@ class Files:
             self._options_set(options)
         self.writer.set_compression(**(options.compression or {}))
         if self.writer.catalog is not None:
-            self.writer.catalog.set_cadence(options.upload_seconds,
+            self.writer.catalog.set_interval(options.archive_seconds,
                                             options.catalog_copy_seconds)
 
     # --- after a commit ---------------------------------------------------------
@@ -271,8 +284,9 @@ class Files:
         kind, lo, hi, lost = self.plan.plan(force, rel.lo, committed)
         if lost:
             _diag.error(
-                f"[{self.name}] ARCHIVE LOSS: rows [{before}, "
-                f"{before + lost}) recycled before parquet flush")
+                f"[{self.name}] ROWS LOST: rows [{before}, "
+                f"{before + lost}) left memory before they were written "
+                f"to parquet")
         if kind == _core.NOTHING:
             return
         region = table.slice(lo - rel.lo, hi - lo)
@@ -306,6 +320,7 @@ class Files:
                 except Exception as e:
                     self.fail(f"cut at {size} bytes failed: {e}")
                     return
+                self._ended()
             self._wrote()
         self._pool.submit("parquet", self.name, do_write)
 
@@ -421,6 +436,7 @@ class Files:
                         self._next_open = None
             else:
                 self.writer.rotate()
+                self._ended()
             self.set_options(options)
             self.writer.set_label(label)
             _diag.info(f"[{self.name}] start_parquet label={label!r} "
@@ -436,6 +452,7 @@ class Files:
         try:
             if self.writer is not None:
                 self.writer.close()
+                self._ended()
             _diag.info(f"[{self.name}] stop_parquet")
         except Exception as e:
             self.fail(f"stop_parquet failed: {e}")
@@ -443,6 +460,7 @@ class Files:
     def _do_cut(self, label):
         try:
             self.writer.rotate()
+            self._ended()
             if label is not KEEP_LABEL:
                 self.writer.set_label(label)
             _diag.info(f"[{self.name}] cut"

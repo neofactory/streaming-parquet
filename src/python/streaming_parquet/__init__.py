@@ -1,5 +1,5 @@
-"""streaming-parquet: live streaming plus parquet archival of Arrow
-rows, on the arrow_ring core. Schemas are Arrow schemas.
+"""streaming-parquet: live streaming of Arrow rows, written to Parquet
+files in an archive, on the arrow_ring core. Schemas are Arrow schemas.
 
 The writer is only for very fast, low-latency operations. It fills rows
 with get_mutable_row, from_wire or append. commit() triggers worker
@@ -9,26 +9,29 @@ calls one of the reader verbs, and it all just works.
 
     import streaming_parquet as sp
 
-    STORE = "s3://my-bucket"   # a whole bucket, or a whole directory
+    ARCHIVE = "s3://my-bucket"   # a whole bucket, or a whole directory
 
     # ---- writing ------------------------------------------------------
-    s = sp.create_stream(name, arrow_schema, store=STORE,   # spool= for the local copy's place
+    s = sp.create_stream(name, arrow_schema, archive=ARCHIVE,
+            local_dir="/data/streams",                      # optional: written here first, then archived
             memory=sp.MemoryOptions(rows=rows),
-            parquet=sp.ParquetOptions(checkpoint_seconds=15, upload_seconds=15, compression={...}),   # None = no files until start_parquet
+            parquet=sp.ParquetOptions(checkpoint_seconds=15, archive_seconds=15, compression={...}),   # None = no files until start_parquet
             publish=True)                                   # False = internal: this process only
     row = s.get_mutable_row(); row.x = 1.0; s.commit()      # one row
     s.append(table_or_batch_or_dict)                        # many rows
     m = s.wire_map(entries); s.from_wire(m, frame); s.commit()
-    s.cut(label=...)                     # end the file; next file carries label
+    s.cut(label=...)                     # end the file and archive it; next file carries label
     s.start_parquet(label, options), s.stop_parquet()   # parquet on and off, stream live
     s.publish(), s.unpublish()           # found and read by other processes, or internal
-    s.archive_state(), s.upload_state(), s.memory_state()
+    s.local_dir_state(), s.archive_state(), s.memory_state()
     s.get_newest_row_number()            # the last row committed
-    s.get_durable_row_number()           # the newest row safe in a file
+    s.get_local_dir_row_number()         # the newest row in the local dir
+    s.get_archive_row_number()           # the newest row in the archive
+    s.get_in_progress_parquet_file()     # the file open now, or None
     s.close()
 
     # ---- reading (a Stream reads the same way) -----------------------
-    a = sp.connect(name, store=STORE, memory=sp.MemoryOptions(rows=rows))
+    a = sp.connect(name, archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
     a.newest_row()                       # one row: row.tv, row.x ...
     for row in a.cursor(): ...           # the rows this reader has not seen
     a.cursor().arrow_table()             #   the same rows as one table
@@ -39,13 +42,13 @@ calls one of the reader verbs, and it all just works.
     a.name, a.schema, a.state, a.reason, a.memory_state(), a.close()
 
     # ---- a reader that writes files of its own ------------------------
-    a = sp.connect(name, store=STORE, parquet_store="/data/copies",
+    a = sp.connect(name, archive=ARCHIVE, own_archive="/data/copies",
             parquet=sp.ParquetOptions(...))      # None = no files until start_parquet
     a.start_parquet(label, options), a.stop_parquet(), a.cut(label)
-    a.archive_state(), a.get_durable_row_number()
+    a.archive_state(), a.get_archive_row_number()
 
     # ---- module ---------------------------------------------------------
-    sp.list_streams(store=STORE)
+    sp.list_streams(archive=ARCHIVE)
     sp.create_playback_stream(name, parquet_path)
     sp.cut(label), sp.start_parquet(label), sp.stop_parquet()   # every local stream
     sp.close()
@@ -67,10 +70,10 @@ from . import _catalog
 from . import _owner
 from . import _stall
 from . import _tickets
-from ._tickets import DEFAULT_PUBLIC_STORE, DEFAULT_SPOOL  # noqa: F401 -- public API
+from ._tickets import DEFAULT_PUBLIC_ARCHIVE, DEFAULT_LOCK_DIR  # noqa: F401 -- public API
 from ._parquet_writer import ParquetWriter
-from ._options import (MemoryOptions, ParquetOptions, ArchiveState,  # noqa: F401
-                       UploadState, MemoryState, View)
+from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F401
+                       ArchiveState, MemoryState, View)
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
 from ._attach import Attached, Cursor, _Feeder, _Copy  # noqa: F401
 from ._files import _ring_sizes
@@ -89,13 +92,13 @@ _attached = {}       # id -> Attached (read faces)
 _feeders = {}        # id -> _Feeder (one per remote attach)
 
 
-def list_streams(store=None):
-    """Names of the streams with a ticket under the store (the argument,
-    else $STREAMING_PARQUET_STORE, else the public demo bucket).
+def list_streams(archive=None):
+    """Names of the streams with a ticket under the archive (the argument,
+    else $STREAMING_PARQUET_ARCHIVE, else the public demo bucket).
     Liveness is per-ticket; a listed name may be a dead publisher's
     stale ticket."""
-    return _tickets.list_streams(store if store is not None
-                                 else _tickets.resolve_store())
+    return _tickets.list_streams(archive if archive is not None
+                                 else _tickets.resolve_archive())
 
 
 def _ensure_flight_server():
@@ -106,35 +109,36 @@ def _ensure_flight_server():
     return _flight_server, _flight_port
 
 
-def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
+def create_stream(name, schema, archive=None, local_dir=None,
                   memory=None, parquet=None, *, publish=True):
     """Create a stream this process writes.
 
-    name:    the stream's whole path under the store
+    name:    the stream's whole path under the archive
              ("plant/line-1/press/fieldbus"): its files
-             at <store>/streams/<name>/, its ticket at
-             <store>/tickets/<name>.json, its Flight descriptor.
+             at <archive>/streams/<name>/, its ticket at
+             <archive>/tickets/<name>.json, its Flight descriptor.
     schema:  pyarrow.Schema (nested structs, strings, lists -- the
              arrow_ring README has the type surface).
-    store:   a whole bucket ("s3://my-bucket") or a whole
-             directory ("/data/streams"); a prefix inside a bucket is
-             refused. None (or $STREAMING_PARQUET_STORE unset) = no
-             ticket, no bucket: the stream is local + direct-ticket only,
-             and its files, if any, go to the spool.
-    spool:   the local write-behind copy a bucket store writes through:
-             on disk, surviving a reboot, drained to the bucket on the
-             upload cadence, growing during an outage. Default
-             /var/tmp/streaming-parquet/<user>/. None = no local copy,
-             the bucket is the first copy. Ignored for a directory
-             store, which is written straight into.
+    archive: where readers find the stream and its files: a whole
+             bucket ("s3://my-bucket") or a whole directory
+             ("/mnt/shared/streams"); a prefix inside a bucket is
+             refused. None (or $STREAMING_PARQUET_ARCHIVE unset) = no
+             ticket and no archive: the stream is local + direct-ticket
+             only, and its files, if any, stay in the local dir.
+    local_dir: a directory on this machine's disk. Given: the files
+             are written here first, at every checkpoint, and copied
+             to the archive every ParquetOptions.archive_seconds, so
+             the writer goes on through an outage of the archive and
+             catches up after it. Not given (None): every checkpoint
+             goes straight to the archive.
     memory:  MemoryOptions(rows, segment_bytes). None =
              the defaults: a ring of two parquet row groups.
     parquet: ParquetOptions(checkpoint_seconds, row_group_rows,
-             row_group_seconds, upload_seconds, compression,
+             row_group_seconds, archive_seconds, compression,
              catalog_copy_seconds): the tuning. None = no files until
              a start_parquet.
     publish: True = other processes can find the stream (its ticket in
-             the store) and read it (the Flight server). False = an
+             the archive) and read it (the Flight server). False = an
              internal stream: no ticket, not served; code in this
              process reads it with connect(name). Stream.publish() and
              Stream.unpublish() change it later.
@@ -156,10 +160,10 @@ def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
     if parquet is not None and not isinstance(parquet, ParquetOptions):
         raise TypeError(f"create_stream: parquet must be a ParquetOptions, "
                         f"got {type(parquet).__name__}")
-    if store is None:
-        store = _tickets.resolve_store(for_write=True)
-    if store is not None:
-        _tickets.parse_store(store)      # a whole bucket or directory, or refused now
+    if archive is None:
+        archive = _tickets.resolve_archive(for_write=True)
+    if archive is not None:
+        _tickets.parse_archive(archive)      # a whole bucket or directory, or refused now
 
     run = run_start()                    # the ticket's run, every file's sp_run
     _stall.start()                       # reports process stalls in the log
@@ -169,44 +173,48 @@ def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
         server, port = _ensure_flight_server()
     # Own the stream before the writer exists: the writer's start sweep
     # finishes every leftover checkpoint, which is safe only for the owner.
-    kind = None if store is None else _tickets.parse_store(store)[0]
-    if kind == "dir":
-        lock_dir = _tickets.parse_store(store)[1]
+    kind = None if archive is None else _tickets.parse_archive(archive)[0]
+    # the writer's lock file is on this machine's disk
+    if local_dir is not None:
+        lock_dir = local_dir
+    elif kind == "dir":
+        lock_dir = _tickets.parse_archive(archive)[1]
     else:
-        lock_dir = spool if spool is not None else DEFAULT_SPOOL
+        lock_dir = DEFAULT_LOCK_DIR
     from ._stream import _get_local_ip
 
     def claim():
-        return _owner.claim(name, lock_dir, store, _get_local_ip(), port, run)
+        return _owner.claim(name, lock_dir, archive, _get_local_ip(), port, run)
 
     owner = claim() if publish or parquet is not None else None
 
     def make_writer(options):
         """The stream's ParquetWriter, started: built here at creation,
         or by the first start_parquet of a stream created with none."""
-        writer = _writer_for(name, schema, store, spool, options, run)
+        writer = _writer_for(name, schema, archive, local_dir, options, run)
         if kind in ("s3", "dir"):
-            # the catalog of the stream's finished files, in the store
-            folder = _tickets.archive_dir(store, name)
+            # the catalog of the stream's finished files, in the archive
+            folder = _tickets.stream_folder(archive, name)
             folder = folder if folder.endswith("/") else folder + "/"
             writer.catalog = _catalog.Catalog(
                 name, folder,
-                retry_s=options.upload_seconds,
+                retry_s=options.archive_seconds,
                 copy_s=options.catalog_copy_seconds)
             writer.catalog.on_listed = writer.cataloged
         writer.start()
         return writer
 
     # nowhere to write files: start_parquet says so at the call
-    nowhere = (f"stream {name!r} has no store and no spool: nowhere to "
-               f"write parquet") if store is None and spool is None else None
+    nowhere = (f"stream {name!r} has no archive and no local_dir: nowhere to "
+               f"write parquet") if archive is None and local_dir is None else None
     try:
         writer = make_writer(parquet) if parquet is not None else None
         with _lock:
             if name in _streams:
                 raise ValueError(f"Stream '{name}' already exists")
             stream = Stream(name, schema, server, port, run, memory=memory,
-                            parquet=parquet, store=store, writer=writer,
+                            parquet=parquet, archive=archive,
+                            local_dir=local_dir, writer=writer,
                             owner=owner, make_writer=make_writer,
                             nowhere=nowhere, publish=publish, claim=claim)
             if publish:
@@ -219,35 +227,35 @@ def create_stream(name, schema, store=None, spool=DEFAULT_SPOOL,
     return stream
 
 
-def _writer_for(name, schema, store, spool, parquet, run):
-    """The ParquetWriter for a stream's store and spool.
+def _writer_for(name, schema, archive, local_dir, parquet, run):
+    """The ParquetWriter for a stream's archive and local dir.
 
-    bucket store, spool given: first copy in the spool, uploaded to the
-        bucket name for name (the box's disk buffers a WAN outage)
-    bucket store, spool None: the bucket is the first copy
-    directory store: written straight into it; the spool is unused
-    no store: the spool is the only copy
+    a local dir and an archive: written in the local dir, and copied to
+        the archive name for name (the disk holds the rows through an
+        outage of the archive)
+    an archive, no local dir: written straight to the archive
+    a local dir, no archive: the local dir is the only copy
     """
     import parquet_checkpoint
     opts = dict(parquet.compression or {})
-    kind, where = (None, None) if store is None else _tickets.parse_store(store)
-    if kind == "dir":
-        return ParquetWriter(name, schema, run, base_dir=where, **opts)
+    kind, where = (None, None) if archive is None else _tickets.parse_archive(archive)
     if kind == "s3":
-        bucket_sink = parquet_checkpoint.S3Sink(where)
+        archive_sink = parquet_checkpoint.S3Sink(where)
+    elif kind == "dir":
+        archive_sink = None if local_dir is None else parquet_checkpoint.DirSink(where)
     elif kind == "sink":
-        bucket_sink = where
+        archive_sink = where
     else:
-        bucket_sink = None
-    if bucket_sink is None:
-        if spool is None:
-            raise ValueError(f"create_stream({name!r}): no store and no "
-                             f"spool: nowhere to write the archive")
-        return ParquetWriter(name, schema, run, base_dir=spool, **opts)
-    if spool is None:
-        return ParquetWriter(name, schema, run, sink=bucket_sink, **opts)
-    return ParquetWriter(name, schema, run, base_dir=spool, remote=bucket_sink,
-                         **opts)
+        archive_sink = None
+    if local_dir is None:
+        if kind == "dir":
+            return ParquetWriter(name, schema, run, base_dir=where, **opts)
+        if archive_sink is None:
+            raise ValueError(f"create_stream({name!r}): no archive and no "
+                             f"local_dir: nowhere to write parquet")
+        return ParquetWriter(name, schema, run, sink=archive_sink, **opts)
+    return ParquetWriter(name, schema, run, base_dir=local_dir,
+                         archive_sink=archive_sink, **opts)
 
 
 def create_playback_stream(name, parquet_path, *,
@@ -255,7 +263,7 @@ def create_playback_stream(name, parquet_path, *,
                            latency_s=0.0,
                            memory=None,
                            clock=None,
-                           store=None):
+                           archive=None):
     """Register a local Stream backed by a recorded parquet. Pre-loads
     EVERY row into the ring at startup (bulk append -- the C memcpy
     ingest), then sets a playback clock so readers only see rows whose
@@ -272,8 +280,8 @@ def create_playback_stream(name, parquet_path, *,
     Use case: replay-mode daemons that need a recorded stream to appear
     live: a replay registers
     create_playback_stream("probe/voltages", "...parquet",
-    timestamp_column="arrival", store=<the run's directory>) and the
-    daemon's connect() with the same store just works.
+    timestamp_column="arrival", archive=<the run's directory>) and the
+    daemon's connect() with the same archive just works.
     """
     import pyarrow.parquet as pq
 
@@ -281,7 +289,7 @@ def create_playback_stream(name, parquet_path, *,
     if memory is None:
         memory = MemoryOptions(rows=max(1, table.num_rows))
 
-    stream = create_stream(name, table.schema, store=store, memory=memory,
+    stream = create_stream(name, table.schema, archive=archive, memory=memory,
                            parquet=None)
 
     # Mark as playback BEFORE the load so no reader ever sees unclamped
@@ -300,13 +308,13 @@ def create_playback_stream(name, parquet_path, *,
     return stream
 
 
-def connect(name=None, store=None, memory=None, columns=None, ticket=None,
-            parquet=None, parquet_store=None):
+def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
+            parquet=None, own_archive=None):
     """Connect to a stream for reading (non-blocking).
 
     Dispatch:
-      - If `name` is a stream this process writes (and `store` names no
-        other store), the result is a read face over the publisher's
+      - If `name` is a stream this process writes (and `archive` names no
+        other archive), the result is a read face over the publisher's
         own ring. Zero copies, no Flight loopback, no threads. `memory`
         is accepted and has no effect: the reader sees the publisher's
         ring, as the publisher sized it (so the same call works whether
@@ -314,26 +322,26 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None,
       - Otherwise a Flight feeder fills a local ring: `memory.rows`
         sizes it (default two DuckDB row groups, 245,760 rows), `columns`
         may request a top-level field subset. The feeder polls the
-        ticket at <store>/tickets/<name> (store: the argument, else
-        $STREAMING_PARQUET_STORE, else the public demo bucket) -- or
+        ticket at <archive>/tickets/<name> (archive: the argument, else
+        $STREAMING_PARQUET_ARCHIVE, else the public demo bucket) -- or
         takes `ticket` directly, no discovery involved.
 
     `name` may be a fully-qualified stream URI
-    ("s3://bucket/streams/air/dfw"): the store rides in the name.
+    ("s3://bucket/streams/air/dfw"): the archive rides in the name.
 
-    A reader that writes files: `parquet_store` names a store of the
+    A reader that writes files: `own_archive` names an archive of the
     reader's own, and the rows it receives are written to
-    <parquet_store>/streams/<name>/ as a stream's are, with the row
+    <own_archive>/streams/<name>/ as a stream's are, with the row
     numbers and the run the writer gave them. `parquet` (a
     ParquetOptions) writes them from the first row received; without it
     no file is written until `a.start_parquet(label, options)`. The
     files are plain parquet files: no ticket and no catalog names them,
-    and they are written straight into the store (no spool). It cannot
-    be the store the stream is in: that folder is the writer's. Such a
+    and they are written straight into the archive (no local_dir). It cannot
+    be the archive the stream is in: that folder is the writer's. Such a
     reader has memory of its own, also for a stream of this process.
 
     Returns a Stream to read. Check `.state`: "streaming" means data
-    flows; "store-unreachable", "no-ticket", "waiting", "connecting",
+    flows; "archive-unreachable", "no-ticket", "waiting", "connecting",
     "reconnecting" say why not, and `.reason` says it in words.
     """
     if name is None and ticket is None:
@@ -343,42 +351,42 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None,
                         f"{type(memory).__name__}")
 
     if name is not None and "://" in name and "/streams/" in name:
-        store, name = _tickets.parse_stream_uri(name)
-    if store is not None:
-        _tickets.parse_store(store)      # refused now, not in the feeder thread
+        archive, name = _tickets.parse_stream_uri(name)
+    if archive is not None:
+        _tickets.parse_archive(archive)      # refused now, not in the feeder thread
     if parquet is not None and not isinstance(parquet, ParquetOptions):
         raise TypeError(f"connect: parquet must be a ParquetOptions, got "
                         f"{type(parquet).__name__}")
     shown = name if name is not None else ticket.get("name")
-    if parquet is not None and parquet_store is None:
+    if parquet is not None and own_archive is None:
         raise ValueError(
             f"connect({shown!r}): a reader with parquet= needs "
-            f"parquet_store=: the store its files go to")
-    if parquet_store is not None:
-        _tickets.parse_store(parquet_store)
-        reads = store if store is not None else (
-            None if ticket is not None else _tickets.resolve_store())
-        if reads is not None and _same_store(parquet_store, reads):
+            f"own_archive=: the archive its files go to")
+    if own_archive is not None:
+        _tickets.parse_archive(own_archive)
+        reads = archive if archive is not None else (
+            None if ticket is not None else _tickets.resolve_archive())
+        if reads is not None and _same_archive(own_archive, reads):
             raise ValueError(
-                f"connect({shown!r}): parquet_store {parquet_store!r} is "
-                f"the store the stream is in, and streams/{shown}/ there "
-                f"holds its writer's files. Give this reader a store of "
+                f"connect({shown!r}): own_archive {own_archive!r} is "
+                f"the archive the stream is in, and streams/{shown}/ there "
+                f"holds its writer's files. Give this reader an archive of "
                 f"its own for its files")
 
     # Local fast path: the stream is published here, and the caller
-    # names no other store.
-    if ticket is None and name is not None and parquet_store is None:
+    # names no other archive.
+    if ticket is None and name is not None and own_archive is None:
         with _lock:
             local = _streams.get(name)
-        if local is not None and (store is None or store == local._store):
+        if local is not None and (archive is None or archive == local._archive):
             if columns is not None:
                 raise ValueError(
                     f"connect({name!r}): column subsets are a remote "
                     f"feature; a local connect reads the publisher's ring")
             a = Attached(data=local._data, feeder=None,
                          on_close=_forget_attached,
-                         archive_dir=local._archive_location,
-                         unarchived=local._rows_unarchived,
+                         archive_location=local._archive_location,
+                         only_in_memory=local._rows_only_in_memory,
                          source=local._view_source(),
                          run=lambda: local._run)
             with _lock:
@@ -388,22 +396,22 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None,
     # Remote path: spin up a feeder.
     if ticket is not None:
         resolved_name = ticket["name"]
-        feeder_store = None              # direct ticket: no discovery
+        feeder_archive = None              # direct ticket: no discovery
     else:
         resolved_name = name
-        feeder_store = store if store is not None else _tickets.resolve_store()
+        feeder_archive = archive if archive is not None else _tickets.resolve_archive()
 
-    def local(name=resolved_name, store=store):
+    def local(name=resolved_name, archive=archive):
         """(the stream of this name in this process or None, True when
         this process has a stream in the name's folder): what a waiting
-        reader looks at before the store, at every poll."""
+        reader looks at before the archive, at every poll."""
         folder = name.rpartition("/")[0] + "/"
         with _lock:
             s = _streams.get(name)
             in_folder = any(n.startswith(folder) for n in _streams)
         if s is not None and (s._closed or columns is not None
-                              or parquet_store is not None
-                              or not (store is None or store == s._store)):
+                              or own_archive is not None
+                              or not (archive is None or archive == s._archive)):
             s = None
         return s, in_folder
 
@@ -412,22 +420,23 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None,
     # files it writes
     capacity = _ring_sizes(resolved_name, memory.rows,
                            parquet.row_group_rows if parquet else None)[0]
-    copy = (None if parquet_store is None else
-            _Copy(resolved_name, parquet_store, parquet, capacity))
-    feeder = _Feeder(resolved_name, ticket=ticket, store=feeder_store,
+    copy = (None if own_archive is None else
+            _Copy(resolved_name, own_archive, parquet, capacity))
+    feeder = _Feeder(resolved_name, ticket=ticket, archive=feeder_archive,
                      capacity=capacity, copy=copy,
                      columns=columns, segment_bytes=memory.segment_bytes,
                      local=local if ticket is None else None,
                      who=(f"connect({name!r})" if ticket is None
                           else f"connect(ticket={resolved_name!r})"))
     a = Attached(data=None, feeder=feeder, on_close=_forget_attached,
-                 unarchived=copy.rows_unarchived if copy is not None else None)
-    if feeder_store is not None:
+                 only_in_memory=copy.rows_only_in_memory if copy is not None else None,
+                 lost_rows=copy.lost_rows if copy is not None else None)
+    if feeder_archive is not None:
         from ._views import TicketSource
 
         def memory_chunks(lo, a=a):
             return a._require().iter_chunks(lo)
-        a._source = TicketSource(resolved_name, feeder_store, revisions=feeder,
+        a._source = TicketSource(resolved_name, feeder_archive, revisions=feeder,
                                  run=lambda: feeder._run, memory=memory_chunks,
                                  window=lambda a=a: a._require().window())
     with _lock:
@@ -436,10 +445,10 @@ def connect(name=None, store=None, memory=None, columns=None, ticket=None,
     return a
 
 
-def _same_store(a, b):
-    """True when two store names are one place."""
-    def place(store):
-        kind, where = _tickets.parse_store(store)
+def _same_archive(a, b):
+    """True when two archive names are one place."""
+    def place(archive):
+        kind, where = _tickets.parse_archive(archive)
         if kind == "dir":
             where = os.path.realpath(where)
         return kind, where

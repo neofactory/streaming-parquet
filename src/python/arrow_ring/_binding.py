@@ -617,7 +617,7 @@ class Ring:
         return memoryview(ffi.buffer(ffi.cast("void *", addr), nbytes))
 
     def _make_setter(self, i):
-        """The leaf's store, shaped as a descriptor __set__(self, row,
+        """The leaf's archive, shaped as a descriptor __set__(self, row,
         value): fixed-width leaves write into a memoryview of the leaf's
         buffer at row._slot and set the validity bit themselves -- no
         call into C per field. memoryview is strict: an out-of-range

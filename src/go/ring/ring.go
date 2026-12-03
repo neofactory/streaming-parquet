@@ -144,7 +144,7 @@ type Ring struct {
 	wr       *C.Report // the writer's Report: one writer goroutine per ring
 	schema   *arrow.Schema
 	leaves   map[string]int32
-	info     []*leafInfo // by leaf index: the direct-store shape (direct.go)
+	info     []*leafInfo // by leaf index: the direct-archive shape (direct.go)
 	capacity int64
 	slot     int64 // the open row's slot, from RowBegin
 
@@ -354,7 +354,7 @@ func (r *Ring) RowBegin(block time.Duration) (int64, error) {
 	return int64(seq), nil
 }
 
-// The setters store straight into the open row's slot (direct.go): no
+// The setters archive straight into the open row's slot (direct.go): no
 // cgo call per field for fixed-width leaves. The refusals are the
 // core's, with the same status names and detail text.
 
