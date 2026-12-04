@@ -9,7 +9,7 @@ untrusted parsers now fuzzed (corpus-seeded, ASan/UBSan clean);
 torture rig gained idle + bursty rate profiles. UPDATE 2026-08-23 (Paul's design
 calls made; all fixed + tested): #1 publisher restart -> random epoch
 ID in the ticket, feeder resyncs on a FRESH ring on epoch change
-(loud; old ring closed; relations must be re-created); #2 boot sweep
+(loud; old ring closed; relations must be re-created); #2 recovery at start
 refuses checkpoints modified < 30s ago (now `dead_after()`, the one rule for a dead writer; file
 mtime = writer liveness, sinks grew mtime()); #3 Stream.close now
 unregisters (name reusable) AND unregister_stream closes subscriber
@@ -27,7 +27,7 @@ probes). Findings and test ideas, not a plan.
 ## Confirmed by probe (reproduced, not speculative)
 
 1. **Publisher restart wedges every persistent subscriber (livelock).**
-   New publisher generation restarts the seq axis at 0; the attached
+   New publisher generation restarts the seq axis at 0; the reader's
    ring refuses the regression (correct, loud), the feeder tears down,
    reconnects, hits the same refusal on the first batch, forever.
    Subscriber stuck at the old head while the new generation publishes.
@@ -35,12 +35,12 @@ probes). Findings and test ideas, not a plan.
    fresh connection means "new generation" and should rebuild the
    ring, not retry into a wall. (Ring behavior itself is right.)
 2. **A second writer with the same stream name silently corrupts the
-   first.** Daemon B's boot sweep cannot distinguish a crashed
+   first.** Daemon B's recovery at start cannot distinguish a crashed
    checkpoint from a LIVE one: it finalizes A's open file. A keeps
    writing WITHOUT ANY ERROR, recreating its checkpoint beside the
    finalized file — the both-exist poisoned state. Readers see the
    finalized prefix forever; A believes it is archiving. Needs a
-   liveness signal before sweeping (ckpt freshness vs heartbeat, or a
+   liveness signal before the recovery (ckpt freshness vs heartbeat, or a
    writer lease) and a loud refusal on the second writer.
 3. **Python Stream.close() leaks the registry entry** — a closed
    stream's name can never be reused in-process ("already exists").
@@ -68,7 +68,7 @@ probes). Findings and test ideas, not a plan.
 
 | layer | result |
 |---|---|
-| Python packages (suite-driven) | 80–95% per module, EXCEPT: `_thrift_shift` 79%, `_attach` 68%, `_sinks` 67% |
+| Python packages (suite-driven) | 80–95% per module, EXCEPT: `_thrift_shift` 79%, `_connect` 68%, `_sinks` 67% |
 | arrow_ring.c | 88.7% lines; **68.7% of branch DIRECTIONS taken** |
 | pqc.c | 84.5% lines; **67.2% of branch directions taken** |
 | Go pqc | 79.5% statements (ring/streaming Go exercised mostly via Python drivers, uninstrumented) |
@@ -78,7 +78,7 @@ The uncovered branches cluster exactly where the risk is:
   fields, long-form field headers, unsupported-type refusals) that
   pyarrow output never produces but MALICIOUS footers would. This is
   the fuzzing argument with numbers attached.
-- `_attach`: the lifecycle machinery — stale tickets, broker-down,
+- `_connect`: the lifecycle machinery — stale tickets, broker-down,
   reconnect backoff, connect errors. Finding #1 lived here.
 - `_sinks`: S3Sink paths (covered only by the real-S3 contract suite,
   run separately) and some fault-injection branches.

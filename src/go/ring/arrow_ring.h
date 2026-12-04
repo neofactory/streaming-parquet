@@ -198,10 +198,10 @@ int ar_commit(ArRing *ring, int64_t *out_committed_count, Report *report);
  * and no row of the batch is taken. */
 int ar_append_batch(ArRing *ring, struct ArrowArray *batch, Report *report);
 
-/* Append a batch AT an absolute sequence number -- the attach-side
+/* Append a batch AT an absolute sequence number -- the reader's
  * seq-alignment primitive. Each wire batch carries the origin seq of
  * its first row; appending at that seq keeps the subscriber ring on
- * the PUBLISHER's seq axis, so archives (whose files record their
+ * the PUBLISHER's seq axis, so Parquet files (which record their
  * base seq) and the hot ring share one seam.
  *   first_seq == next expected  normal append
  *   first_seq  > next expected  a GAP (reconnect / upstream drop):
@@ -267,7 +267,7 @@ int64_t ar_newest_seq(const ArRing *ring);   /* -1 when empty */
 /* Diagnostics (tests, debuggers, watchdogs — not for data access). */
 uint64_t ar_leaf_data_address(const ArRing *ring, int32_t leaf);
                               /* base address of the leaf's ring buffer:
-                                 a host may store fixed-width values
+                                 a host may write fixed-width values
                                  into the open row's slot directly,
                                  with no call per field (the slot is
                                  seq % capacity; set the validity bit
@@ -291,7 +291,7 @@ int64_t  ar_pool_oversized_count(const ArRing *ring, int32_t leaf);
  * row of a full ring makes the writer wait at once. lo below the
  * oldest readable row is raised to it (the set's lo says so: rows
  * recycled); hi above committed is lowered to it; an empty range
- * yields an empty set that pins nothing. The publish and archive
+ * yields an empty set that pins nothing. The publish and Parquet
  * paths pin the rows they send or write, usually a few.
  * REPORT_INVALID when hi < lo. */
 int ar_pin(ArRing *ring, int64_t lo, int64_t hi, ArRecordSet **out,

@@ -1,6 +1,6 @@
 // Package s3fake is an in-process S3 for the Go tests: the Go side of
 // the Python module's FakeS3. One HTTP server speaks the subset of the
-// S3 REST API the sinks and the ticket stores use, path-style, with S3
+// S3 REST API the sinks and the ticket archives use, path-style, with S3
 // SEMANTICS: atomic whole-object replace, immutable objects, no append,
 // ranged reads, prefix listing with continuation, and assembly through
 // a real multipart-upload state machine that enforces the >=5MB-per-
@@ -72,7 +72,7 @@ func (f *Server) Client() *s3.Client {
 		})
 }
 
-// Object answers a stored object's bytes, for assertions.
+// Object answers an archived object's bytes, for assertions.
 func (f *Server) Object(bucket, key string) ([]byte, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

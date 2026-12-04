@@ -144,7 +144,7 @@ type Ring struct {
 	wr       *C.Report // the writer's Report: one writer goroutine per ring
 	schema   *arrow.Schema
 	leaves   map[string]int32
-	info     []*leafInfo // by leaf index: the direct-store shape (direct.go)
+	info     []*leafInfo // by leaf index: the direct-archive shape (direct.go)
 	capacity int64
 	slot     int64 // the open row's slot, from RowBegin
 
@@ -354,7 +354,7 @@ func (r *Ring) RowBegin(block time.Duration) (int64, error) {
 	return int64(seq), nil
 }
 
-// The setters store straight into the open row's slot (direct.go): no
+// The setters archive straight into the open row's slot (direct.go): no
 // cgo call per field for fixed-width leaves. The refusals are the
 // core's, with the same status names and detail text.
 
@@ -366,7 +366,7 @@ func (r *Ring) SetI64(leaf int32, v int64) error {
 	if li.kind != kindPrim {
 		return r.invalidErr("field '%s': not an integer leaf", li.path)
 	}
-	if err := r.storeInt(li, r.slot, v, false, 0); err != nil {
+	if err := r.writeInt(li, r.slot, v, false, 0); err != nil {
 		return err
 	}
 	li.markValid(r.slot)
@@ -381,7 +381,7 @@ func (r *Ring) SetU64(leaf int32, v uint64) error {
 	if li.kind != kindPrim {
 		return r.invalidErr("field '%s': not an integer leaf", li.path)
 	}
-	if err := r.storeInt(li, r.slot, 0, true, v); err != nil {
+	if err := r.writeInt(li, r.slot, 0, true, v); err != nil {
 		return err
 	}
 	li.markValid(r.slot)
@@ -524,7 +524,7 @@ func (r *Ring) AppendRecord(rec arrow.RecordBatch) error {
 }
 
 // AppendRecordAt ingests at an absolute sequence number — the
-// attach-side alignment primitive (each wire batch carries the origin
+// reader's alignment primitive (each wire batch carries the origin
 // seq of its first row; appending there keeps the local ring on the
 // publisher's seq axis). A forward jump is a loud GAP that raises the
 // readable floor; a regression is an error. firstSeq -1 = next.
@@ -679,7 +679,7 @@ type RecordSet struct {
 	done bool
 }
 
-// Pin pins the rows [lo, hi) and no others: the publish and archive
+// Pin pins the rows [lo, hi) and no others: the publish and Parquet
 // paths' record set, the rows they send or write. Release (or Detach)
 // it. The writer meets this pin only after a whole ring of writes, and
 // then the holder is a leak; a pin on the oldest row of a full ring

@@ -8,42 +8,42 @@ What the view reads, all named by one ticket:
 
   finished files    the catalog version the ticket names (catalog_etag):
                     our code downloads exactly that version (boto3, one
-                    GET conditioned on the ETag; a directory store's file
+                    GET conditioned on the ETag; a directory archive's file
                     checked by size and time) to a local file, and DuckDB
                     attaches the local copy, reading the files' byte
-                    ranges from the store
+                    ranges from the archive
   unfinished files  the checkpoint versions the ticket lists, read
                     through the parquet_checkpoint extension
                     (read_parquet('pqc://<path>')), each up to the seam
   memory            duckdb_all only: the ring, rows after the seam
                     (same run only)
 
-The seam is the row where the view changes from the store to the ring.
+The seam is the row where the view changes from the archive to the ring.
 To the extent that rows are in the ring, the view uses them: the seam
-is the oldest row boundary the store has that is above the ring's
+is the oldest row boundary the archive has that is above the ring's
 oldest quarter (the core: sp_view_seam). A view uses the newest three quarters of
 the ring; the oldest quarter is the time a running query has before the
 writer reuses the rows after its seam. With the default ring of two row
 groups the ring always holds the unfinished row group, so the seam is
 the end of a finished row group: the view reads finished row groups
-from the store, each once, and never the rows a checkpoint adds. This
+from the archive, each once, and never the rows a checkpoint adds. This
 holds for a remote reader, whose ring is fed over Flight, and for the
 process that writes the stream, whose ring is the source. A view with
 no ring (duckdb_archive, or a reader not connected) has its seam at the
-ticket's stored_row.
+ticket's archived_row.
 
 The view's text names all three pieces and the seam, so a query never
 mixes two states. Our code replaces the view in one statement (CREATE
 OR REPLACE VIEW, on its own cursor of the caller's database) when the
 text must change: the seam moved (about once for each row group), the
 catalog changed, or a checkpoint version the text names has been
-replaced for half the time the store keeps it (the ticket's
+replaced for half the time the archive keeps it (the ticket's
 keep_seconds; a version is deleted that long after a newer one replaces
 it). A view with no ring follows every ticket. One background thread
 per view decides when: a live reader learns of every ticket write from
 the revision on its connection; a reader without one reads the ticket
 on the schedule its write time and beat give. A catalog or checkpoint
-version the store no longer holds means a newer ticket exists: the view
+version the archive no longer holds means a newer ticket exists: the view
 reads the ticket again.
 
 The rules are the core's (src/core/sp.h: THE VIEW): the seam, which
@@ -53,7 +53,7 @@ runs the statement and the thread.
 
 A view lives until view.close() or the end of the process. Closing its
 stream or its reader does not close it: the view goes on answering from
-the store, and looks at the store on the schedule above.
+the archive, and looks at the archive on the schedule above.
 
 The connection must load the parquet_checkpoint extension (_extension:
 opened with allow_unsigned_extensions). Views are closed at exit,
@@ -89,13 +89,13 @@ def _safe(s):
 
 
 class _Gone(Exception):
-    """The store holds a newer version than the ticket names."""
+    """The archive holds a newer version than the ticket names."""
 
 
 class TicketSource:
     """Where a reader's views get the stream's ticket and memory.
 
-    name, store:  the stream and the store it lives in.
+    name, archive:  the stream and the archive it lives in.
     ticket():     the current ticket, or None (no publisher).
     revisions:    an object with wait_ticket_revision(seen, timeout)
                   and ticket_revision (a live connection, or the
@@ -108,20 +108,20 @@ class TicketSource:
                   None: what a view places its seam by.
     """
 
-    def __init__(self, name, store, ticket=None, revisions=None, run=None,
+    def __init__(self, name, archive, ticket=None, revisions=None, run=None,
                  memory=None, window=None):
         self.name = name
-        self.store = store
-        self.ticket = ticket or (lambda: _tickets.get_ticket(store, name))
+        self.archive = archive
+        self.ticket = ticket or (lambda: _tickets.get_ticket(archive, name))
         self.revisions = revisions
         self.run = run or (lambda: None)
         self.memory = memory
         self.window = window
-        folder = _tickets.archive_dir(store, name)
+        folder = _tickets.stream_folder(archive, name)
         if folder is None:
             raise ValueError(
-                f"{name!r}: the archive views read the store, and this "
-                f"reader has none: connect(name, store=...), or pass store=")
+                f"{name!r}: the archive views read the archive, and this "
+                f"reader has none: connect(name, archive=...), or pass archive=")
         self.folder = folder if folder.endswith("/") else folder + "/"
 
 
@@ -133,7 +133,7 @@ class _MemoryProxy:
     is past the row after the seam: the ring no longer held the rows the
     query needed. Read a chunk at a time through Ring.iter_chunks, zero
     copy: nothing is pinned until the scan reaches memory, which in a
-    query over the store may be seconds in, and then only the chunk in
+    query over the archive may be seconds in, and then only the chunk in
     hand. (2026-10-27 a whole-window pin held for such a query stalled
     the writer; a copy patched it; the chunk read retires the copy.)
     A reader with no connection yet scans an empty memory."""
@@ -249,9 +249,9 @@ def _close_all():
 atexit.register(_close_all)
 
 
-class StoreView:
-    """One DuckDB view over a stream's store (duckdb_archive) or its
-    store and memory (duckdb_all). See the module docstring."""
+class ArchiveView:
+    """One DuckDB view over a stream's archive (duckdb_archive) or its
+    archive and memory (duckdb_all). See the module docstring."""
 
     def __init__(self, con, source, name, schema, with_memory, row_ids=False):
         from . import _extension
@@ -359,7 +359,7 @@ class StoreView:
 
     def _catalog(self, etag, exact):
         """The alias of the attached catalog copy for `etag` (None when
-        the ticket names none). exact=False: the store's current
+        the ticket names none). exact=False: the archive's current
         catalog, whatever its version (no publisher, no ticket)."""
         if exact and etag is None:
             return None
@@ -391,7 +391,7 @@ class StoreView:
                               f"detaching an old catalog copy: {e}")
 
     def _give_duckdb_s3(self, folder):
-        """The S3 secret DuckDB reads the store with: boto3's current
+        """The S3 secret DuckDB reads the archive with: boto3's current
         credentials (an assumed role included), scoped to the bucket."""
         from parquet_checkpoint import _s3
         bucket = folder[len("s3://"):].split("/", 1)[0]
@@ -480,7 +480,7 @@ class StoreView:
 
 def _fetch_catalog(folder, etag, dest):
     """Copy the catalog version `etag` (None: the current one) to
-    `dest`. Returns the version copied, or None when the store holds no
+    `dest`. Returns the version copied, or None when the archive holds no
     catalog or (etag given) another version."""
     if folder.startswith("s3://"):
         import botocore.exceptions

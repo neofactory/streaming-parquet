@@ -25,7 +25,7 @@ class Leaf:
 
     kind: 'prim'  fixed-width value, one element per row; `code` is the
                   struct/memoryview format char ('e' = float16, which
-                  memoryview.cast cannot address -- stored via
+                  memoryview.cast cannot address -- archived via
                   struct.pack into the byte view)
           'bytes' fixed-width blob per row (decimal, fixed_size_binary)
           'bool'  bit-packed values
@@ -58,7 +58,7 @@ _PRIM_CODE = {pa.int8(): ('b', 1), pa.int16(): ('h', 2),
 
 def _fixed_prim_code(t):
     """(struct code, itemsize) for a fixed-width primitive Arrow type,
-    or None. Temporal types store their raw integer ticks."""
+    or None. Temporal types archive their raw integer ticks."""
     if t in _PRIM_CODE:
         return _PRIM_CODE[t]
     if pa.types.is_timestamp(t) or pa.types.is_time64(t) \

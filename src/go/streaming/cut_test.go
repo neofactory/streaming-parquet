@@ -18,7 +18,7 @@ func TestCut(t *testing.T) {
 	defer tel.Close()
 	dir := t.TempDir()
 	s, err := tel.CreateStream("t/cut", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
-		Store: dir, Parquet: &ParquetOptions{}})
+		Archive: dir, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +57,8 @@ func TestCut(t *testing.T) {
 			t.Fatalf("files hold %v (first row * 100 + rows), want %v", firsts, want)
 		}
 	}
-	if st := s.ArchiveState(); st.Failing || st.LostRows != 0 {
-		t.Fatalf("archive state after the cuts: %+v", st)
+	if st := s.ArchiveState(); st.Failing || s.lostRows() != 0 {
+		t.Fatalf("archive state after the cuts: %+v, lost rows %d", st, s.lostRows())
 	}
 }
 
@@ -76,7 +76,7 @@ func TestCutWhenNotRecording(t *testing.T) {
 	writeRows(t, s, 0, 10)
 	s.Cut()
 	s.CutLabel("X")
-	if st := s.ArchiveState(); st.Failing || st.File != "" {
+	if st := s.ArchiveState(); (st != nil && st.Failing) || s.InProgressParquetFile() != "" {
 		t.Fatalf("a cut on a stream with no files: %+v", st)
 	}
 }

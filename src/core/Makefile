@@ -65,14 +65,14 @@ leaks: arrow_ring.c arrow_ring.h arrow_ring_san_test.c pqc.c pqc_upload.c pqc.h 
 # ---- fuzz: mutation drivers, no libFuzzer runtime needed (macOS) ----
 fuzz: fuzz-pqc fuzz-sp
 
-# pqc's reader and footer shift take bytes from the store: real
+# pqc's reader and footer shift take bytes from the archive: real
 # checkpoints and footers (pqc_corpus/, made by make_corpus.py), mutated.
 fuzz-pqc: pqc.c pqc_upload.c pqc.h report.h pqc_test_calls.h pqc_fuzz.c
 	$(CC) $(SAN) -DFUZZ_STANDALONE -o pqc_fuzz_bin pqc.c pqc_upload.c pqc_fuzz.c
 	python3 ../../tests/parquet_checkpoint/make_corpus.py
 	./pqc_fuzz_bin $${FUZZ_ITERS:-200000} pqc_corpus
 
-# sp's ticket reader takes text from the store, and its catalog takes
+# sp's ticket reader takes text from the archive, and its catalog takes
 # parquet footers: real tickets and footers (sp_corpus/), mutated.
 fuzz-sp: sp.c sp_catalog.c sqlite3.inc sp.h report.h sp_test_calls.h sp_fuzz.c
 	$(CC) $(SAN) -o sp_fuzz_bin sp.c sp_catalog.c sp_fuzz.c -lm -lpthread

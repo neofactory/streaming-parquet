@@ -1,18 +1,18 @@
 """The option objects and the named results of the public API.
 
-Options, given once at create_stream / attach:
+Options, given once at create_stream / connect:
 
     MemoryOptions(rows, segment_bytes)
     ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds,
-                   upload_seconds, compression, catalog_copy_seconds)
+                   archive_seconds, compression, catalog_copy_seconds)
 
 A name that ends in Options is given; a name that ends in State is read
 back.
 
 Results, read whenever a host wants them:
 
-    ArchiveState   the first copy's standing
-    UploadState    the S3 upload's standing
+    LocalDirState  the local dir's standing
+    ArchiveState   the archive's standing
     MemoryState    what the stream holds in memory
     View           a DuckDB view registered on a connection
 
@@ -38,18 +38,23 @@ class MemoryOptions:
 
 @dataclass(frozen=True)
 class ParquetOptions:
-    """How a stream's rows are written to parquet. Where is the store
-    and the spool, given to create_stream; this is the tuning.
+    """How a stream's rows are written to parquet. Where is the archive
+    and the local dir, given to create_stream; this is the tuning.
 
-    checkpoint_seconds: the tail-checkpoint cadence; crash loss is at
-            most this many seconds. None = durability per row group.
+    checkpoint_seconds: the interval of the checkpoints; a crash of the
+            program loses at most this many seconds. None = a
+            checkpoint with each row group only.
     row_group_rows: rows per parquet row group. None = DuckDB's
             122,880. Also sizes the ring at two row groups when MemoryOptions
             gives no rows.
     row_group_seconds: also end a row group after this long. None =
-            size-bound only.
-    upload_seconds: cadence of the pass that moves the spool's files to a
-            bucket store.
+            by rows only.
+    archive_seconds: the interval of the pass that copies the local dir
+            to the archive: the archive is at most this far behind. A
+            finished file is also copied at once (a cut does not wait
+            for the interval). With no local dir every checkpoint goes
+            straight to the archive, and this is only the interval at
+            which a failed write of the catalog is tried again.
     compression: dict forwarded to the parquet writer (compression,
             compression_level, use_dictionary, column_encoding).
     catalog_copy_seconds: the interval of the catalog's dated copies,
@@ -59,51 +64,61 @@ class ParquetOptions:
     checkpoint_seconds: Optional[float] = None
     row_group_rows: Optional[int] = None
     row_group_seconds: Optional[float] = None
-    upload_seconds: float = 5.0
+    archive_seconds: float = 5.0
     compression: dict = field(default_factory=dict)
     catalog_copy_seconds: Optional[float] = 86400.0
 
 
 @dataclass(frozen=True)
-class ArchiveState:
-    """The first copy's standing. A failing first copy means rows are
-    durable nowhere but the ring. lost_rows never resets. `file` is the
-    name of the file open right now, or None when none is: the next
-    committed row then opens a new one (a host stamps header state onto
-    the rows it writes while that is so, so the state lands in the new
-    file's first records). catalog_error: the catalog's last failure, None
-    when it lists every finished file (or the stream keeps none); a
-    failing catalog loses no rows, readers just see the newest files
-    late."""
+class LocalDirState:
+    """The local dir's standing: the writes of a stream that has one.
+    A failing local dir means rows are nowhere but the ring.
+    location: the stream's folder in the local dir."""
     failing: bool
     error: Optional[str]
-    lost_rows: int
     location: Optional[str]
-    file: Optional[str] = None
-    catalog_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
-class UploadState:
-    """The S3 upload's standing. pending: files ended locally whose
-    remote copy is not yet assembled."""
+class ArchiveState:
+    """The archive's standing.
+
+    failing, error: the last write to the archive failed, and why. For
+        a stream with a local dir that is the copy from it, and loses
+        nothing: the rows wait in the local dir. For a stream with no
+        local dir it is the writes themselves: rows are nowhere but
+        the ring.
+    location: the stream's folder in the archive.
+    not_archived: the names of the files finished in the local dir that
+        the archive does not have whole yet (always empty with no
+        local dir).
+    catalog_error: the catalog's last failure, None when it lists every
+        finished file (or the stream keeps none); a failing catalog
+        loses no rows, readers just see the newest files late."""
     failing: bool
     error: Optional[str]
-    pending: list
+    location: Optional[str]
+    not_archived: list = field(default_factory=list)
+    catalog_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class MemoryState:
     """What the stream holds in memory right now.
 
-    rows:            committed rows readable from memory
-    rows_unarchived: of those, rows not yet written to the archive
-                     (0 for a reader with no archive of its own)
-    capacity:        rows the ring can hold
+    rows:                committed rows readable from memory
+    rows_only_in_memory: of those, rows in no file yet, in the local dir
+                         or in the archive (0 for a reader with no
+                         archive of its own)
+    capacity:            rows the ring can hold
+    lost_rows:           rows that left memory before they were written
+                         to a file, since the stream began. It never
+                         resets. 0 for a stream that writes no files.
     """
     rows: int
-    rows_unarchived: int
+    rows_only_in_memory: int
     capacity: int
+    lost_rows: int = 0
 
 
 class View:

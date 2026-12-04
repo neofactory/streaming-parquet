@@ -4,7 +4,7 @@ and over, and reports when a wait comes back more than a second late.
 A late wake means the whole process was held: another thread kept the
 Python lock (a C call that does not release it), or the process was
 paused. Its timestamps line up with other slow things in the log (an
-S3 upload taking 5 s in one attempt, 2026-10-27 on the box). Two wakes
+S3 write taking 5 s in one attempt, 2026-10-27 on the box). Two wakes
 a second, nothing else.
 """
 

@@ -1,27 +1,27 @@
 """Stream: a local publishing stream -- an arrow_ring Ring with a name,
-a ticket heartbeat in the discovery root, Flight fan-out, and parquet
-archival.
+a ticket heartbeat in the archive, Flight fan-out, and parquet files.
 
 The writer is only for very fast, low-latency operations. It fills rows
 with get_mutable_row, from_wire or append. commit() triggers worker
 threads inside the library to forward the data, write the files, and
 do everything slow; cut() triggers them too. A reader, in any thread,
 calls one of the reader verbs (the Stream reads the same way an
-Attached does), and it all just works.
+Connection does), and it all just works.
 
 How commit triggers the work (_publish): compare the committed count
 with three cursors and submit at most one task per kind to the worker
 pool -- the Flight push, the parquet write or tail checkpoint, the
-upload pass. The push task sends everything from the Flight cursor to
+archive pass. The push task sends everything from the Flight cursor to
 the committed count at the moment it runs, and commit submits it only
-when none is pending, so a slow sink gets fewer, larger batches and a
+when none is waiting, so a slow sink gets fewer, larger batches and a
 fast sink gets a row per push, with nothing configured. The time-driven
-work on a quiet stream (the tail checkpoint, the upload retry, the
+work on a quiet stream (the tail checkpoint, the next archive pass, the
 ticket beat) runs on the stream's heartbeat thread, which wakes on the
-shortest of its cadences. Slow operations never run on a caller's
+shortest of its intervals. Slow operations never run on a caller's
 thread.
 """
 
+import os
 import threading
 import time
 
@@ -30,7 +30,8 @@ import pyarrow as pa
 import parquet_checkpoint
 
 from ._diag import _diag
-from ._options import MemoryOptions, ParquetOptions, UploadState
+from ._options import (MemoryOptions, ParquetOptions, LocalDirState,
+                       ArchiveState)
 from ._stream_data import _StreamData
 from ._worker_pool import get_pool
 from ._files import (Files, KEEP_LABEL, DEFAULT_ROW_GROUP_ROWS,  # noqa: F401
@@ -57,20 +58,21 @@ class Stream:
     """A local publishing stream. Create via streaming_parquet.create_stream()."""
 
     #: the heartbeat thread never sleeps longer than this between its
-    #: time-due checks, whatever the cadences say
+    #: time-due checks, whatever the intervals say
     HEARTBEAT_MAX_WAIT_S = 60.0
 
     def __init__(self, name, schema, flight_server, port, run,
-                 memory=None, parquet=None, store=None, writer=None,
+                 memory=None, parquet=None, archive=None, local_dir=None,
+                 writer=None,
                  owner=None, make_writer=None, nowhere=None, publish=True,
                  claim=None):
         """`run`: this writer's start time (_clock.run_start()), the same
         value the writer records in its files. `writer`: the
-        ParquetWriter the caller built for this stream's store and
-        spool, or None for a stream created with no parquet options.
+        ParquetWriter the caller built for this stream's archive and
+        local_dir, or None for a stream created with no parquet options.
         `make_writer(options)`: builds that writer later, for the first
         start_parquet of such a stream; `nowhere`: why it cannot (no
-        store and no spool), or None. `owner`: the held ownership
+        archive and no local_dir), or None. `owner`: the held ownership
         (_owner.claim), released at close; None on an internal stream
         that writes no parquet, and `claim()` takes it when the stream
         is published or starts a file. `publish`: other processes can
@@ -80,7 +82,8 @@ class Stream:
         self.name = name
         self.schema = schema
         self._memory = memory
-        self._store = store
+        self._archive = archive
+        self._local_dir = local_dir
         row_group_rows = parquet.row_group_rows if parquet else None
         ring_rows, row_group_rows = _ring_sizes(name, memory.rows,
                                                 row_group_rows)
@@ -94,7 +97,7 @@ class Stream:
         self._ring.hold_lines = True
         self._flight_server = flight_server
         self._port = port
-        self._ticket_root = store
+        self._ticket_root = archive
         # The run: this writer's start time, one per publisher
         # incarnation. A subscriber that sees it change knows the seq
         # axis restarted (publisher respawn) and resyncs instead of
@@ -110,24 +113,27 @@ class Stream:
         self._lock = threading.Lock()
 
         a = parquet or ParquetOptions()
-        # The S3 upload: every upload_seconds, while a file is live or
-        # pending, one upload pass goes to the upload lane.
-        self._remote = writer._remote if writer is not None else None
-        self._upload_seconds = a.upload_seconds
-        self._upload_mono = None          # last upload pass submitted
-        self._upload_queued = False       # one pass queued at a time
-        self._upload_failing = False      # for transition logging
-        self._upload_error = None         # the last failure's text
+        # The archive pass of a stream with a local dir and an archive:
+        # every archive_seconds while the archive does not have a file
+        # whole, and at once when a file is ended, one pass goes to the
+        # archive lane.
+        self._archive_sink = writer._archive_sink if writer is not None else None
+        self._archive_seconds = a.archive_seconds
+        self._archive_pass_mono = None    # last archive pass submitted
+        self._archive_pass_queued = False # one pass queued at a time
+        self._archive_failing = False     # the last pass failed
+        self._archive_error = None        # the last failure's text
 
         # The files: the write plan, the pins and the writes (_files).
         # What is the stream's own comes in as functions: its writer
-        # lock, its ticket after a write, its upload and its beat.
+        # lock, its ticket after a write, its archive pass and its beat.
         self._files = Files(
             name, self._data, ring_rows, self._lock, options=parquet,
             writer=writer, make_writer=make_writer, nowhere=nowhere,
             own=self._own, publish=self._publish,
             writer_made=self._writer_made, options_set=self._options_set,
-            wrote=self._wrote, started=self._write_ticket)
+            wrote=self._wrote, started=self._write_ticket,
+            ended=self._file_ended)
 
         self._set_beat()
 
@@ -135,34 +141,35 @@ class Stream:
         self._closed = False
         self._first_write_logged = False
 
-        # The reader face: a Stream reads the same way an Attached does
+        # The reader face: a Stream reads the same way a Connection does
         # (its archive views get their ticket from this writer, in
         # memory, and are set up once the ticket is: _view_source).
-        from ._attach import Attached
-        self._face = Attached(data=self._data, feeder=None, on_close=None,
-                              archive_dir=self._archive_location,
-                              unarchived=self._rows_unarchived,
+        from ._connect import Connection
+        self._face = Connection(data=self._data, feeder=None, on_close=None,
+                              archive_location=self._archive_location,
+                              only_in_memory=self._rows_only_in_memory,
+                              lost_rows=lambda: self._files.lost_rows,
                               run=lambda: self._run)
 
         # The heartbeat thread: the ticket beat, and the time-due work on
-        # a stream committing nothing (the tail checkpoint, the upload
-        # retry). Always runs; the ticket part only with a root.
+        # a stream committing nothing (the tail checkpoint, the next
+        # archive pass). Always runs; the ticket part only with a root.
         if not publish:
             _diag.info(f"[{self.name}] internal stream -- no ticket, not "
                        f"served to other processes")
         elif self._ticket_root is not None:
             _diag.info(f"[{self.name}] ticket heartbeat starting: "
                        f"{self._ticket_root}/tickets/{self.name} "
-                       f"(on each change of the stored data, at least "
+                       f"(on each change of the archived data, at least "
                        f"every {self._beat_seconds:g}s; stale after "
                        f"{self._stale_after:g}s; host={_get_local_ip()}, "
                        f"port={self._port})")
         else:
-            _diag.info(f"[{self.name}] no store given "
-                       f"(store= / $STREAMING_PARQUET_STORE) -- no ticket; "
+            _diag.info(f"[{self.name}] no archive given "
+                       f"(archive= / $STREAMING_PARQUET_ARCHIVE) -- no ticket; "
                        f"the stream is local + direct-ticket only")
         # The ticket: written by _write_ticket only, under its own lock,
-        # right after each upload and catalog upload and at least every
+        # right after each archive pass and catalog write and at least every
         # beat. `revision` counts this run's ticket writes; every Flight
         # batch carries it, so a live reader knows at once to re-read.
         self._ticket_lock = threading.Lock()
@@ -185,16 +192,16 @@ class Stream:
 
     def _set_beat(self):
         """The ticket's beat: the longest gap between ticket writes, the
-        cadence at which the store's data changes -- the upload interval
-        for a bucket behind a spool, else the checkpoint interval (the
-        upload interval when there is none). The heartbeat writes the
-        ticket when the stored state changes, and at least once a beat.
+        interval at which the archive's data changes -- archive_seconds
+        for an archive behind a local dir, else the checkpoint interval
+        (archive_seconds when there is none). The heartbeat writes the
+        ticket when the archived state changes, and at least once a beat.
         With it, when a reader may call this writer dead: the one rule
         (three beats, at least 30 seconds), written into the ticket."""
-        if self._remote is None and self._checkpoint_seconds is not None:
+        if self._archive_sink is None and self._checkpoint_seconds is not None:
             self._beat_seconds = self._checkpoint_seconds
         else:
-            self._beat_seconds = self._upload_seconds
+            self._beat_seconds = self._archive_seconds
         self._stale_after = parquet_checkpoint.dead_after(self._beat_seconds)
 
     # --- the files' state, as the rest of the stream reads it -------------
@@ -220,18 +227,18 @@ class Stream:
         """The first writer, built by a start_parquet of a stream
         created with none. Under the lock."""
         writer.on_ticket = self._write_ticket
-        self._remote = writer._remote
+        self._archive_sink = writer._archive_sink
 
     def _options_set(self, options):
-        """New parquet options: the upload's cadence and the ticket's
-        beat follow. Under the lock."""
-        self._upload_seconds = options.upload_seconds
+        """New parquet options: the archive pass's interval and the
+        ticket's beat follow. Under the lock."""
+        self._archive_seconds = options.archive_seconds
         self._set_beat()
 
     def _wrote(self):
-        """A write landed in the first copy. Without an upload the first
-        copy is the store: the ticket says so now."""
-        if self._remote is None:
+        """A write landed where the writer writes. With no copy to make
+        that is where readers read: the ticket says so now."""
+        if self._archive_sink is None:
             self._write_ticket()
 
     @property
@@ -243,16 +250,16 @@ class Stream:
 
     @property
     def _ticket(self):
-        """The ticket: who writes the stream, how often the store's data
+        """The ticket: who writes the stream, how often the archive's data
         changes and when a reader should call the writer dead, what the
-        store holds of this run, and the files there still unfinished:
+        archive holds of this run, and the files there still unfinished:
         each as the path of its newest checkpoint version (an object
         written once and never changed; a superseded one stays
         keep_seconds, 10 minutes, so a reader holding a slightly old
         ticket can still open it). `files` says of each unfinished file
         where it sits on the stream's row numbers (first_row), how many
         of its rows are in finished row groups (final_rows) and how many
-        it has (rows): what a view needs to change from the store to
+        it has (rows): what a view needs to change from the archive to
         its ring at a row the ring still holds, with no download.
         `unfinished` is the same paths alone."""
         from ._clock import now as _now
@@ -282,19 +289,19 @@ class Stream:
     def _view_source(self):
         """The TicketSource for views over this stream in this process:
         the ticket as this writer holds it, its revisions, its run and
-        its ring. None without a ticket (no store)."""
+        its ring. None without a ticket (no archive)."""
         if self._ticket_root is None:
             return None
         from ._views import TicketSource
         return TicketSource(
-            self.name, self._store,
+            self.name, self._archive,
             ticket=lambda: self._ticket if self._ticket_revision else None,
             revisions=self, run=lambda: self._run,
             memory=self._data.iter_chunks, window=self._data.window)
 
     def _write_ticket(self):
         """Write the ticket if what it says changed or a beat passed.
-        True when the store's ticket says the current state (written
+        True when the archive's ticket says the current state (written
         now, or already). Every write raises the revision and tells
         connected readers (an empty batch carrying it)."""
         if self._ticket_root is None:
@@ -341,13 +348,13 @@ class Stream:
         """The ticket without its write time: what a change is judged by."""
         p = self._parquet
         if p is not None:
-            stored_row, stored_at, files, catalog_etag = p.store_ticket()
-            where = p.store_location()
+            archived_row, archived_at, files, catalog_etag = p.archived_ticket()
+            where = p.archive_location()
             files = [dict(f, checkpoint=f"{where}{f['checkpoint']}")
                      for f in files]
             keep_seconds = p.superseded_keep_s
         else:
-            stored_row, stored_at, files = -1, None, []
+            archived_row, archived_at, files = -1, None, []
             catalog_etag = None
             keep_seconds = None
         # `unfinished`, the checkpoint paths alone, is what a reader from
@@ -358,9 +365,9 @@ class Stream:
                 "beat_seconds": self._beat_seconds,
                 "stale_after": self._stale_after,
                 "checkpoint_seconds": self._checkpoint_seconds,
-                "upload_seconds": (self._upload_seconds
-                                 if self._remote is not None else None),
-                "stored_row": stored_row, "stored_at": stored_at,
+                "archive_seconds": (self._archive_seconds
+                                 if self._archive_sink is not None else None),
+                "archived_row": archived_row, "archived_at": archived_at,
                 "unfinished": unfinished, "files": files,
                 "keep_seconds": keep_seconds,
                 "catalog_etag": catalog_etag}
@@ -381,7 +388,7 @@ class Stream:
         return self._published
 
     def publish(self):
-        """Let other processes find the stream (its ticket in the store)
+        """Let other processes find the stream (its ticket in the archive)
         and read it (the Flight server). Takes the stream's writer lock;
         raises, naming the holder, when another writer has it."""
         if self._closed:
@@ -392,7 +399,7 @@ class Stream:
                 return
             self._flight_server.register_stream(self.name, self.schema, self)
             self._published = True
-            self._ticket_last_state = None      # the next write goes to the store
+            self._ticket_last_state = None      # the next write goes to the archive
         _diag.info(f"[{self.name}] published")
         self._write_ticket()
 
@@ -422,8 +429,8 @@ class Stream:
 
     def commit(self):
         """Freeze allocated rows: visible to readers at once. Then the
-        publish step (memory stores and queue puts): the Flight push, the
-        parquet write when due, the upload pass when due are submitted to
+        publish step (memory writes and queue puts): the Flight push, the
+        parquet write when due, the archive pass when due are submitted to
         the worker pool. Nothing slow runs here."""
         count = self._ring.commit()
         if count > 0:
@@ -480,35 +487,89 @@ class Stream:
         if self._flight_server is not None:
             self._flight_server.notify(self.name)
         with self._lock:
-            archive = self._files.committed(committed)
-            upload = self._upload_due()
-            if upload:
-                self._upload_queued = True
-                self._upload_mono = time.monotonic()
-        if archive:
+            write = self._files.committed(committed)
+            archive_pass = self._archive_pass_due()
+            if archive_pass:
+                self._archive_pass_queued = True
+                self._archive_pass_mono = time.monotonic()
+        if write:
             self._files.submit(committed)
-        if upload:
-            self._pool.submit("upload", self.name, self._do_upload)
+        if archive_pass:
+            self._pool.submit("archive", self.name, self._do_archive_pass)
 
     # --- the archive's standing ---------------------------------------------
 
-    def archive_state(self):
-        """The first copy's standing, for a daemon's display and status.
-        A failing first copy means rows are durable nowhere but the ring."""
-        return self._files.archive_state()
+    # --- where the rows are: the local dir and the archive -----------------
 
-    def get_durable_row_number(self):
-        """The number of the newest row that is in a written piece of a
-        file or in a checkpoint, and -1 when no row is there yet. With
-        a spool that is the copy on the local disk: upload_state() says
-        what the bucket has. A program that must acknowledge its input
-        only when the row is safe (a queue consumer) notes
-        get_newest_row_number() after its commit, and waits until this
-        number reaches it. The number moves when the library's worker
-        has written, a moment after the commit; a write fault shows in
-        archive_state(). A row committed while parquet was off is in no
-        file: the number passes it when a later row is written."""
-        return self._files.durable_row_number()
+    def local_dir_state(self):
+        """The local dir's standing (LocalDirState), for a program's
+        display and status; None for a stream with no local dir. A
+        failing local dir means rows are nowhere but the ring."""
+        if self._local_dir is None:
+            return None
+        w = self._files.write_state()
+        return LocalDirState(
+            failing=w.failing, error=w.error,
+            location=os.path.join(self._local_dir, "streams", self.name))
+
+    def archive_state(self):
+        """The archive's standing (ArchiveState); None for a stream with
+        no archive. With a local dir it is the copy from the local dir
+        to the archive: a failure of it loses nothing, the rows wait in
+        the local dir, and not_archived names the finished files that
+        wait. With no local dir it is the writes themselves: a failure
+        means rows are nowhere but the ring."""
+        if self._archive is None:
+            return None
+        w = self._files.write_state()
+        location = _tickets.stream_folder(self._archive, self.name)
+        if self._local_dir is None:
+            return ArchiveState(failing=w.failing, error=w.error,
+                                location=location, not_archived=[],
+                                catalog_error=w.catalog_error)
+        p = self._parquet
+        return ArchiveState(
+            failing=self._archive_failing, error=self._archive_error,
+            location=location,
+            not_archived=p.get_not_archived() if p is not None else [],
+            catalog_error=w.catalog_error)
+
+    def get_local_dir_row_number(self):
+        """The number of the newest row that is in the local dir, in a
+        written piece of a file or in a checkpoint; -1 when no row is
+        there yet, and for a stream with no local dir. A program that
+        must acknowledge its input only when the row is safe on this
+        machine (a queue consumer) notes get_newest_row_number() after
+        its commit, and waits until this number reaches it. The number
+        moves when the library's worker has written, a moment after the
+        commit; a write fault shows in local_dir_state(). A row
+        committed while parquet was off is in no file: the number
+        passes it when a later row is written."""
+        if self._local_dir is None:
+            return -1
+        return self._files.written_row_number()
+
+    def get_archive_row_number(self):
+        """The number of the newest row that is in the archive, in a
+        written piece of a file or in a checkpoint; -1 when no row is
+        there yet, and for a stream with no archive. With a local dir
+        it moves at each archive pass, and after a cut it reaches the
+        cut's last row when the finished file is in the archive. With
+        no local dir it moves at each checkpoint. A fault shows in
+        archive_state()."""
+        if self._archive is None:
+            return -1
+        if self._local_dir is None:
+            return self._files.written_row_number()
+        p = self._parquet
+        return p.archived_ticket()[0] if p is not None else -1
+
+    def get_in_progress_parquet_file(self):
+        """The name of the Parquet file open right now, or None when
+        none is: the next committed row then opens a new one (a host
+        stamps header state onto the rows it writes while that is so,
+        so the state lands in the new file's first records)."""
+        return self._files.write_state().file
 
     def get_newest_row_number(self):
         """The number of the newest committed row, and -1 when there is
@@ -517,59 +578,64 @@ class Stream:
         return self._ring.newest_seq
 
     def _archive_location(self):
-        return self._files.location()
+        """The stream's folder in the archive, None with no archive."""
+        return _tickets.stream_folder(self._archive, self.name)
 
-    # --- the S3 upload ------------------------------------------------------
+    # --- the archive pass ---------------------------------------------------
 
-    def _upload_due(self):
-        if self._remote is None or self._parquet is None or self._upload_queued:
+    def _archive_pass_due(self):
+        if (self._archive_sink is None or self._parquet is None
+                or self._archive_pass_queued):
             return False
-        if not self._parquet.get_in_flight() and self._parquet._remote_swept:
+        if not self._parquet.get_archive_owed() and self._parquet._archive_recovered:
             return False
-        return (self._upload_mono is None
-                or time.monotonic() - self._upload_mono >= self._upload_seconds)
+        return (self._archive_pass_mono is None
+                or time.monotonic() - self._archive_pass_mono >= self._archive_seconds)
 
-    def _submit_upload(self, on_done=None):
+    def _submit_archive_pass(self, on_done=None):
         with self._lock:
-            self._upload_queued = True
-            self._upload_mono = time.monotonic()
-        self._pool.submit("upload", self.name, self._do_upload, on_done=on_done)
+            self._archive_pass_queued = True
+            self._archive_pass_mono = time.monotonic()
+        self._pool.submit("archive", self.name, self._do_archive_pass, on_done=on_done)
 
-    def _do_upload(self):
-        with self._lock:
-            self._upload_queued = False
-        try:
-            self._parquet.upload()
-        except Exception as e:
-            self._upload_error = str(e)
-            if not self._upload_failing:
-                _diag.warning(f"[{self.name}] remote upload failing: {e}")
-                self._upload_failing = True
+    def _file_ended(self):
+        """A file was ended (a cut, a stop, a start's mark, the size
+        limit), on the parquet lane. With a local dir and an archive,
+        one archive pass goes now: the finished file is archived
+        without waiting for the interval. A pass that fails is tried
+        again at the interval, not at once."""
+        if self._archive_sink is None or self._archive_pass_queued:
             return
-        if self._upload_failing:
-            _diag.info(f"[{self.name}] remote upload recovered")
-            self._upload_failing = False
-            self._upload_error = None
-        self._write_ticket()            # right after the upload
+        self._submit_archive_pass()
 
-    def upload_state(self):
-        """The S3 upload's standing: None without a remote."""
-        if self._remote is None:
-            return None
-        return UploadState(failing=self._upload_failing, error=self._upload_error,
-                           pending=self._parquet.get_pending())
+    def _do_archive_pass(self):
+        with self._lock:
+            self._archive_pass_queued = False
+        try:
+            self._parquet.archive_pass()
+        except Exception as e:
+            self._archive_error = str(e)
+            if not self._archive_failing:
+                _diag.warning(f"[{self.name}] the archive pass is failing: {e}")
+                self._archive_failing = True
+            return
+        if self._archive_failing:
+            _diag.info(f"[{self.name}] the archive pass recovered")
+            self._archive_failing = False
+            self._archive_error = None
+        self._write_ticket()            # right after the pass
 
     # --- memory -----------------------------------------------------------
 
-    def _rows_unarchived(self):
-        """Committed rows not yet on disk: everything past the last
-        durability point. On a stream that never archives, everything."""
-        return self._files.rows_unarchived()
+    def _rows_only_in_memory(self):
+        """Committed rows in no file yet: everything past the last
+        checkpoint. On a stream that writes no files, everything."""
+        return self._files.rows_only_in_memory()
 
     def memory_state(self):
         return self._face.memory_state()
 
-    # --- the archive's boundaries -----------------------------------------------
+    # --- the boundaries of the files ----------------------------------------
 
     def cut(self, label=KEEP_LABEL):
         """End the current file at the last committed row; the next
@@ -606,7 +672,7 @@ class Stream:
         options for the next start_parquet."""
         self._files.stop()
 
-    # --- reading: a Stream reads the same way an Attached does -------------
+    # --- reading: a Stream reads the same way a Connection does -------------
 
     def newest_row(self):
         return self._face.newest_row()
@@ -620,12 +686,12 @@ class Stream:
     def duckdb_live(self, con, name=None, row_ids=False):
         return self._face.duckdb_live(con, name=name, row_ids=row_ids)
 
-    def duckdb_archive(self, con, name=None, store=None, row_ids=False):
-        return self._face.duckdb_archive(con, name=name, store=store,
+    def duckdb_archive(self, con, name=None, archive=None, row_ids=False):
+        return self._face.duckdb_archive(con, name=name, archive=archive,
                                          row_ids=row_ids)
 
-    def duckdb_all(self, con, name=None, store=None, row_ids=False):
-        return self._face.duckdb_all(con, name=name, store=store,
+    def duckdb_all(self, con, name=None, archive=None, row_ids=False):
+        return self._face.duckdb_all(con, name=name, archive=archive,
                                      row_ids=row_ids)
 
     # --- Lifecycle -----------------------------------------------------------
@@ -663,31 +729,31 @@ class Stream:
         else:
             step("parquet-close", t0)
 
-        # The closing upload pass: with the link up, the last file's
-        # remote copy is assembled before we return. With it down, the
-        # file stays pending locally and the next start's boot sweep
+        # The closing archive pass: with the link up, the last file is
+        # finished in the archive before we return. With it down, the
+        # file stays in the local dir and the next start's recovery
         # finishes it.
-        if self._remote is not None:
-            uploaded = threading.Event()
+        if self._archive_sink is not None:
+            archived = threading.Event()
             t0 = time.monotonic()
-            self._submit_upload(on_done=uploaded.set)
+            self._submit_archive_pass(on_done=archived.set)
             for _ in range(3):               # 3 s, a progress line a second
-                if uploaded.wait(timeout=1.0):
+                if archived.wait(timeout=1.0):
                     break
-                doing = self._parquet.uploading_now()
+                doing = self._parquet.archiving_now()
                 if doing:
                     _diag.info(f"[{self.name}] close: {doing}, "
                                f"{time.monotonic() - t0:.0f} s so far")
-            if not uploaded.is_set():
-                doing = self._parquet.uploading_now() or "the upload pass"
+            if not archived.is_set():
+                doing = self._parquet.archiving_now() or "the archive pass"
                 msg = (f"[{self.name}] close: still {doing} after "
                        f"{time.monotonic() - t0:.0f} s; the file is complete "
-                       f"in the local spool ({self._parquet.get_dir()}) and "
-                       f"the next start finishes the upload")
+                       f"in the local dir ({self._parquet.get_dir()}) and "
+                       f"the next start archives it")
                 _diag.warning(msg)
-                step("upload-wait TIMEOUT", t0)
+                step("archive-wait TIMEOUT", t0)
             else:
-                step("upload", t0)
+                step("archive", t0)
 
         # The catalog lists the last file before the stream goes, when it
         # can in a few seconds; otherwise its pass stops between two files
@@ -764,13 +830,13 @@ class Stream:
     # --- Internal: heartbeat --------------------------------------------------
 
     def _heartbeat_wait(self):
-        """The shortest cadence among the stream's time-driven jobs."""
+        """The shortest interval among the stream's time-driven jobs."""
         waits = [self.HEARTBEAT_MAX_WAIT_S]
         if self._ticket_root is not None:
             waits.append(self._beat_seconds)
-        waits.extend(self._files.cadences())
-        if self._remote is not None:
-            waits.append(self._upload_seconds)
+        waits.extend(self._files.intervals())
+        if self._archive_sink is not None:
+            waits.append(self._archive_seconds)
         return max(0.01, min(waits) / 2.0)
 
     def _heartbeat_loop(self):
@@ -778,11 +844,11 @@ class Stream:
         while not stop.is_set():
             # the lines the ring's core made on the writer's thread
             self._ring.log_lines()
-            # the beat: the ticket at least every beat (the uploads write
-            # it as they land; this covers a stream with nothing new)
+            # the beat: the ticket at least every beat (the archive passes
+            # write it as they land; this covers a stream with nothing new)
             self._write_ticket()
             # The time-due part of the publish step: a quiet stream's
-            # tail checkpoint, the upload retry. Cheap when nothing is due.
+            # tail checkpoint, the next archive pass. Cheap when nothing is due.
             try:
                 self._publish()
             except Exception as e:

@@ -75,7 +75,7 @@ func main() {
 	t0 := time.Now()
 	last := time.Now()
 	for time.Since(t0) < time.Duration(seconds)*time.Second {
-		rec := makeRec(n, 1200) // ~12k rows/s at 100ms cadence
+		rec := makeRec(n, 1200) // ~12k rows/s at 100ms interval
 		if err := r.AppendRecord(rec); err != nil {
 			panic(err)
 		}

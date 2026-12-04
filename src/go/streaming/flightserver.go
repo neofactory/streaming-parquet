@@ -68,7 +68,7 @@ type flightStream struct {
 // sideData is what each answer carries beside its rows: the stream row
 // number of its first row and the writer's ticket revision, 16 bytes
 // little-endian. A reader that sees the revision change reads the
-// ticket again: that is how a view learns at once what the store holds.
+// ticket again: that is how a view learns at once what the archive holds.
 func sideData(firstRow, revision int64) [16]byte {
 	var meta [16]byte
 	binary.LittleEndian.PutUint64(meta[:8], uint64(firstRow))

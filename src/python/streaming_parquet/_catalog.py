@@ -1,6 +1,6 @@
 """The catalog: one DuckLake catalog per stream, listing its finished files.
 
-    <store>/streams/<name>/catalog.sqlite
+    <archive>/streams/<name>/catalog.sqlite
 
 A SQLite database that holds a DuckLake 1.0 catalog (src/core/sp.h: THE
 CATALOG). One table, `data`, whose files are the stream's finished
@@ -10,20 +10,20 @@ the catalog holds each file's row count and each column's minimum and
 maximum.
 
 The core writes the catalog; this module does the reads and writes. No
-writer needs DuckDB. A pass brings the catalog's bytes from the store,
+writer needs DuckDB. A pass brings the catalog's bytes from the archive,
 lists the stream's finished files, reads the footer of each file the
 catalog lacks (a file's last 64 KB in one read; a longer footer takes a
 second read), gives it to the core, and publishes the new bytes. On a
-bucket the upload succeeds only if the stored object's ETag is still
-the one this writer last saw (a create-only upload the first time); a
+bucket the write succeeds only if the ETag of the object there is still
+the one this writer last saw (a create-only write the first time); a
 refusal means someone else changed it, so the writer fetches it again,
-reconciles and retries. A directory store's catalog is replaced
+reconciles and retries. A directory archive's catalog is replaced
 atomically (os.replace), so a reader holding the old file keeps reading
 the old file.
 
 The files are the source of truth. Every pass reconciles: it lists the
-stream's finished files in the store and adds each one the catalog
-lacks, so a crash between a file finishing and its catalog upload, a
+stream's finished files in the archive and adds each one the catalog
+lacks, so a crash between a file finishing and the catalog's write, a
 leftover finished at start, and the files already in a bucket all come
 out the same way. A folder that holds only a catalog of the earlier
 kind (catalog.ducklake, a DuckDB file) gets a new catalog.sqlite from
@@ -33,7 +33,7 @@ A first pass over a full bucket reads one footer per file, so each pass
 runs on a thread of its own, never on the worker pool that carries
 Flight pushes and parquet writes. A stream has at most one pass queued
 or running; different streams' passes run at the same time (one thread
-for all of them made the streams' uploads wait on each other: 4 s of
+for all of them made the streams' passes wait on each other: 4 s of
 one publisher's exit on 2026-11-02). A pass with many files reports its
 progress every few seconds, on the console and in the log. A stream's
 close stops its pass between two files (stop()); the next start's
@@ -43,7 +43,7 @@ Dated copies, catalog.<YYYYMMDD-HHMMSS>.sqlite beside it, keep the
 catalog's history: once the copy interval has passed since the newest
 copy, the next pass copies the published catalog, but only if it
 differs from that copy (a bucket copies the object itself; nothing is
-uploaded twice). The interval counts from the newest copy's own name,
+written twice). The interval counts from the newest copy's own name,
 so a restart makes no extra copy.
 
 A file with a column the table lacks adds it, so no column is ever
@@ -176,7 +176,7 @@ class _S3Published:
 
 
 class _DirPublished:
-    """The catalog file in a directory store, replaced atomically. Its
+    """The catalog file in a directory archive, replaced atomically. Its
     ETag is size and modification time: one writer per stream (_owner)
     makes a comparison enough."""
 
@@ -234,13 +234,15 @@ class _DirPublished:
         os.replace(dest + ".tmp", dest)
 
     def list_names(self):
-        return os.listdir(os.path.dirname(self.path))
+        folder = os.path.dirname(self.path)
+        # a folder nothing was written to yet holds nothing, as in a bucket
+        return os.listdir(folder) if os.path.isdir(folder) else []
 
 
 class Catalog:
     """One stream's catalog, as its writer maintains it.
 
-    folder:    the stream's folder in the store, ending in '/': a local
+    folder:    the stream's folder in the archive, ending in '/': a local
                directory, or s3://bucket/streams/<name>/.
     retry_s:   after a failed pass, the next one waits this long.
     copy_s:    the dated copies' interval; None = no copies.
@@ -268,7 +270,7 @@ class Catalog:
         self._cat = None                # the core's catalog, from the published bytes
         self._failed_mono = None
         self._done = threading.Event()
-        self.etag = None                # the published catalog's, after our last upload
+        self.etag = None                # the published catalog's, after our last write
         self.error = None               # the last pass's failure, None when fine
         self.files = 0                  # files the published catalog lists
         self.progress = (0, 0)          # (registered, to register) in this pass
@@ -280,7 +282,7 @@ class Catalog:
 
     # ---- what the stream calls -------------------------------------------
 
-    def set_cadence(self, retry_s, copy_s):
+    def set_interval(self, retry_s, copy_s):
         """The retry wait and the dated copies' interval, from now on."""
         self._retry_s = retry_s
         self._copy_s = copy_s
@@ -292,7 +294,7 @@ class Catalog:
         self._stop.set()
 
     def file_finished(self):
-        """A file finished in the store: a pass is owed."""
+        """A file finished in the archive: a pass is owed."""
         with self._lock:
             self._wanted = True
         self.poke()
@@ -374,7 +376,7 @@ class Catalog:
                     break
                 except Conflict as e:
                     _diag.warning(f"[{self.name}] catalog: {e} changed since "
-                                  f"this writer's last upload; fetching it "
+                                  f"this writer's last write; fetching it "
                                   f"again and reconciling")
                     self._cat = None
                 except _Stopped as e:
@@ -485,15 +487,17 @@ class Catalog:
                 footer = self._published.span(path, size - 8 - n, n)
                 if len(footer) != n:
                     raise _core.CatalogError(
-                        f"the footer is {n} bytes and the store gave "
+                        f"the footer is {n} bytes and the archive gave "
                         f"{len(footer)}")
             cat.add(path, size, footer)
         except _core.CatalogError as e:
             raise RuntimeError(str(e)) from None
 
     def _list_finished(self):
-        """Full paths of the stream's finished files in the store, by name."""
+        """Full paths of the stream's finished files in the archive, by name."""
         if self._bucket is None:
+            if not os.path.isdir(self.folder):
+                return []       # nothing was written there yet, as in a bucket
             names = [n for n in os.listdir(self.folder)
                      if n.endswith(".parquet")
                      and os.path.isfile(os.path.join(self.folder, n))]

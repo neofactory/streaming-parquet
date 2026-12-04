@@ -11,7 +11,7 @@ import (
 // Every fixed-width kind written through the direct path and read back
 // through the core's checked getters: the bytes land where the core
 // expects them, nulls and the width refusals included.
-func TestDirectStoresReadBackThroughCore(t *testing.T) {
+func TestDirectWritesReadBackThroughCore(t *testing.T) {
 	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "i8", Type: arrow.PrimitiveTypes.Int8, Nullable: false},
 		{Name: "i32", Type: arrow.PrimitiveTypes.Int32, Nullable: true},

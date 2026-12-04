@@ -3,7 +3,7 @@
     python3 docs/checkpoint_cost_check.py
 
 It runs the writer (parquet_checkpoint.CheckpointWriter, with the
-encodings a stream gets by default) on a stream made here, into a store
+encodings a stream gets by default) on a stream made here, into an archive
 in memory that keeps S3's rules, and counts every byte the writer
 sends. Then it gives the model the sizes of that stream and prints the
 two side by side.
@@ -35,8 +35,8 @@ ROW_GROUP_ROWS = 122_880
 CHECKPOINTS = 240                   # one hour
 
 
-class CountingStore(FakeS3):
-    """FakeS3 that counts the bytes sent to it: every object stored,
+class CountingArchive(FakeS3):
+    """FakeS3 that counts the bytes sent to it: every object archived,
     and every part of an assembly that S3 cannot copy for itself."""
 
     def __init__(self):
@@ -79,9 +79,9 @@ def rows(schema, first, count):
 def run_writer():
     """Returns what the writer sent and the sizes the model needs."""
     schema = make_schema()
-    store = CountingStore()
+    archive = CountingArchive()
     writer = CheckpointWriter(
-        "check.parquet", schema, sink=store, checkpoint_every_write=False,
+        "check.parquet", schema, sink=archive, checkpoint_every_write=False,
         compression="zstd", compression_level=9, use_dictionary=False,
         column_encoding=default_encodings(schema))
     final_rows, tail_rows = 0, 0
@@ -90,24 +90,24 @@ def run_writer():
     for _ in range(CHECKPOINTS):
         tail_rows += NEW_ROWS
         if tail_rows >= ROW_GROUP_ROWS:
-            before = store.sent
+            before = archive.sent
             writer.write_table(rows(schema, final_rows, ROW_GROUP_ROWS))
             final_rows += ROW_GROUP_ROWS
             tail_rows -= ROW_GROUP_ROWS
             if row_group_kb is None:
-                row_group_kb = (store.sent - before) / 1000
-        before = store.sent
+                row_group_kb = (archive.sent - before) / 1000
+        before = archive.sent
         writer.checkpoint(rows(schema, final_rows, tail_rows) if tail_rows else None)
-        reader = CheckpointReader(writer.ckpt_name, store)
-        size = len(store.get(writer.ckpt_name)) / 1000
+        reader = CheckpointReader(writer.ckpt_name, archive)
+        size = len(archive.get(writer.ckpt_name)) / 1000
         if first_object_kb is None:
-            first_object_kb = (store.sent - before) / 1000 - size
+            first_object_kb = (archive.sent - before) / 1000 - size
         listed.append(len(reader.manifest))
         checkpoint_kb.append(size)
         groups = final_rows // ROW_GROUP_ROWS
         most_small = max(most_small, len(reader.manifest) - groups)
     writer.close()
-    return dict(sent_kb=store.sent / 1000, first_object_kb=first_object_kb,
+    return dict(sent_kb=archive.sent / 1000, first_object_kb=first_object_kb,
                 row_group_kb=row_group_kb, listed=listed,
                 checkpoint_kb=checkpoint_kb, most_small=most_small)
 

@@ -1,10 +1,10 @@
 """The model behind docs/checkpoint-cost.md: the bytes a writer puts in
-the store, per checkpoint, under four designs. The package does
+the archive, per checkpoint, under four designs. The package does
 steps_bytes; `before` is what it did until 2026-11-09.
 
     python3 docs/checkpoint_cost_model.py        # prints the tables of the document
 
-It is arithmetic, not a test of the package: it reads no store and
+It is arithmetic, not a test of the package: it reads no archive and
 writes no file. One run is one unfinished file, written for RUN_HOURS
 at a constant row rate, with a checkpoint every CHECKPOINT_S.
 
@@ -26,7 +26,7 @@ The four designs:
   groups_only  no checkpoints: a row group is written when it is full.
                Same objects and byte rules as steps_bytes.
 
-Sizes are those of one stream, measured in its store on 2026-11-09:
+Sizes are those of one stream, measured in its archive on 2026-11-09:
 55 columns, 100 rows per second, a checkpoint every 15 seconds. The
 other row rates scale the rows only. See "How the numbers were made"
 in the document.
@@ -263,7 +263,7 @@ def main():
                            "The rows of the unfinished row group", "The footer"), split):
         print(f"| {name} | {kb(part)} | {100 * part / sum(split):.0f}% |")
 
-    print("\nTable 2. KB put in the store per checkpoint interval.\n")
+    print("\nTable 2. KB put in the archive per checkpoint interval.\n")
     print("| Rows/s | New rows | Before | Steps, by time | Now: steps, by time or bytes | Row groups only |")
     print("|---|---|---|---|---|---|")
     for rate in RATES:

@@ -438,7 +438,7 @@ class Ring:
     def pin(self, lo, hi):
         """Pin the rows [lo, hi) and no others: a frozen record set
         for a caller that knows which rows it needs (the publish and
-        archive paths: the rows they send or write). The writer meets
+        Parquet paths: the rows they send or write). The writer meets
         this pin only after a whole ring of writes, and then the
         holder is a leak; a pin on the oldest row of a full ring makes
         the writer wait at once. lo below the oldest readable row is
@@ -551,7 +551,7 @@ class Ring:
         """Append a pyarrow RecordBatch with this ring's schema.
 
         at_seq places the batch at an absolute sequence number (the
-        attach-side alignment primitive: keep the local ring on the
+        reader's alignment primitive: keep the local ring on the
         publisher's seq axis). A forward jump is a loud GAP that
         raises the readable floor; a regression is an error. None =
         next expected."""
@@ -617,7 +617,7 @@ class Ring:
         return memoryview(ffi.buffer(ffi.cast("void *", addr), nbytes))
 
     def _make_setter(self, i):
-        """The leaf's store, shaped as a descriptor __set__(self, row,
+        """The leaf's archive, shaped as a descriptor __set__(self, row,
         value): fixed-width leaves write into a memoryview of the leaf's
         buffer at row._slot and set the validity bit themselves -- no
         call into C per field. memoryview is strict: an out-of-range

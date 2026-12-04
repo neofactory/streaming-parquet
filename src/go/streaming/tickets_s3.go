@@ -38,29 +38,29 @@ func parseS3Root(root string) (bucket, prefix string, ok bool) {
 	return bucket, prefix, true
 }
 
-type s3Store struct {
+type s3Archive struct {
 	client *s3.Client
 	bucket string
 	prefix string // "" or "dir/"
 }
 
-func newS3Store(client *s3.Client, bucket, prefix string) *s3Store {
-	return &s3Store{client: client, bucket: bucket, prefix: prefix}
+func newS3Archive(client *s3.Client, bucket, prefix string) *s3Archive {
+	return &s3Archive{client: client, bucket: bucket, prefix: prefix}
 }
 
-// newDefaultS3Store builds the store on the standard AWS configuration
+// newDefaultS3Archive builds the archive on the standard AWS configuration
 // chain (environment, profile, instance or task role).
-func newDefaultS3Store(bucket, prefix string) (*s3Store, error) {
+func newDefaultS3Archive(bucket, prefix string) (*s3Archive, error) {
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("ticket root s3://%s: %w", bucket, err)
 	}
-	return newS3Store(s3.NewFromConfig(cfg), bucket, prefix), nil
+	return newS3Archive(s3.NewFromConfig(cfg), bucket, prefix), nil
 }
 
-func (s *s3Store) key(name string) string { return s.prefix + "tickets/" + name + ".json" }
+func (s *s3Archive) key(name string) string { return s.prefix + "tickets/" + name + ".json" }
 
-func (s *s3Store) put(name string, t Ticket) error {
+func (s *s3Archive) put(name string, t Ticket) error {
 	b, err := ticketText(&t)
 	if err != nil {
 		return err
@@ -70,7 +70,7 @@ func (s *s3Store) put(name string, t Ticket) error {
 	return err
 }
 
-func (s *s3Store) get(name string) (*Ticket, error) {
+func (s *s3Archive) get(name string) (*Ticket, error) {
 	out, err := s.client.GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket), Key: aws.String(s.key(name))})
 	var missing *types.NoSuchKey
@@ -92,7 +92,7 @@ func (s *s3Store) get(name string) (*Ticket, error) {
 	return t, nil
 }
 
-func (s *s3Store) delete(name string) error {
+func (s *s3Archive) delete(name string) error {
 	_, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket), Key: aws.String(s.key(name))})
 	return err
@@ -100,7 +100,7 @@ func (s *s3Store) delete(name string) error {
 
 // hasFolder asks for one key under each of the folder's two prefixes:
 // at most two small list requests.
-func (s *s3Store) hasFolder(folder string) (bool, error) {
+func (s *s3Archive) hasFolder(folder string) (bool, error) {
 	for _, prefix := range []string{s.prefix + "tickets/" + folder + "/",
 		s.prefix + "streams/" + folder + "/"} {
 		out, err := s.client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
@@ -116,7 +116,7 @@ func (s *s3Store) hasFolder(folder string) (bool, error) {
 	return false, nil
 }
 
-func (s *s3Store) list() ([]string, error) {
+func (s *s3Archive) list() ([]string, error) {
 	var names []string
 	base := s.prefix + "tickets/"
 	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{

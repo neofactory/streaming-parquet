@@ -123,19 +123,19 @@ static inline void t_lock_refusal(const char *who, const char *path, const char 
 }
 /* the decision, with its message: the error of a refusal, the warning
  * line of a take-over */
-static inline int t_ownership(const char *who, const char *name, const char *store,
+static inline int t_ownership(const char *who, const char *name, const char *archive,
                        const SpTicket *ticket, const char *host, double now,
                        double if_absent, char *msg, size_t n) {
     int decision = -1;
     t_at_wall(now);
-    sp_ownership(who, name, store, ticket, host, if_absent, &decision, &T);
+    sp_ownership(who, name, archive, ticket, host, if_absent, &decision, &T);
     if (msg && n)
         snprintf(msg, n, "%s", T.status ? T.error : T.lines ? T.line[0].text : "");
     return decision;
 }
-static inline void t_ownership_unread(const char *name, const char *store,
+static inline void t_ownership_unread(const char *name, const char *archive,
                                const char *why, char *msg, size_t n) {
-    sp_ownership_unread(name, store, why, &T);
+    sp_ownership_unread(name, archive, why, &T);
     if (msg && n) snprintf(msg, n, "%s", T.lines ? T.line[0].text : "");
 }
 
@@ -163,57 +163,57 @@ static inline void t_writes_plan(SpWrites *w, int force, int64_t lo, int64_t hi,
     sp_writes_plan(w, force, lo, hi, out);
 }
 
-/* ---- the store: `wall` for the ticket's time, `now` monotonic ---- */
-static inline SpStore *t_store_new(double keep) {
-    SpStore *s = NULL;
-    sp_store_new(keep, &s, &T);
+/* ---- the archive: `wall` for the ticket's time, `now` monotonic ---- */
+static inline SpArchive *t_archive_new(double keep) {
+    SpArchive *s = NULL;
+    sp_archive_new(keep, &s, &T);
     return s;
 }
-static inline int t_store_set_keep_seconds(SpStore *s, double keep) {
-    return t_err(sp_store_set_keep_seconds(s, keep, &T), NULL, 0);
+static inline int t_archive_set_keep_seconds(SpArchive *s, double keep) {
+    return t_err(sp_archive_set_keep_seconds(s, keep, &T), NULL, 0);
 }
-static inline int t_store_begins(SpStore *s, const char *file, int64_t first) {
-    return t_err(sp_store_begins(s, file, first, &T), NULL, 0);
+static inline int t_archive_begins(SpArchive *s, const char *file, int64_t first) {
+    return t_err(sp_archive_begins(s, file, first, &T), NULL, 0);
 }
-static inline int t_store_covers(SpStore *s, const char *file, int64_t version,
+static inline int t_archive_covers(SpArchive *s, const char *file, int64_t version,
                           const char *ckpt, int64_t final_rows, int64_t rows) {
-    return t_err(sp_store_covers(s, file, version, ckpt, final_rows, rows, &T), NULL, 0);
+    return t_err(sp_archive_covers(s, file, version, ckpt, final_rows, rows, &T), NULL, 0);
 }
-static inline int t_store_stored(SpStore *s, const char *file, int64_t version,
+static inline int t_archive_archived(SpArchive *s, const char *file, int64_t version,
                           const char *ckpt, int64_t rows, double wall) {
     t_at_wall(wall);
-    return t_err(sp_store_stored(s, file, version, ckpt, rows, &T), NULL, 0);
+    return t_err(sp_archive_archived(s, file, version, ckpt, rows, &T), NULL, 0);
 }
-static inline int t_store_finished(SpStore *s, const char *file) {
-    return t_err(sp_store_finished(s, file, &T), NULL, 0);
+static inline int t_archive_finished(SpArchive *s, const char *file) {
+    return t_err(sp_archive_finished(s, file, &T), NULL, 0);
 }
-static inline int t_store_awaits(SpStore *s, const char *file) {
-    return t_err(sp_store_awaits(s, file, &T), NULL, 0);
+static inline int t_archive_awaits(SpArchive *s, const char *file) {
+    return t_err(sp_archive_awaits(s, file, &T), NULL, 0);
 }
-static inline int t_store_catalog(SpStore *s, const char *version) {
-    return t_err(sp_store_catalog(s, version, &T), NULL, 0);
+static inline int t_archive_catalog(SpArchive *s, const char *version) {
+    return t_err(sp_archive_catalog(s, version, &T), NULL, 0);
 }
-static inline int t_store_dropped(SpStore *s, double now) {
+static inline int t_archive_dropped(SpArchive *s, double now) {
     t_at_mono(now);
-    return sp_store_dropped(s);
+    return sp_archive_dropped(s);
 }
-static inline const char *t_store_due(const SpStore *s, double now, int32_t index) {
+static inline const char *t_archive_due(const SpArchive *s, double now, int32_t index) {
     t_at_mono(now);
-    return sp_store_due(s, index);
+    return sp_archive_due(s, index);
 }
-static inline int t_store_discarded(SpStore *s, const char *file) {
-    return t_err(sp_store_discarded(s, file, &T), NULL, 0);
+static inline int t_archive_discarded(SpArchive *s, const char *file) {
+    return t_err(sp_archive_discarded(s, file, &T), NULL, 0);
 }
-static inline int t_store_fill(const SpStore *s, SpTicket *t, const char *where,
+static inline int t_archive_fill(const SpArchive *s, SpTicket *t, const char *where,
                         char *err, size_t n) {
-    return t_err(sp_store_fill(s, t, where, &T), err, n);
+    return t_err(sp_archive_fill(s, t, where, &T), err, n);
 }
 
 /* ---- the reader ---- */
 static inline SpReader *t_reader_new(const char *who, const char *name,
-                              const char *store, int direct) {
+                              const char *archive, int direct) {
     SpReader *r = NULL;
-    sp_reader_new(who, name, store, direct, &r, &T);
+    sp_reader_new(who, name, archive, direct, &r, &T);
     if (r) t_forget(r);
     return r;
 }

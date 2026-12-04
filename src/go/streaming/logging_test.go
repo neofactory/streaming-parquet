@@ -36,7 +36,7 @@ func TestLoggerOfTheConfig(t *testing.T) {
 	}
 	defer tel.Close()
 	s, err := tel.CreateStream("t/log", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
-		Store: t.TempDir(), Parquet: &ParquetOptions{}})
+		Archive: t.TempDir(), Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestLoggerOfTheConfig(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// a stream with no store says that it has no ticket
+	// a stream with no archive says that it has no ticket
 	local, err := tel.CreateStream("t/log-local", testSchema(), StreamOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestLoggerOfTheConfig(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		"level=INFO", "[t/log] catalog: listed 1 file(s), 1 in all",
-		"[t/log-local] no store configured",
+		"[t/log-local] no archive configured",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("the logger did not get %q:\n%s", want, got)

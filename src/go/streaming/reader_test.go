@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func waitState(t *testing.T, a *Attached, want string) {
+func waitState(t *testing.T, a *Connection, want string) {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	for a.State() != want {
@@ -23,7 +23,7 @@ func waitState(t *testing.T, a *Attached, want string) {
 // a name in a folder that exists, and a name with no folder, wait.
 func TestConnectFolderRule(t *testing.T) {
 	root := t.TempDir()
-	tel, err := newProcess(processConfig{Store: root})
+	tel, err := newProcess(processConfig{Archive: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,9 +31,9 @@ func TestConnectFolderRule(t *testing.T) {
 
 	_, err = tel.Connect("no/such/place", ConnectOptions{})
 	if err == nil {
-		t.Fatal("Attach waited for a name in no folder")
+		t.Fatal("Connect waited for a name in no folder")
 	}
-	for _, part := range []string{`Connect("no/such/place"): the folder no/such does not exist in the store`,
+	for _, part := range []string{`Connect("no/such/place"): the folder no/such does not exist in the archive`,
 		"made the first time a writer of a stream under no/such runs",
 		"check the path"} {
 		if !strings.Contains(err.Error(), part) {
@@ -67,8 +67,8 @@ func TestConnectFolderRule(t *testing.T) {
 // A waiting reader finds a stream this process creates later and reads
 // its ring in place (an internal stream: no ticket, no Flight). When
 // the stream closes the reader waits again, and finds the next one.
-func TestAttachFindsLocalStream(t *testing.T) {
-	tel, err := newProcess(processConfig{Store: t.TempDir()})
+func TestConnectFindsLocalStream(t *testing.T) {
+	tel, err := newProcess(processConfig{Archive: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}

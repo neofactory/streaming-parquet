@@ -75,10 +75,10 @@ int sp_lock_record(int64_t pid, const char *host, int64_t port,
                    Report *report);
 int sp_lock_refusal(const char *who, const char *lock_path,
                     const char *holder, size_t holder_len, Report *report);
-int sp_ownership(const char *who, const char *name, const char *store,
+int sp_ownership(const char *who, const char *name, const char *archive,
                  const SpTicket *ticket, const char *host,
                  double if_absent, int *decision, Report *report);
-int sp_ownership_unread(const char *name, const char *store,
+int sp_ownership_unread(const char *name, const char *archive,
                         const char *why, Report *report);
 typedef struct SpWrites SpWrites;
 typedef struct { int kind; int64_t lo, hi; int64_t lost; } SpWrite;
@@ -98,31 +98,31 @@ int sp_writes_on(const SpWrites *w);
 int64_t sp_writes_cursor(const SpWrites *w);
 int64_t sp_writes_planned(const SpWrites *w);
 int64_t sp_writes_lost(const SpWrites *w);
-typedef struct SpStore SpStore;
-int sp_store_new(double keep_seconds, SpStore **out, Report *report);
-void sp_store_free(SpStore *s);
-int sp_store_set_keep_seconds(SpStore *s, double keep_seconds,
+typedef struct SpArchive SpArchive;
+int sp_archive_new(double keep_seconds, SpArchive **out, Report *report);
+void sp_archive_free(SpArchive *s);
+int sp_archive_set_keep_seconds(SpArchive *s, double keep_seconds,
                               Report *report);
-double sp_store_keep_seconds(const SpStore *s);
-int sp_store_begins(SpStore *s, const char *file, int64_t first_row,
+double sp_archive_keep_seconds(const SpArchive *s);
+int sp_archive_begins(SpArchive *s, const char *file, int64_t first_row,
                     Report *report);
-int sp_store_covers(SpStore *s, const char *file, int64_t version,
+int sp_archive_covers(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t final_rows, int64_t rows,
                     Report *report);
-int sp_store_stored(SpStore *s, const char *file, int64_t version,
+int sp_archive_archived(SpArchive *s, const char *file, int64_t version,
                     const char *checkpoint, int64_t rows, Report *report);
-int sp_store_finished(SpStore *s, const char *file, Report *report);
-int sp_store_awaits(SpStore *s, const char *file, Report *report);
-int sp_store_listed(SpStore *s, const char *file);
-int sp_store_catalog(SpStore *s, const char *version, Report *report);
-int sp_store_dropped(SpStore *s);
-const char *sp_store_due(const SpStore *s, int32_t index);
-int sp_store_discarded(SpStore *s, const char *file, Report *report);
-int64_t sp_store_stored_row(const SpStore *s);
-int sp_store_stored_at(const SpStore *s, double *wall);
-int sp_store_fill(const SpStore *s, SpTicket *t, const char *where,
+int sp_archive_finished(SpArchive *s, const char *file, Report *report);
+int sp_archive_awaits(SpArchive *s, const char *file, Report *report);
+int sp_archive_listed(SpArchive *s, const char *file);
+int sp_archive_catalog(SpArchive *s, const char *version, Report *report);
+int sp_archive_dropped(SpArchive *s);
+const char *sp_archive_due(const SpArchive *s, int32_t index);
+int sp_archive_discarded(SpArchive *s, const char *file, Report *report);
+int64_t sp_archive_archived_row(const SpArchive *s);
+int sp_archive_archived_at(const SpArchive *s, double *wall);
+int sp_archive_fill(const SpArchive *s, SpTicket *t, const char *where,
                   Report *report);
-int32_t sp_store_files(const SpStore *s);
+int32_t sp_archive_files(const SpArchive *s);
 typedef struct SpReader SpReader;
 typedef struct {
     int action;
@@ -130,7 +130,7 @@ typedef struct {
     int fresh_ring;
     double wait_seconds;
 } SpStep;
-int sp_reader_new(const char *who, const char *name, const char *store,
+int sp_reader_new(const char *who, const char *name, const char *archive,
                   int direct, SpReader **out, Report *report);
 void sp_reader_free(SpReader *r);
 const char *sp_reader_folder(const SpReader *r);
@@ -336,7 +336,7 @@ def _from_dict(ticket):
 
 def _to_dict(t):
     """The ticket dict of a core ticket: every member the core writes,
-    None for one that is unknown; `archive` only when it is known."""
+    None for one that is unknown."""
     out = {}
     integer = ffi.new("int64_t *")
     number = ffi.new("double *")
@@ -348,8 +348,6 @@ def _to_dict(t):
             value = integer[0] if lib.sp_ticket_integer(t, field, integer) else None
         else:
             value = number[0] if lib.sp_ticket_number(t, field, number) else None
-        if key == "archive" and value is None:
-            continue
         out[key] = value
     files = []
     cp = ffi.new("const char **")
@@ -427,13 +425,13 @@ def lock_refusal(who, lock_path, holder):
     return _error(r)
 
 
-def ownership(who, name, store, ticket, host, if_absent):
+def ownership(who, name, archive, ticket, host, if_absent):
     """The ticket check: (OWN | TAKE_OVER | REFUSED, message). ticket is
-    the store's ticket dict, None for none. The message is the refusal,
+    the archive's ticket dict, None for none. The message is the refusal,
     or the warning to log for a take-over."""
     t = _from_dict(ticket) if ticket is not None else ffi.NULL
     r, decision = _report(), ffi.new("int *")
-    rc = lib.sp_ownership(who.encode(), name.encode(), str(store).encode(),
+    rc = lib.sp_ownership(who.encode(), name.encode(), str(archive).encode(),
                           t, str(host).encode(), if_absent, decision, r)
     if rc == _REPORT_REFUSED:
         return REFUSED, _error(r)
@@ -441,10 +439,10 @@ def ownership(who, name, store, ticket, host, if_absent):
     return decision[0], " ".join(text for _, text in _lines(r))
 
 
-def ownership_unread(name, store, why):
+def ownership_unread(name, archive, why):
     """The warning for a ticket the host could not read."""
     r = _report()
-    _check(lib.sp_ownership_unread(name.encode(), str(store).encode(),
+    _check(lib.sp_ownership_unread(name.encode(), str(archive).encode(),
                                    str(why).encode("utf-8", "replace"), r),
            r, ValueError)
     return " ".join(text for _, text in _lines(r))
@@ -469,7 +467,7 @@ class Writes:
         self.set_options(row_group_rows, row_group_seconds, checkpoint_seconds)
 
     def set_options(self, row_group_rows, row_group_seconds, checkpoint_seconds):
-        """The cadences from now on; None seconds = none."""
+        """The intervals from now on; None seconds = none."""
         r = _report()
         opt = lambda v: ffi.NULL if v is None else ffi.new("double *", v)
         _check(lib.sp_writes_set_options(self._w, row_group_rows,
@@ -514,75 +512,75 @@ class Writes:
         return lib.sp_writes_lost(self._w)
 
 
-# ---- what the store holds (src/core/sp.h: WHAT THE STORE HOLDS) --------------
+# ---- what the archive holds (src/core/sp.h: WHAT THE ARCHIVE HOLDS) --------------
 
-class Store:
-    """What the store holds of one stream's run, for its ticket, and
+class Archive:
+    """What the archive holds of one stream's run, for its ticket, and
     when a file's old checkpoints are deleted. The caller's lock covers
-    every call. The core stamps stored_at with its wall clock and counts
+    every call. The core stamps archived_at with its wall clock and counts
     the keep time on its monotonic clock."""
 
     def __init__(self, keep_seconds):
-        r, out = _report(), ffi.new("SpStore **")
-        _check(lib.sp_store_new(keep_seconds, out, r), r, ValueError)
-        self._s = ffi.gc(out[0], lib.sp_store_free)
+        r, out = _report(), ffi.new("SpArchive **")
+        _check(lib.sp_archive_new(keep_seconds, out, r), r, ValueError)
+        self._s = ffi.gc(out[0], lib.sp_archive_free)
 
     @property
     def keep_seconds(self):
-        return lib.sp_store_keep_seconds(self._s)
+        return lib.sp_archive_keep_seconds(self._s)
 
     @keep_seconds.setter
     def keep_seconds(self, seconds):
         r = _report()
-        _check(lib.sp_store_set_keep_seconds(self._s, seconds, r), r,
+        _check(lib.sp_archive_set_keep_seconds(self._s, seconds, r), r,
                ValueError)
 
     def begins(self, file, first_row):
         r = _report()
-        _check(lib.sp_store_begins(self._s, file.encode(), first_row, r),
+        _check(lib.sp_archive_begins(self._s, file.encode(), first_row, r),
                r, ValueError)
 
     def covers(self, file, version, checkpoint, final_rows, rows):
         r = _report()
-        _check(lib.sp_store_covers(self._s, file.encode(), version,
+        _check(lib.sp_archive_covers(self._s, file.encode(), version,
                                    checkpoint.encode(), final_rows, rows, r),
                r, ValueError)
 
-    def stored(self, file, version, checkpoint, rows):
+    def archived(self, file, version, checkpoint, rows):
         r = _report()
-        _check(lib.sp_store_stored(self._s, file.encode(), version,
+        _check(lib.sp_archive_archived(self._s, file.encode(), version,
                                    checkpoint.encode(), rows, r),
                r, ValueError)
 
     def finished(self, file):
         r = _report()
-        _check(lib.sp_store_finished(self._s, file.encode(), r), r, ValueError)
+        _check(lib.sp_archive_finished(self._s, file.encode(), r), r, ValueError)
 
     def awaits(self, file):
         r = _report()
-        _check(lib.sp_store_awaits(self._s, file.encode(), r), r, ValueError)
+        _check(lib.sp_archive_awaits(self._s, file.encode(), r), r, ValueError)
 
     def listed(self, file):
         """True when the file was awaiting its catalog: it leaves the
         ticket."""
-        return bool(lib.sp_store_listed(self._s, file.encode()))
+        return bool(lib.sp_archive_listed(self._s, file.encode()))
 
     def catalog(self, version):
         """The catalog version the ticket names from now on; in the same
         step as listed() for the files that version lists."""
         r = _report()
-        _check(lib.sp_store_catalog(
+        _check(lib.sp_archive_catalog(
             self._s, version.encode() if version is not None else ffi.NULL,
             r), r, ValueError)
 
     def dropped(self):
-        return lib.sp_store_dropped(self._s)
+        return lib.sp_archive_dropped(self._s)
 
     def due(self):
         """The files whose checkpoints are to delete now."""
         out, i = [], 0
         while True:
-            p = lib.sp_store_due(self._s, i)
+            p = lib.sp_archive_due(self._s, i)
             if p == ffi.NULL:
                 return out
             out.append(ffi.string(p).decode())
@@ -590,24 +588,24 @@ class Store:
 
     def discarded(self, file):
         r = _report()
-        _check(lib.sp_store_discarded(self._s, file.encode(), r), r,
+        _check(lib.sp_archive_discarded(self._s, file.encode(), r), r,
                ValueError)
 
     def state(self, where=""):
-        """(stored_row, stored_at, files, keep_seconds, catalog_etag) as
+        """(archived_row, archived_at, files, keep_seconds, catalog_etag) as
         the ticket holds them; each file's checkpoint is where + its
         object name."""
         t = _new_ticket()
         r = _report()
-        _check(lib.sp_store_fill(self._s, t, where.encode(), r), r,
+        _check(lib.sp_archive_fill(self._s, t, where.encode(), r), r,
                TicketError)
         d = _to_dict(t)
-        return (d["stored_row"], d["stored_at"], d["files"],
+        return (d["archived_row"], d["archived_at"], d["files"],
                 d["keep_seconds"], d["catalog_etag"])
 
     @property
     def files(self):
-        return lib.sp_store_files(self._s)
+        return lib.sp_archive_files(self._s)
 
 
 # ---- the reader (src/core/sp.h: THE READER) ----------------------------------
@@ -639,10 +637,10 @@ class Reader:
     it starts again. One thread makes the calls (the reader's own); the
     properties may be read from any."""
 
-    def __init__(self, who, name, store, direct):
+    def __init__(self, who, name, archive, direct):
         r, out = _report(), ffi.new("SpReader **")
         _check(lib.sp_reader_new(who.encode(), name.encode(),
-                                 str(store).encode() if store is not None
+                                 str(archive).encode() if archive is not None
                                  else ffi.NULL, 1 if direct else 0, out, r),
                r, ValueError)
         self._r = ffi.gc(out[0], lib.sp_reader_free)
@@ -718,7 +716,7 @@ def _window(window):
 def view_seam(ticket, window):
     """(seam, use_ring, why) for a ticket dict (or None) and a ring's
     (oldest row, newest row, capacity) (or None): where a view changes
-    from the store to the ring. why: None, 'tight', 'short' or 'late'."""
+    from the archive to the ring. why: None, 'tight', 'short' or 'late'."""
     use, why = ffi.new("int *"), ffi.new("int *")
     seam = lib.sp_view_seam(_from_dict(ticket) if ticket is not None
                             else ffi.NULL, _window(window), use, why)
@@ -850,7 +848,7 @@ def footer_length(tail):
 
 class Catalog:
     """A stream's catalog of finished files, in memory: opened from the
-    bytes the store holds (b"": a new one), given each new file's
+    bytes the archive holds (b"": a new one), given each new file's
     footer, written back as bytes. One thread at a time."""
 
     def __init__(self, data, data_path):

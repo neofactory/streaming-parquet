@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "streaming-parquet"
 version = "0.1.0"
-description = "Live telemetry streaming and parquet archival: an Arrow ring, crash-durable parquet, one SQL view."
+description = "Live telemetry streaming and a Parquet archive: an Arrow ring, Parquet files safe through a crash, one SQL view."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -17,7 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 duckdb = ["duckdb"]   # the DuckDB views (duckdb_live, duckdb_archive, duckdb_all)
-s3 = ["boto3"]        # S3Sink and s3:// stores
+s3 = ["boto3"]        # S3Sink and s3:// archives
 
 [tool.setuptools]
 packages = ["arrow_ring", "parquet_checkpoint", "streaming_parquet"]

@@ -15,13 +15,13 @@ import (
 )
 
 func TestThePublicCalls(t *testing.T) {
-	store := t.TempDir()
+	archive := t.TempDir()
 	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "n", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "x", Type: arrow.PrimitiveTypes.Float64},
 	}, nil)
 	s, err := streaming.CreateStream("pub/calls", schema, streaming.StreamOptions{
-		Store: store, Memory: &streaming.MemoryOptions{Rows: 100}})
+		Archive: archive, Memory: &streaming.MemoryOptions{Rows: 100}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestThePublicCalls(t *testing.T) {
 	}
 	added.Release()
 
-	if got := s.MemoryState(); got.Rows != 13 || got.RowsUnarchived != 13 || got.Capacity != 100 {
+	if got := s.MemoryState(); got.Rows != 13 || got.RowsOnlyInMemory != 13 || got.Capacity != 100 {
 		t.Fatalf("memory state: %+v", got)
 	}
 	all, err := s.ArrowTable()
@@ -112,7 +112,7 @@ func TestThePublicCalls(t *testing.T) {
 	}
 
 	// a reader in the same process reads the stream in place
-	a, err := streaming.Connect("pub/calls", streaming.ConnectOptions{Store: store})
+	a, err := streaming.Connect("pub/calls", streaming.ConnectOptions{Archive: archive})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestThePublicCalls(t *testing.T) {
 	if got := a.MemoryState(); got.Rows != 13 {
 		t.Fatalf("the reader's memory state: %+v", got)
 	}
-	names, err := streaming.ListStreams(store)
+	names, err := streaming.ListStreams(archive)
 	if err != nil || len(names) != 1 || names[0] != "pub/calls" {
 		t.Fatalf("ListStreams: %v %v", names, err)
 	}

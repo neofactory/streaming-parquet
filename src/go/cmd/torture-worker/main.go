@@ -8,7 +8,7 @@
 // kind: num (n int64, x float64=n*0.5) | str (adds s utf8 deterministic)
 // Publishers write n=0,1,2,... at ~rate rows/s in 20ms bursts and
 // Publish each burst; with an archive dir they churn parquet sessions
-// (Start/StopParquet with labels) every 45-180s. Subscribers attach by
+// (Start/StopParquet with labels) every 45-180s. Subscribers connect by
 // root-ticket discovery and continuously verify contiguity: within an epoch n
 // must ascend by exactly 1; n restarting at a lower value is an EPOCH
 // (publisher respawn), counted, not a failure; falling behind the ring
@@ -116,16 +116,16 @@ func main() {
 	writeStatus()
 }
 
-func runPub(store, name, kind string, rate int,
+func runPub(archive, name, kind string, rate int,
 	rng *rand.Rand, archdir string, deadline time.Time,
 	stop chan os.Signal) {
 	s, err := streaming.CreateStream(name, schemaFor(kind),
-		streaming.StreamOptions{Store: store, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6}})
+		streaming.StreamOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6}})
 	if err != nil {
 		die(err)
 	}
 	session := 0
-	// a writer's files go to its store, at <store>/streams/<name>/: for
+	// a writer's files go to its archive, at <archive>/streams/<name>/: for
 	// a writer, archdir says only whether it writes files ("-" = none)
 	if archdir != "-" {
 		if err := s.StartParquet(fmt.Sprintf("s%03d", session),
@@ -143,7 +143,7 @@ func runPub(store, name, kind string, rate int,
 		sl, _ = s.Column("s")
 	}
 	var n int64
-	burst := rate / 50 // 20ms cadence
+	burst := rate / 50 // 20ms interval
 	if burst < 1 {
 		burst = 1
 	}
@@ -174,7 +174,7 @@ func runPub(store, name, kind string, rate int,
 		if _, err := s.Commit(); err != nil {
 			die(err)
 		}
-		if as := s.ArchiveState(); as.Failing {
+		if as := s.ArchiveState(); as != nil && as.Failing {
 			st.Errors++
 			st.Note = as.Error
 		}
@@ -211,21 +211,21 @@ done:
 	s.Close()
 }
 
-func runSub(store, name, kind string, rate int,
+func runSub(archive, name, kind string, rate int,
 	rng *rand.Rand, archdir string, deadline time.Time,
 	stop chan os.Signal) {
-	// a reader's files go to a store of its own: archdir
+	// a reader's files go to an archive of its own: archdir
 	var parquet *streaming.ParquetOptions
-	parquetStore := ""
+	ownArchive := ""
 	if archdir != "-" {
-		parquetStore = archdir
+		ownArchive = archdir
 		parquet = &streaming.ParquetOptions{
 			RowGroupSeconds: 3, CheckpointSeconds: 0.7,
 			RowGroupRows: int64(rate) * 3}
 	}
 	a, err := streaming.Connect(name, streaming.ConnectOptions{
-		Store: store, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6},
-		Parquet: parquet, ParquetStore: parquetStore})
+		Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6},
+		Parquet: parquet, OwnArchive: ownArchive})
 	if err != nil {
 		die(err)
 	}

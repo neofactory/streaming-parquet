@@ -48,12 +48,12 @@ func checkpointsOf(t *testing.T, folder string) int {
 // beside their checkpoints and its catalog pass has nothing to add.
 func TestCatalog(t *testing.T) {
 	dir := t.TempDir()
-	tel, err := newProcess(processConfig{Store: dir})
+	tel, err := newProcess(processConfig{Archive: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, err := tel.CreateStream("t/cat", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
-		Store: dir, Parquet: &ParquetOptions{}})
+		Archive: dir, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestCatalog(t *testing.T) {
 			st, _ = os.Stat(published)
 			want := versionText(st)
 			if tk.CatalogEtag != want {
-				t.Fatalf("the ticket names catalog %q, the store has %q", tk.CatalogEtag, want)
+				t.Fatalf("the ticket names catalog %q, the archive has %q", tk.CatalogEtag, want)
 			}
 			break
 		}
@@ -96,13 +96,13 @@ func TestCatalog(t *testing.T) {
 	tel.Close()
 	before, _ := os.Stat(published)
 
-	tel, err = newProcess(processConfig{Store: dir})
+	tel, err = newProcess(processConfig{Archive: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
 	s, err = tel.CreateStream("t/cat", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400},
-		Store: dir, Parquet: &ParquetOptions{}})
+		Archive: dir, Parquet: &ParquetOptions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestCatalogDatedCopies(t *testing.T) {
 		return found
 	}
 	dir := t.TempDir()
-	tel, err := newProcess(processConfig{Store: dir})
+	tel, err := newProcess(processConfig{Archive: dir})
 	if err != nil {
 		t.Fatal(err)
 	}

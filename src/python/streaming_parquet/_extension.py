@@ -2,7 +2,7 @@
 unfinished file, through the pqc:// paths the ticket lists.
 
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    con.sql("SELECT ... FROM read_parquet('pqc://<store>/streams/<name>/<file>.parquet.ckpt')")
+    con.sql("SELECT ... FROM read_parquet('pqc://<archive>/streams/<name>/<file>.parquet.ckpt')")
 
 DuckDB loads an extension it did not sign only on a connection opened
 with allow_unsigned_extensions (the command line: duckdb -unsigned); the

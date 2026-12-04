@@ -8,7 +8,7 @@ package streaming
 // makes the lock file call and reads the ticket.
 //
 // The lock lives on local disk: under a directory root, else under the
-// default spool, the same place a Python writer on this server uses, so
+// default local dir, the same place a Python writer on this server uses, so
 // a Python writer and a Go writer of one stream refuse each other.
 
 import (
@@ -36,22 +36,22 @@ func (o *ownership) release() {
 }
 
 // copyLockDir is the local directory the lock of a reader's own files
-// is under. A directory store holds its own lock. For a bucket it is
+// is under. A directory archive holds its own lock. For a bucket it is
 // not the directory of lockDir: a writer of the same name on this
 // machine has its lock there.
-func copyLockDir(store string) string {
-	root := strings.TrimPrefix(store, "file://")
+func copyLockDir(archive string) string {
+	root := strings.TrimPrefix(archive, "file://")
 	if !strings.Contains(root, "://") {
 		return root
 	}
-	bucket, _, _ := parseS3Root(store)
+	bucket, _, _ := parseS3Root(archive)
 	return filepath.Join(lockDir(""), "copies", bucket)
 }
 
 // lockDir is the local directory lock files live under.
-func lockDir(store string) string {
-	root := strings.TrimPrefix(store, "file://")
-	if store != "" && !strings.Contains(root, "://") {
+func lockDir(archive string) string {
+	root := strings.TrimPrefix(archive, "file://")
+	if archive != "" && !strings.Contains(root, "://") {
 		return root
 	}
 	name := "unknown"
@@ -62,11 +62,11 @@ func lockDir(store string) string {
 }
 
 // claim owns the stream name, or returns an error that names who does.
-// store and tickets are the stream's: "" and nil for a stream with no
-// store.
+// archive and tickets are the stream's: "" and nil for a stream with no
+// archive.
 // who names the caller in a refusal; dir is the local directory the
 // lock file is under.
-func (t *process) claim(who, dir, name, run, store string, tickets ticketStore) (*ownership, error) {
+func (t *process) claim(who, dir, name, run, archive string, tickets ticketArchive) (*ownership, error) {
 	path := filepath.Join(dir, "streams", filepath.FromSlash(name), "writer.lock")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("%s: the lock file's directory: %w", who, err)
@@ -93,12 +93,12 @@ func (t *process) claim(who, dir, name, run, store string, tickets ticketStore) 
 	}
 	ticket, err := tickets.get(name)
 	if err != nil {
-		// an unreachable store at start never delays the stream: this
+		// an unreachable archive at start never delays the stream: this
 		// server's lock still holds
-		t.log.Warn(ownershipUnread(name, store, err))
+		t.log.Warn(ownershipUnread(name, archive, err))
 		return owned, nil
 	}
-	decision, message := ownershipDecision(who, name, store, ticket, host)
+	decision, message := ownershipDecision(who, name, archive, ticket, host)
 	switch decision {
 	case ownRefused:
 		owned.release()

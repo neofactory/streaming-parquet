@@ -15,8 +15,8 @@ import (
 // one means a writer that died. Its members, their kinds, its text and
 // the stale rule are the stream core's (sp.h is the spec); this struct
 // is the Go form. A text member that is "" and a number that is 0 are
-// members the writer did not know; StoredRow is a pointer because -1 is
-// a value ("no row stored").
+// members the writer did not know; ArchivedRow is a pointer because -1 is
+// a value ("no row archived").
 type Ticket struct {
 	Name string
 	Host string
@@ -28,18 +28,16 @@ type Ticket struct {
 	BeatSeconds       float64 // the longest gap between two writes of the ticket
 	StaleAfter        float64 // seconds after Ts at which a reader calls the writer dead
 	CheckpointSeconds float64
-	UploadSeconds     float64
-	StoredRow         *int64 // the newest row of this run the store holds; -1 = none
-	StoredAt          float64
-	Files             []TicketFile // the files not finished in the store
+	ArchiveSeconds    float64
+	ArchivedRow       *int64 // the newest row of this run the archive holds; -1 = none
+	ArchivedAt        float64
+	Files             []TicketFile // the files not finished in the archive
 	KeepSeconds       float64
 	CatalogEtag       string
 	Revision          int64 // counts this run's writes of the ticket
-
-	Archive string // where the files are; writers before 2026-11 wrote it
 }
 
-// TicketFile is one file not finished in the store: the path of its
+// TicketFile is one file not finished in the archive: the path of its
 // newest checkpoint version, the stream row number of its first row,
 // the rows in its finished row groups, and its rows. A nil number is
 // one the writer did not know.
@@ -58,46 +56,46 @@ const (
 	ticketPollInterval = time.Second
 )
 
-// ticketStore is the discovery backend behind a root URI: file roots
+// ticketArchive is the discovery backend behind a root URI: file roots
 // (file:// or a bare path) and s3://bucket[/prefix] roots (tickets_s3.go),
 // the same two the Python module serves. Any other scheme is a loud
-// error — attach with a direct Ticket instead.
-type ticketStore interface {
+// error — connect with a direct Ticket instead.
+type ticketArchive interface {
 	put(name string, t Ticket) error
 	get(name string) (*Ticket, error) // nil, nil = no ticket there
 	delete(name string) error
 	list() ([]string, error)
-	// hasFolder: does the store hold anything in the folder, a ticket
+	// hasFolder: does the archive hold anything in the folder, a ticket
 	// under tickets/<folder>/ or a file under streams/<folder>/? What a
 	// reader asks before it waits for a name in that folder.
 	hasFolder(folder string) (bool, error)
 }
 
-func newTicketStore(root string) (ticketStore, error) {
+func newTicketArchive(root string) (ticketArchive, error) {
 	if strings.HasPrefix(root, "file://") {
-		return &fileStore{base: filepath.Join(
+		return &fileArchive{base: filepath.Join(
 			strings.TrimPrefix(root, "file://"), "tickets")}, nil
 	}
 	if bucket, prefix, ok := parseS3Root(root); ok {
-		return newDefaultS3Store(bucket, prefix)
+		return newDefaultS3Archive(bucket, prefix)
 	}
 	if strings.Contains(root, "://") {
 		return nil, fmt.Errorf("ticket root %q: scheme not implemented "+
 			"(file://, s3:// and bare paths; use ConnectOptions."+
 			"Ticket for direct dialing)", root)
 	}
-	return &fileStore{base: filepath.Join(root, "tickets")}, nil
+	return &fileArchive{base: filepath.Join(root, "tickets")}, nil
 }
 
-// fileStore keeps tickets as files under <dir>/tickets/. Writes are
+// fileArchive keeps tickets as files under <dir>/tickets/. Writes are
 // atomic (temp + rename) so a poller never reads a half ticket.
-type fileStore struct{ base string }
+type fileArchive struct{ base string }
 
-func (f *fileStore) path(name string) string {
+func (f *fileArchive) path(name string) string {
 	return filepath.Join(f.base, filepath.FromSlash(name)+".json")
 }
 
-func (f *fileStore) put(name string, t Ticket) error {
+func (f *fileArchive) put(name string, t Ticket) error {
 	path := f.path(name)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -113,7 +111,7 @@ func (f *fileStore) put(name string, t Ticket) error {
 	return os.Rename(tmp, path)
 }
 
-func (f *fileStore) get(name string) (*Ticket, error) {
+func (f *fileArchive) get(name string) (*Ticket, error) {
 	b, err := os.ReadFile(f.path(name))
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -128,7 +126,7 @@ func (f *fileStore) get(name string) (*Ticket, error) {
 	return t, nil
 }
 
-func (f *fileStore) delete(name string) error {
+func (f *fileArchive) delete(name string) error {
 	err := os.Remove(f.path(name))
 	if os.IsNotExist(err) {
 		return nil
@@ -136,7 +134,7 @@ func (f *fileStore) delete(name string) error {
 	return err
 }
 
-func (f *fileStore) hasFolder(folder string) (bool, error) {
+func (f *fileArchive) hasFolder(folder string) (bool, error) {
 	for _, dir := range []string{filepath.Join(f.base, folder),
 		filepath.Join(filepath.Dir(f.base), "streams", folder)} {
 		st, err := os.Stat(dir)
@@ -150,7 +148,7 @@ func (f *fileStore) hasFolder(folder string) (bool, error) {
 	return false, nil
 }
 
-func (f *fileStore) list() ([]string, error) {
+func (f *fileArchive) list() ([]string, error) {
 	var names []string
 	err := filepath.WalkDir(f.base,
 		func(path string, d os.DirEntry, err error) error {

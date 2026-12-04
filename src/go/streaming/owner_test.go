@@ -13,12 +13,12 @@ import (
 // refusal names the holder; the stream is free once the holder closes.
 func TestSecondWriterOnThisServerIsRefused(t *testing.T) {
 	root := t.TempDir()
-	first, err := newProcess(processConfig{Store: root})
+	first, err := newProcess(processConfig{Archive: root})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := newProcess(processConfig{Store: root})
+	second, err := newProcess(processConfig{Archive: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,9 +50,9 @@ func TestSecondWriterOnThisServerIsRefused(t *testing.T) {
 // can each have one of the same name. Publish takes the lock.
 func TestInternalStreamTakesNoLock(t *testing.T) {
 	root := t.TempDir()
-	a, _ := newProcess(processConfig{Store: root})
+	a, _ := newProcess(processConfig{Archive: root})
 	defer a.Close()
-	b, _ := newProcess(processConfig{Store: root})
+	b, _ := newProcess(processConfig{Archive: root})
 	defer b.Close()
 	sa, err := a.CreateStream("t/in", testSchema(), StreamOptions{Memory: &MemoryOptions{Rows: 400}, Internal: true})
 	if err != nil {
@@ -78,7 +78,7 @@ func TestInternalStreamTakesNoLock(t *testing.T) {
 // taken over.
 func TestTicketOfAnotherServer(t *testing.T) {
 	root := t.TempDir()
-	tel, err := newProcess(processConfig{Store: root})
+	tel, err := newProcess(processConfig{Archive: root})
 	if err != nil {
 		t.Fatal(err)
 	}
