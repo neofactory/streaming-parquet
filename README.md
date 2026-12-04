@@ -3,8 +3,8 @@
 **Stream-first Parquet: write rows as they arrive, read them while the file is still open—no brokers, no ETL.**
 
 ```python
-a = sp.connect("plant/voltages", archive="s3://my-bucket")
-view = a.duckdb_all(con)                  # register once
+s = sp.connect("plant/voltages", archive="s3://my-bucket")
+view = s.duckdb_all(con)                  # register once
 con.sql(f"SELECT ... FROM {view.name}")   # archive + open file + live memory
 ```
 
@@ -50,12 +50,12 @@ row = s.get_mutable_row()
 row.tv, row.volts = 1732200000.0, 24.1
 s.commit()
 
-# Reader (same process, another process, or another machine)
-a = sp.connect("plant/voltages", archive=ARCHIVE)
-latest = a.newest_row()                                      # millisecond live read
+# Reader (same process, another process, or another machine): the same class
+r = sp.connect("plant/voltages", archive=ARCHIVE)
+latest = r.newest_row()                                      # millisecond live read
 
 con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-view = a.duckdb_all(con)                                     # register once
+view = r.duckdb_all(con)                                     # register once
 con.sql(f"SELECT avg(volts) FROM {view.name}").fetchall()    # archive + open file + memory
 ```
 
@@ -99,7 +99,7 @@ A `cut()` ends the open file and archives it at once: it does not wait for the i
 
 | Term | Meaning |
 |---|---|
-| **Stream** | A named, Arrow-schema sequence of rows with one writer and any number of readers. |
+| **Stream** | A named, Arrow-schema sequence of rows with one writer and any number of readers. Also the one object of the API (`Stream`): a program writes a stream (`create_stream`) or reads it (`connect`), and both calls return the same class with the same read calls. |
 | **Archive** | A whole S3 bucket or a directory, where readers find a stream: it holds the tickets, the open checkpoints, the finished `.parquet` files, and the catalogs. No broker needed. "To archive" is to copy rows there. |
 | **Local dir** | A directory on the writer's own disk (`local_dir=`). When a stream has one, its files are written there first and copied to the archive every `archive_seconds`. |
 | **Ticket** | Small JSON file in `<archive>/tickets/<name>.json` advertising the live writer, its Flight endpoint, open checkpoints, and catalog version. |
@@ -118,8 +118,8 @@ A `cut()` ends the open file and archives it at once: it does not wait for the i
 These are the Python names. Go has the same concepts: see [Python and Go: the same shape](#python-and-go-the-same-shape).
 
 **Module**
-- `create_stream(name, schema, archive, local_dir, memory, parquet, publish)` — create and own a stream (one writer per stream). `parquet=None` writes no files until a `start_parquet`; `publish=False` makes an internal stream.
-- `connect(name, archive, memory, columns, own_archive, parquet)` — connect to a stream for reading (zero-copy in-process; Arrow Flight over the network). A reader that starts before its writer waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of the reader's own, the reader can write the rows it receives to files.
+- `create_stream(name, schema, archive, local_dir, memory, parquet, publish)` — create and own a stream (one writer per stream). Returns a `Stream`. `parquet=None` writes no files until a `start_parquet`; `publish=False` makes an internal stream.
+- `connect(name, archive, memory, columns, own_archive, parquet)` — connect to a stream for reading. Returns a `Stream` too: the same read calls, and its write calls are an error. In the program that writes the stream it reads the writer's ring in place, with no copy; else the rows come over Arrow Flight. A stream connected before its writer starts waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of its own, a connected stream can write the rows it receives to files.
 - `list_streams(archive)` — list stream names with a ticket in the archive.
 - `create_playback_stream(name, parquet_path, ...)` — replay a recorded `.parquet` file as a live stream.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll, start, or pause the writing of files across all local streams.
@@ -130,18 +130,18 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 - `MemoryOptions(rows)` — how many rows the ring holds. Default: two row groups.
 - `ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, archive_seconds, compression, catalog_copy_seconds)` — how the files are written. Where they go is the archive and, when given, the local dir.
 
-**Writing (`Stream`)**
+**Writing (a `Stream` from `create_stream`; an error on a connected stream)**
 - `get_mutable_row(block_s)` / `commit()` — fill one row directly in ring memory and publish it; slow work (Flight, the files, S3) runs asynchronously.
 - `append(rows)` — bulk-ingest a PyArrow `RecordBatch`, `Table`, or `dict`.
 - `wire_map(entries)` / `from_wire(wmap, frame)` — scatter packed binary frames directly into ring columns in one C call.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll to a new file (with optional filename label), or turn the writing of files on and off while keeping the stream live. A cut archives the file it ends at once. `start_parquet` is a mark in the stream: the new file holds the rows committed after it.
 - `publish()` / `unpublish()` — make the stream published or internal while it runs.
 
-**A reader that writes files** (connected with `own_archive`)
-- `start_parquet(label, options)` / `stop_parquet()` / `cut(label)` — as on a stream, for the rows the reader receives. The files go to `<own_archive>/streams/<name>/` and keep the writer's run and row numbers. No ticket and no catalog names them.
-- `archive_state()` / `get_archive_row_number()` — the state of the reader's own archive, and the newest row in it.
+**A connected stream that writes files** (connected with `own_archive`)
+- `start_parquet(label, options)` / `stop_parquet()` / `cut(label)` — the same calls, for the rows the connected stream receives. The files go to `<own_archive>/streams/<name>/` and keep the writer's run and row numbers. No ticket and no catalog names them. With no `own_archive` the three calls are an error.
+- `archive_state()` / `get_archive_row_number()` — the state of its own archive, and the newest row in it.
 
-**Reading (`Stream` and connected readers)**
+**Reading (every `Stream`)**
 - `newest_row()` — read the latest committed row in memory.
 - `cursor(since, columns)` — iterate unseen rows (or grab them as an Arrow table with `cursor.arrow_table()`).
 - `arrow_table(columns, rows, since)` — zero-copy PyArrow `Table` over memory.
@@ -154,7 +154,7 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 - `local_dir_state()` / `archive_state()` / `memory_state()` — one state for each place the rows can be: a write fault in the local dir, a fault or a backlog (`not_archived`) of the archive, and what memory holds (with `lost_rows`). A state is `None` when the stream has no such place.
 - `get_newest_row_number()` / `get_local_dir_row_number()` / `get_archive_row_number()` — the number of the last row committed, of the newest row in the local dir, and of the newest row in the archive. A program that must acknowledge its input only when the row is safe compares them.
 - `get_in_progress_parquet_file()` — the name of the file open right now, or `None`.
-- `reason` / `is_connected()` — check a reader's connection state in plain words.
+- `connection_state()` — a connected stream's link to its writer: `state` (`"streaming"`, or why not: `"no-ticket"`, `"waiting"`, `"connecting"`, `"reconnecting"`, `"archive-unreachable"`, `"closed"`) and `reason`, the same in plain words. `None` on a stream this program writes.
 
 ## Python and Go: the same shape
 
@@ -163,6 +163,7 @@ The rule: the two languages have the same concepts, the same words and the same 
 | Concept | Python (`import streaming_parquet as sp`) | Go (`.../src/go/streaming`) |
 |---|---|---|
 | The archive | `archive=` on each call, else `$STREAMING_PARQUET_ARCHIVE` | `Archive:` in the options of each call, else `$STREAMING_PARQUET_ARCHIVE` |
+| The one object | `Stream`, from `create_stream` and from `connect` | `*Stream`, from `CreateStream` and from `Connect` |
 | Create a stream | `sp.create_stream(name, schema, ...)` | `streaming.CreateStream(name, schema, StreamOptions{...})` |
 | Rows kept in memory | `memory=sp.MemoryOptions(rows=n)` | `Memory: &MemoryOptions{Rows: n}` |
 | Parquet options | `parquet=sp.ParquetOptions(...)`; `None` = no files | `StreamOptions.Parquet *ParquetOptions`; `nil` = no files |
@@ -174,16 +175,18 @@ The rule: the two languages have the same concepts, the same words and the same 
 | A column, for the Go setters and getters | the attribute `row.x` | `x, err := s.Column("x")` |
 | Write many rows | `s.append(table)` | `s.Append(record)` |
 | Packed binary frames | `s.wire_map(entries)`; `s.from_wire(m, frame)` | `s.WireMap(entries)`; `row.FromWire(m, frame)` |
-| End the file and archive it, begin the next | `s.cut(label)` | `s.Cut()`; `s.CutLabel(label)` |
+| End the file and archive it, begin the next | `s.cut(label)` | `err := s.Cut()`; `err := s.CutLabel(label)` |
 | Parquet on and off | `s.start_parquet(label, options)`; `s.stop_parquet()` | `s.StartParquet(label, options)`; `s.StopParquet()` |
 | The state of the local dir, the archive and memory | `s.local_dir_state()`; `s.archive_state()`; `s.memory_state()` | `s.LocalDirState()`; `s.ArchiveState()`; `s.MemoryState()` |
 | The last row committed, the newest row in the local dir, the newest row in the archive | `s.get_newest_row_number()`; `s.get_local_dir_row_number()`; `s.get_archive_row_number()` | `s.NewestRowNumber()`; `s.LocalDirRowNumber()`; `s.ArchiveRowNumber()` |
 | The file open right now | `s.get_in_progress_parquet_file()` | `s.InProgressParquetFile()` |
-| Read a stream | `a = sp.connect(name, archive=...)` | `a, err := streaming.Connect(name, ConnectOptions{...})` |
-| A reader that writes files of its own | `own_archive=`, `parquet=`; then `a.start_parquet`, `a.stop_parquet`, `a.cut`, `a.archive_state`, `a.get_archive_row_number` | `OwnArchive:`, `Parquet:`; then `a.StartParquet`, `a.StopParquet`, `a.Cut`, `a.CutLabel`, `a.ArchiveState`, `a.ArchiveRowNumber` |
-| Read rows (a stream and a reader alike) | `a.newest_row()`; `a.cursor()`; `a.arrow_table()` | `a.NewestRow()`; `a.Cursor()`; `a.ArrowTable()`, `a.ArrowTableNewest(rows)` |
+| Connect to a stream, to read it | `s = sp.connect(name, archive=...)` | `s, err := streaming.Connect(name, ConnectOptions{...})` |
+| A write call on a connected stream | raises `ValueError` | returns an error |
+| A connected stream that writes files of its own | `own_archive=`, `parquet=`; then `s.start_parquet`, `s.stop_parquet`, `s.cut`, `s.archive_state`, `s.get_archive_row_number` | `OwnArchive:`, `Parquet:`; then `s.StartParquet`, `s.StopParquet`, `s.Cut`, `s.CutLabel`, `s.ArchiveState`, `s.ArchiveRowNumber` |
+| Read rows (every stream) | `s.newest_row()`; `s.cursor()`; `s.arrow_table()` | `s.NewestRow()`; `s.Cursor()`; `s.ArrowTable()`, `s.ArrowTableNewest(rows)` |
 | One value of a row | `row.x` | `v, null, err := row.F64(x)` |
-| A reader's state, and why it is not streaming | `a.state`; `a.reason` | `a.State()`; `a.Reason()` |
+| A connected stream's link to its writer, and why it is not streaming | `s.connection_state()`: `.state`, `.reason`; `None` on a stream this program writes | `s.ConnectionState()`: `.State`, `.Reason`; `nil` on a stream this program writes |
+| Wait for a connected stream's first connection | poll `s.connection_state().state` | `s.WaitConnected(timeout)` |
 | DuckDB views | `duckdb_live`, `duckdb_archive`, `duckdb_all` | none: a Go program queries the archive with DuckDB directly |
 | List the streams | `sp.list_streams(archive)` | `streaming.ListStreams(archive)` |
 | Log lines | logger `streaming_parquet`; `sp.log_to_file(path)` | `streaming.SetLogger(logger)`, a `*slog.Logger` |
