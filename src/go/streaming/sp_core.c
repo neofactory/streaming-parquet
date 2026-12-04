@@ -189,6 +189,16 @@ static const struct { const char *name; int kind; } FIELD[SP_T_FIELDS] = {
     [SP_T_TS] = {"ts", SP_NUMBER},
 };
 
+/* The names three members had until 2026-12. A writer from before then
+ * writes them, so a reader takes an old name where the ticket does not
+ * give the new one (sp.h, THE TICKET). They are read and never written.
+ * TO BE REMOVED AFTER 2027-12-04. */
+static const struct { const char *name; int field; } OLD_NAME[] = {
+    {"upload_seconds", SP_T_ARCHIVE_SECONDS},
+    {"stored_row", SP_T_ARCHIVED_ROW},
+    {"stored_at", SP_T_ARCHIVED_AT},
+};
+
 /* The order the members are written in; `unfinished` and `files` go
  * after archived_at. */
 static const int WRITE_ORDER[] = {
@@ -721,6 +731,10 @@ static void read_member(Reader *r, SpTicket *t, const char *key) {
     int field = -1;
     for (int i = 0; i < SP_T_FIELDS; i++)
         if (strcmp(key, FIELD[i].name) == 0) field = i;
+    /* an old name, when the ticket has not given the new one */
+    for (size_t i = 0; field < 0 && i < sizeof OLD_NAME / sizeof OLD_NAME[0]; i++)
+        if (strcmp(key, OLD_NAME[i].name) == 0 && !t->m[OLD_NAME[i].field].known)
+            field = OLD_NAME[i].field;
     if (field < 0) { skip_value(r, 1); return; }   /* `unfinished` too */
     if (take_word(r, "null")) { sp_ticket_clear(t, field); return; }
     if (FIELD[field].kind == SP_TEXT) {

@@ -102,7 +102,7 @@ A `cut()` ends the open file and archives it at once: it does not wait for the i
 | **Stream** | A named, Arrow-schema sequence of rows with one writer and any number of readers. |
 | **Archive** | A whole S3 bucket or a directory, where readers find a stream: it holds the tickets, the open checkpoints, the finished `.parquet` files, and the catalogs. No broker needed. "To archive" is to copy rows there. |
 | **Local dir** | A directory on the writer's own disk (`local_dir=`). When a stream has one, its files are written there first and copied to the archive every `archive_seconds`. |
-| **Ticket** | Small JSON file in `<archive>/tickets/<name>.json` advertising the live writer, its Flight endpoint, open checkpoints, and catalog version. |
+| **Ticket** | Small JSON file in `<archive>/tickets/<name>.json` advertising the live writer, its Flight endpoint, open checkpoints, and catalog version. Its members are listed in `src/core/sp.h`. A reader also takes the names three members had before 2026-12 (`stored_row`, `stored_at`, `upload_seconds`), so it reads the ticket of an older writer; those names are read until 2027-12-04. |
 | **Published / internal** | A published stream has a ticket and is served over Flight, so other processes find and read it. An internal stream has neither: only its own process reads it. |
 | **Run** | One life of a stream's writer, named by its start time. A row is identified by its run and its row number in that run. |
 | **Ring** | Fixed-size, recycling column-major buffer (`arrow_ring`) holding recent rows in memory for zero-copy Arrow reads. |

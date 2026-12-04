@@ -61,6 +61,18 @@
  *
  * A reader ignores members it does not know. A known member of the
  * wrong kind is an error: the ticket is refused, with the member named.
+ *
+ * Old names. Until 2026-12 three members had other names:
+ *
+ *   upload_seconds      now archive_seconds
+ *   stored_row          now archived_row
+ *   stored_at           now archived_at
+ *
+ * A reader takes an old name where the ticket does not give the new
+ * one, so it reads the ticket of a writer from before then. The core
+ * never writes the old names, so a reader from before then does not
+ * find these three in a newer writer's ticket: it reads "no row
+ * archived". The old names are read until 2027-12-04, and not after.
  */
 #ifndef SP_H
 #define SP_H

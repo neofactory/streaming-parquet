@@ -529,6 +529,17 @@ func TestTicketIsTheCores(t *testing.T) {
 	if err != nil || old.Host != "h" || old.ArchivedRow != nil || old.Revision != 0 {
 		t.Fatalf("a ticket from an older writer: %+v, %v", old, err)
 	}
+	// a writer before 2026-12 gave three members other names
+	before, err := ticketFromText([]byte(`{"name":"air/dfw","host":"h","port":1,"ts":100,` +
+		`"upload_seconds":15,"stored_row":995,"stored_at":99.5}`))
+	if err != nil || before.ArchivedRow == nil || *before.ArchivedRow != 995 ||
+		before.ArchivedAt != 99.5 || before.ArchiveSeconds != 15 {
+		t.Fatalf("a ticket with stored_row, stored_at and upload_seconds: %+v, %v", before, err)
+	}
+	if text, err := ticketText(before); err != nil || !strings.Contains(string(text), `"archived_row": 995`) ||
+		strings.Contains(string(text), "stored_") || strings.Contains(string(text), "upload_seconds") {
+		t.Fatalf("the ticket is written with the new names alone: %s, %v", text, err)
+	}
 	if old.staleAfter() != 30 || staleAt(old, 129.9) || !staleAt(old, 130) {
 		t.Fatalf("an older ticket's stale rule: %v", old.staleAfter())
 	}
