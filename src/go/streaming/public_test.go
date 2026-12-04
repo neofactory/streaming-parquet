@@ -134,8 +134,8 @@ func TestThePublicCalls(t *testing.T) {
 	if err := streaming.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if a.State() != "closed" {
-		t.Fatalf("after Close the reader's state is %q", a.State())
+	if a.ConnectionState().State != "closed" {
+		t.Fatalf("after Close the reader's state is %q", a.ConnectionState().State)
 	}
 	if err := streaming.SetLogger(nil); err != nil {
 		t.Fatalf("SetLogger after Close: %v", err)

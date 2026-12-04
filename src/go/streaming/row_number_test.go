@@ -426,7 +426,7 @@ func TestPublishedOrInternal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	waitUntil(t, "a reader", func() bool { return a.State() == "streaming" })
+	waitUntil(t, "a reader", func() bool { return a.ConnectionState().State == "streaming" })
 	s.Unpublish()
 	if s.Published() || listed() || served() {
 		t.Fatalf("after Unpublish: published %v, ticket %v, served %v",

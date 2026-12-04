@@ -72,14 +72,14 @@ func TestLoopbackConnect(t *testing.T) {
 	}
 	defer a.Close()
 	// the ring appears at connect (schema learned via GetFlightInfo)
-	if _, err := a.waitRing(5 * time.Second); err != nil {
+	if _, err := a.feed.waitRing(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	for k := 0; k < 5; k++ {
 		writeRows(t, s, k*100, 100)
 		time.Sleep(20 * time.Millisecond)
 	}
-	r, err := a.waitRing(5 * time.Second)
+	r, err := a.feed.waitRing(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestReaderArchivesParquet(t *testing.T) {
 		writeRows(t, s, k*150, 150)
 		time.Sleep(30 * time.Millisecond)
 	}
-	r, err := a.waitRing(5 * time.Second)
+	r, err := a.feed.waitRing(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

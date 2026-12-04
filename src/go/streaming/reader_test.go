@@ -8,12 +8,12 @@ import (
 	"time"
 )
 
-func waitState(t *testing.T, a *Connection, want string) {
+func waitState(t *testing.T, a *Stream, want string) {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
-	for a.State() != want {
+	for a.ConnectionState().State != want {
 		if time.Now().After(deadline) {
-			t.Fatalf("state %q (%s), want %q", a.State(), a.Reason(), want)
+			t.Fatalf("state %q (%s), want %q", a.ConnectionState().State, a.ConnectionState().Reason, want)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -45,8 +45,8 @@ func TestConnectFolderRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.State() != "no-ticket" || !strings.Contains(a.Reason(), "no ticket for alone") {
-		t.Fatalf("state %q, reason %q", a.State(), a.Reason())
+	if a.ConnectionState().State != "no-ticket" || !strings.Contains(a.ConnectionState().Reason, "no ticket for alone") {
+		t.Fatalf("state %q, reason %q", a.ConnectionState().State, a.ConnectionState().Reason)
 	}
 	a.Close()
 
@@ -58,8 +58,8 @@ func TestConnectFolderRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.State() != "no-ticket" {
-		t.Fatalf("state %q", a.State())
+	if a.ConnectionState().State != "no-ticket" {
+		t.Fatalf("state %q", a.ConnectionState().State)
 	}
 	a.Close()
 }
@@ -85,8 +85,8 @@ func TestConnectFindsLocalStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if a.State() != "no-ticket" {
-		t.Fatalf("state %q", a.State())
+	if a.ConnectionState().State != "no-ticket" {
+		t.Fatalf("state %q", a.ConnectionState().State)
 	}
 	for round := 0; round < 2; round++ {
 		s, err := tel.CreateStream("rd/late/s", testSchema(),
@@ -96,8 +96,8 @@ func TestConnectFindsLocalStream(t *testing.T) {
 		}
 		writeRows(t, s, 0, 10+round)
 		waitState(t, a, "streaming")
-		if a.Reason() != "" {
-			t.Fatalf("reason %q while streaming", a.Reason())
+		if a.ConnectionState().Reason != "" {
+			t.Fatalf("reason %q while streaming", a.ConnectionState().Reason)
 		}
 		r := a.current()
 		if r == nil || r.NewestSeq() != int64(9+round) {

@@ -76,7 +76,7 @@ func schemaNX() *arrow.Schema {
 
 // waitRows waits until the reader has the row numbered minRows-1, and
 // answers every row it holds in memory as one table.
-func waitRows(a *streaming.Connection, minRows int) arrow.Table {
+func waitRows(a *streaming.Stream, minRows int) arrow.Table {
 	if err := a.WaitConnected(15 * time.Second); err != nil {
 		die(err)
 	}
@@ -88,7 +88,7 @@ func waitRows(a *streaming.Connection, minRows int) arrow.Table {
 		}
 		if time.Now().After(deadline) {
 			die(fmt.Errorf("timeout: the newest row is %d, want >= %d "+
-				"(state %s)", newest.RowNumber(), minRows-1, a.State()))
+				"(state %s)", newest.RowNumber(), minRows-1, a.ConnectionState().State))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
