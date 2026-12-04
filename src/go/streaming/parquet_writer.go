@@ -18,14 +18,14 @@ import (
 )
 
 // parquetWriter is the parquet path, shared by created streams AND
-// attached streams — any ring can archive; which ring you hold is not
+// connections — any ring can archive; which ring you hold is not
 // a privilege level. It consumes committed rows [cursor, committed)
 // from the ring and writes them through a pqc.Writer (chunks + THE
 // checkpoint; safe through a crash, readable while written, finished on rotate).
 //
 // Its work is in two parts. plan decides that a write is due and pins
 // its rows; that is cheap, and a Stream does it in Commit. write does the
-// write; a Stream's goroutine does that. The Attached feeder does both
+// write; a Stream's goroutine does that. The Connection feeder does both
 // in one call (step). The owner's locks cover every call.
 //
 // Which rows are due, and when, is the stream core's rule (sp.h, THE
@@ -724,7 +724,7 @@ func (a *parquetWriter) abandon() {
 }
 
 // step plans and writes in one call, for an owner that writes on its
-// own goroutine (the Attached feeder).
+// own goroutine (the Connection feeder).
 func (a *parquetWriter) step() error {
 	if err := a.plan(); err != nil {
 		return err

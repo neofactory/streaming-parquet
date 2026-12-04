@@ -119,7 +119,7 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 
 **Module**
 - `create_stream(name, schema, archive, local_dir, memory, parquet, publish)` — create and own a stream (one writer per stream). `parquet=None` writes no files until a `start_parquet`; `publish=False` makes an internal stream.
-- `connect(name, archive, memory, columns, own_archive, parquet)` — attach to a stream for reading (zero-copy in-process; Arrow Flight over the network). A reader that starts before its writer waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of the reader's own, the reader can write the rows it receives to files.
+- `connect(name, archive, memory, columns, own_archive, parquet)` — connect to a stream for reading (zero-copy in-process; Arrow Flight over the network). A reader that starts before its writer waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of the reader's own, the reader can write the rows it receives to files.
 - `list_streams(archive)` — list stream names with a ticket in the archive.
 - `create_playback_stream(name, parquet_path, ...)` — replay a recorded `.parquet` file as a live stream.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll, start, or pause the writing of files across all local streams.

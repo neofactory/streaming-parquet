@@ -57,7 +57,7 @@ func TestRowNumberFollowsTheCheckpoint(t *testing.T) {
 
 // The ring holds two row groups: either size follows from the other,
 // DuckDB's row group when neither is given, and a ring under two row
-// groups is refused by CreateStream and Attach.
+// groups is refused by CreateStream and Connect.
 func TestRingHoldsTwoRowGroups(t *testing.T) {
 	for _, c := range []struct{ ring, group, wantRing, wantGroup int64 }{
 		{0, 0, 245_760, 122_880},
@@ -83,7 +83,7 @@ func TestRingHoldsTwoRowGroups(t *testing.T) {
 	}
 	if _, err := tel.Connect("t/small", ConnectOptions{Memory: &MemoryOptions{Rows: 1999},
 		Parquet: &ParquetOptions{RowGroupRows: 1000}}); err == nil {
-		t.Fatal("Attach accepted a ring under two row groups")
+		t.Fatal("Connect accepted a ring under two row groups")
 	}
 }
 

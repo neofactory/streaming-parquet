@@ -7,10 +7,10 @@ Full-stack, hermetic: a scratch file root carries the tickets
 directions cross the
 language boundary:
 
-  - Go publisher (stream-compat serve) -> Python attach() reads the
+  - Go publisher (stream-compat serve) -> Python connect() reads the
     live edge exactly
-  - Python publisher -> Go attach reads exactly AND ARCHIVES to
-    parquet while attached (a reader writes files as a writer does); the file
+  - Python publisher -> Go Connect reads exactly AND ARCHIVES to
+    parquet while connected (a reader writes files as a writer does); the file
     it finalizes is then read back here with pyarrow, exactly
 """
 
@@ -76,7 +76,7 @@ def test(name):
     return deco
 
 
-@test("Go publisher -> Python attach: live edge exact, root discovery")
+@test("Go publisher -> Python connect: live edge exact, root discovery")
 def _():
     child = subprocess.Popen(
         [BIN, 'serve', ROOT, 'x/gopub', '3000', '4'],
@@ -121,12 +121,12 @@ def _():
         assert child.returncode == 0, child.stderr.read()
 
 
-@test("Python publisher -> Go attach + Go archives parquet while attached")
+@test("Python publisher -> Go Connect + Go archives parquet while connected")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
         s = sp.create_stream('x/pypub', SCHEMA, archive=ROOT, memory=sp.MemoryOptions(rows=8000))
         child = subprocess.Popen(
-            [BIN, 'attach', ROOT, 'x/pypub', '2500', tmp, 'XLNG'],
+            [BIN, 'connect', ROOT, 'x/pypub', '2500', tmp, 'XLNG'],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             time.sleep(2.0)          # discovery + connect + arm parquet
@@ -145,7 +145,7 @@ def _():
             first, last = int(parts[0]), int(parts[1])
             assert last >= 2499, (first, last)
             files = [p[len('file='):] for p in parts if p.startswith('file=')]
-            assert files, f"Go attach produced no parquet file: {out!r}"
+            assert files, f"Go Connect produced no parquet file: {out!r}"
             t = pq.read_table(files[0])
             n = t.column('n').to_pylist()
             assert len(n) >= 1000, f"only {len(n)} rows archived"
@@ -214,7 +214,7 @@ def _():
     s = sp.create_stream('x/rich-py', RICH, archive=ROOT,
                                 memory=sp.MemoryOptions(rows=20000))
     child = subprocess.Popen(
-        [BIN, 'attach-rich', ROOT, 'x/rich-py', '1200'],
+        [BIN, 'connect-rich', ROOT, 'x/rich-py', '1200'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         time.sleep(2.0)

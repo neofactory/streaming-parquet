@@ -55,7 +55,7 @@ ring.from_wire(wmap, frame) / ring.to_wire(wmap, seq, frame_len) -> bytes   # fr
 RecordSet: .table .lo .hi .release() .detach() ; context manager
 DynamicRelation: .table ; __arrow_c_stream__       # register with DuckDB
 errors: StaleReadError, PinStalledError
-planned: Ring(..., base_seq=S) ; gap-advance append (attach alignment)
+planned: Ring(..., base_seq=S) ; gap-advance append (a reader's alignment)
 C core: ar_* mirror of the above (src/core/arrow_ring.h is the spec)
 ```
 
@@ -205,7 +205,7 @@ seq, _ := r.RowBegin(time.Second)       // ar_row_begin
 r.SetI64(leaf, v); r.SetString(leaf, s) // leaf setters
 r.Commit()
 r.AppendRecord(rec)                     // bulk memcpy ingest
-r.AppendRecordAt(rec, firstSeq)         // attach-side seq alignment:
+r.AppendRecordAt(rec, firstSeq)         // a reader's seq alignment:  
                                         //   gap = loud jump + floor
 v, isNull, err := r.GetI64(seq, leaf)   // hot-path read; IsStale(err)
 m, _ := r.NewWireMap(entries)           // FromWire / ToWire

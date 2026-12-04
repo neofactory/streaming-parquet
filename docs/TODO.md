@@ -32,7 +32,7 @@ Status recorded 2026-08-27.
 - **Track A (restart continuation), PARKED**: subscriber continuing
   across publisher restarts on one continuous local count (v1-style
   drain-and-continue) instead of today's fresh-ring resync; file
-  open-timestamps as run identity; lifecycle test suite (attach
+  open-timestamps as run identity; lifecycle test suite (connect
   before create, dead-ticket revive, restart storms, v1-via-bridge).
   Paul: not settled — wants the Iceberg/DuckLake higher-order
   discussion first. Settled so far: catalog lists closed files only;
@@ -119,5 +119,5 @@ Status recorded 2026-08-27.
   extension a dependency of the relation path, Paul's call.
 - **Format spec**: checkpoint object layout, the virtual-file offset
   mapping, `.ckpt` suffix convention, ticket schema, version field
-  (must land before first public byte), trust model for attaching to
+  (must land before first public byte), trust model for connecting to
   third-party streams.

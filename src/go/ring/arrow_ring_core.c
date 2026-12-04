@@ -481,7 +481,7 @@ static void pool_reclaim(Pool *p, int64_t floor) {
  * the second span once read the floor from a slot the first had just
  * overwritten, freeing live rows' strings -- found 2026-10-27). Runs
  * on EVERY allocation path into the pool -- the setters AND bulk
- * ingest (a ring fed only by ar_append_batch, i.e. every attached
+ * ingest (a ring fed only by ar_append_batch, i.e. every connected
  * subscriber, must reclaim too; missing this grew subscriber pools
  * without bound, found by the torture rig). */
 static void pool_retire(ArRing *r, Leaf *lf, int64_t oldest) {

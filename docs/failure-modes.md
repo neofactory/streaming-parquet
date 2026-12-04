@@ -27,7 +27,7 @@ probes). Findings and test ideas, not a plan.
 ## Confirmed by probe (reproduced, not speculative)
 
 1. **Publisher restart wedges every persistent subscriber (livelock).**
-   New publisher generation restarts the seq axis at 0; the attached
+   New publisher generation restarts the seq axis at 0; the reader's
    ring refuses the regression (correct, loud), the feeder tears down,
    reconnects, hits the same refusal on the first batch, forever.
    Subscriber stuck at the old head while the new generation publishes.
@@ -68,7 +68,7 @@ probes). Findings and test ideas, not a plan.
 
 | layer | result |
 |---|---|
-| Python packages (suite-driven) | 80–95% per module, EXCEPT: `_thrift_shift` 79%, `_attach` 68%, `_sinks` 67% |
+| Python packages (suite-driven) | 80–95% per module, EXCEPT: `_thrift_shift` 79%, `_connect` 68%, `_sinks` 67% |
 | arrow_ring.c | 88.7% lines; **68.7% of branch DIRECTIONS taken** |
 | pqc.c | 84.5% lines; **67.2% of branch directions taken** |
 | Go pqc | 79.5% statements (ring/streaming Go exercised mostly via Python drivers, uninstrumented) |
@@ -78,7 +78,7 @@ The uncovered branches cluster exactly where the risk is:
   fields, long-form field headers, unsupported-type refusals) that
   pyarrow output never produces but MALICIOUS footers would. This is
   the fuzzing argument with numbers attached.
-- `_attach`: the lifecycle machinery — stale tickets, broker-down,
+- `_connect`: the lifecycle machinery — stale tickets, broker-down,
   reconnect backoff, connect errors. Finding #1 lived here.
 - `_sinks`: S3Sink paths (covered only by the real-S3 contract suite,
   run separately) and some fault-injection branches.

@@ -6,7 +6,7 @@ with get_mutable_row, from_wire or append. commit() triggers worker
 threads inside the library to forward the data, write the files, and
 do everything slow; cut() triggers them too. A reader, in any thread,
 calls one of the reader verbs (the Stream reads the same way an
-Attached does), and it all just works.
+Connection does), and it all just works.
 
 How commit triggers the work (_publish): compare the committed count
 with three cursors and submit at most one task per kind to the worker
@@ -141,11 +141,11 @@ class Stream:
         self._closed = False
         self._first_write_logged = False
 
-        # The reader face: a Stream reads the same way an Attached does
+        # The reader face: a Stream reads the same way a Connection does
         # (its archive views get their ticket from this writer, in
         # memory, and are set up once the ticket is: _view_source).
-        from ._attach import Attached
-        self._face = Attached(data=self._data, feeder=None, on_close=None,
+        from ._connect import Connection
+        self._face = Connection(data=self._data, feeder=None, on_close=None,
                               archive_location=self._archive_location,
                               only_in_memory=self._rows_only_in_memory,
                               lost_rows=lambda: self._files.lost_rows,
@@ -672,7 +672,7 @@ class Stream:
         options for the next start_parquet."""
         self._files.stop()
 
-    # --- reading: a Stream reads the same way an Attached does -------------
+    # --- reading: a Stream reads the same way a Connection does -------------
 
     def newest_row(self):
         return self._face.newest_row()

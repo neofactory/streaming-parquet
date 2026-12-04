@@ -59,7 +59,7 @@ const (
 // ticketArchive is the discovery backend behind a root URI: file roots
 // (file:// or a bare path) and s3://bucket[/prefix] roots (tickets_s3.go),
 // the same two the Python module serves. Any other scheme is a loud
-// error — attach with a direct Ticket instead.
+// error — connect with a direct Ticket instead.
 type ticketArchive interface {
 	put(name string, t Ticket) error
 	get(name string) (*Ticket, error) // nil, nil = no ticket there

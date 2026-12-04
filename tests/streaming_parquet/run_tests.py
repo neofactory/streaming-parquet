@@ -2,7 +2,7 @@
 
 Run:  python3 tests/streaming_parquet/run_tests.py
 
-Streams on the arrow_ring core, the Arrow-schema API, attach()
+Streams on the arrow_ring core, the Arrow-schema API, connect()
 local/remote, the reader verbs (newest_row, cursor, arrow_table, the
 three DuckDB views), commit-driven publishing, the archive (cut,
 start/stop, checkpoints, the S3 upload), playback clocks, and a real
@@ -151,7 +151,7 @@ def wait_for(cond, timeout=8.0, what="condition"):
 
 print("\n--- local streams ---")
 
-@test("create stream, write rows, local attach reads")
+@test("create stream, write rows, local connect reads")
 def _():
     s = sp.create_stream("v2test/basic", SCHEMA, memory=MemoryOptions(rows=500))
     fill(s, 10)
@@ -179,7 +179,7 @@ def _():
     assert [a._read_row(i).label for i in range(3)] == ['a', 'b', 'c']
 
 
-@test("local attach accepts memory (the publisher's ring as it is); "
+@test("local connect accepts memory (the publisher's ring as it is); "
       "rejects columns")
 def _():
     s = sp.create_stream("v2test/local", SCHEMA, memory=MemoryOptions(rows=100))
@@ -189,7 +189,7 @@ def _():
     a.close()
     try:
         sp.connect("v2test/local", columns=['tv'])
-        assert False, "columns should be rejected for local attach"
+        assert False, "columns should be rejected for local connect"
     except ValueError:
         pass
 
@@ -425,7 +425,7 @@ def _():
             time.sleep(0.25)
         time.sleep(0.5)
         wait_for(lambda: a._newest_seq == N - 1, what="hostile rows over Flight")
-        # the attached ring carried nulls/NaN/unicode/lists intact
+        # the reader's ring carried nulls/NaN/unicode/lists intact
         with all_rows(a._ring) as rs:
             assert_hostile_equal(rs.table, 0, N)
         # and the whole timeline (catalog + unfinished file + memory) is exact
@@ -470,7 +470,7 @@ def _():
         wait_for(lambda: a.state == "streaming", what="feeder connect")
         con = view_con()
         rel = a.duckdb_all(con, archive=tmp)       # a direct ticket names no archive
-        # mid-stream attach: the history before the attach comes from the
+        # mid-stream connect: the history before the connect comes from the
         # archive, though the connection never carried it
         assert counts(rel) == (800, 800, 0, 799), counts(rel)
         # keep writing: no refresh call; the view follows the ticket
@@ -811,14 +811,14 @@ def _():
         s.close()                        # before the directory goes
 
 
-@test("a reader that attaches later gets rows from then on: its first request starts at the newest row")
+@test("a reader that connects later gets rows from then on: its first request starts at the newest row")
 def _():
     s = sp.create_stream("v2test/nosub", SCHEMA, memory=MemoryOptions(rows=500))
-    fill(s, 50)                          # nobody attached; nothing is sent to anyone
+    fill(s, 50)                          # nobody connected; nothing is sent to anyone
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
     wait_for(lambda: a.state == "streaming", what="feeder connect")
     fill(s, 10, start=50)
-    wait_for(lambda: a._newest_seq == 59, what="rows after attach")
+    wait_for(lambda: a._newest_seq == 59, what="rows after connect")
     assert a._oldest_seq == 50, a._oldest_seq
     a.close()
 
@@ -873,7 +873,7 @@ def _():
     assert time.monotonic() - t0 < 0.5
     a.close()
 
-print("\n--- flight loopback (remote attach) ---")
+print("\n--- flight loopback (remote connect) ---")
 
 @test("archive discovery: create -> ticket in the archive, list, connect by name, close deletes")
 def _():
@@ -1035,7 +1035,7 @@ def _():
                         100: (run2, 0), 110: (run2, 10)}, seen
 
 
-@test("remote attach by ticket: publish -> Flight -> local ring")
+@test("remote connect by ticket: publish -> Flight -> local ring")
 def _():
     s = sp.create_stream("v2test/flight", SCHEMA, memory=MemoryOptions(rows=500))
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
@@ -1078,14 +1078,14 @@ def _():
     client.close()
 
 
-@test("wire seq alignment: mid-stream attach lands on publisher's axis")
+@test("wire seq alignment: mid-stream connect lands on publisher's axis")
 def _():
     s = sp.create_stream("v2test/seqax", SCHEMA, memory=MemoryOptions(rows=500))
-    fill(s, 40)                      # published BEFORE anyone attaches
+    fill(s, 40)                      # published BEFORE anyone connects
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
     wait_for(lambda: a.state == "streaming", what="feeder connect")
     fill(s, 20, start=40)
-    wait_for(lambda: a._newest_seq == 59, what="post-attach rows")
+    wait_for(lambda: a._newest_seq == 59, what="post-connect rows")
     # the local ring is on the PUBLISHER's seq axis: the first received
     # row sits at seq 40, not 0, and every row's payload matches its seq
     assert a._oldest_seq == 40, a._oldest_seq
@@ -1095,7 +1095,7 @@ def _():
         assert rs.lo == 40 and rs.hi == 60
 
 
-@test("remote attach with a column subset")
+@test("remote connect with a column subset")
 def _():
     flat = pa.schema([F('tv', pa.float64(), nullable=False),
                       F('big', pa.utf8(), nullable=False)])
@@ -2149,7 +2149,7 @@ def _():
       "row only), or refused")
 def _():
     import struct as _s
-    from streaming_parquet._attach import _side_data
+    from streaming_parquet._connect import _side_data
     assert _side_data(pa.py_buffer(_s.pack('<qq', 41, 7))) == (41, 7)
     assert _side_data(pa.py_buffer(_s.pack('<qq', -1, 8))) == (None, 8)
     assert _side_data(pa.py_buffer(_s.pack('<q', 41))) == (41, None)

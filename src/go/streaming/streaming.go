@@ -49,7 +49,7 @@ type process struct {
 
 	mu       sync.Mutex
 	streams  map[string]*Stream
-	readers  map[*Attached]struct{}
+	readers  map[*Connection]struct{}
 	archives map[string]ticketArchive // the ticket archive of each archive used
 	sinks    map[string]pqc.Sink      // where the files of each archive used go
 }
@@ -67,7 +67,7 @@ func newProcess(cfg processConfig) (*process, error) {
 		return nil, err
 	}
 	t := &process{flight: f, log: cfg.Logger, archive: cfg.Archive,
-		streams: map[string]*Stream{}, readers: map[*Attached]struct{}{},
+		streams: map[string]*Stream{}, readers: map[*Connection]struct{}{},
 		archives: map[string]ticketArchive{}, sinks: map[string]pqc.Sink{}}
 	if t.log == nil {
 		t.log = slog.New(slog.NewTextHandler(os.Stderr,
@@ -194,7 +194,7 @@ func (t *process) Close() error {
 	for _, s := range t.streams {
 		streams = append(streams, s)
 	}
-	readers := make([]*Attached, 0, len(t.readers))
+	readers := make([]*Connection, 0, len(t.readers))
 	for a := range t.readers {
 		readers = append(readers, a)
 	}
@@ -285,7 +285,7 @@ func CreateStream(name string, schema *arrow.Schema, o StreamOptions) (*Stream, 
 // archive and pulled over Flight. A reader that starts before its writer
 // waits for it; a name whose folder does not exist in the archive is an
 // error at once.
-func Connect(name string, o ConnectOptions) (*Attached, error) {
+func Connect(name string, o ConnectOptions) (*Connection, error) {
 	t, err := ours()
 	if err != nil {
 		return nil, err

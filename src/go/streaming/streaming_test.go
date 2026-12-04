@@ -51,8 +51,8 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// One process, no discovery: create a stream, attach by direct ticket, the
-// attached ring fills over real Flight on loopback.
+// One process, no discovery: create a stream, connect by direct ticket, the
+// reader's ring fills over real Flight on loopback.
 func TestLoopbackConnect(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
@@ -107,9 +107,9 @@ func TestLoopbackConnect(t *testing.T) {
 	}
 }
 
-// The symmetry Paul asked for: an ATTACHED process archives to
+// The symmetry Paul asked for: a process that CONNECTED archives to
 // parquet, exactly as a creating process would.
-func TestAttachedArchivesParquet(t *testing.T) {
+func TestReaderArchivesParquet(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -149,12 +149,12 @@ func TestAttachedArchivesParquet(t *testing.T) {
 	}
 	got := r.NewestSeq() + 1
 	if got < 600 {
-		t.Fatalf("attached ring only has %d rows", got)
+		t.Fatalf("the reader's ring only has %d rows", got)
 	}
 	if err := a.StopParquet(); err != nil {
 		t.Fatal(err)
 	}
-	// the attached side produced an ordinary finalized parquet file
+	// the reader's side produced an ordinary finalized parquet file
 	pqDir := filepath.Join(subDir, "streams", "t", "pw")
 	entries, err := os.ReadDir(pqDir)
 	if err != nil {

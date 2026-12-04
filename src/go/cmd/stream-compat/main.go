@@ -5,8 +5,8 @@
 //	    create a stream, announce by root ticket, write rows in
 //	    bursts (100 rows / 20 ms) publishing each, then hold the
 //	    stream open <hold_s> seconds and exit cleanly
-//	stream-compat attach <broker> <name> <min_rows> [pqdir label]
-//	    attach by root discovery, optionally StartParquet(label)
+//	stream-compat connect <broker> <name> <min_rows> [pqdir label]
+//	    connect by root discovery, optionally StartParquet(label)
 //	    immediately (pre-connect arming), wait until the local ring's
 //	    newest row is at least <min_rows>-1, verify contiguity of the
 //	    received window, print "<first> <last>"; with pqdir, stop the
@@ -76,7 +76,7 @@ func schemaNX() *arrow.Schema {
 
 // waitRows waits until the reader has the row numbered minRows-1, and
 // answers every row it holds in memory as one table.
-func waitRows(a *streaming.Attached, minRows int) arrow.Table {
+func waitRows(a *streaming.Connection, minRows int) arrow.Table {
 	if err := a.WaitConnected(15 * time.Second); err != nil {
 		die(err)
 	}
@@ -126,7 +126,7 @@ func die(err error) {
 
 func main() {
 	if len(os.Args) < 5 {
-		fmt.Fprintln(os.Stderr, "usage: stream-compat serve|attach ...")
+		fmt.Fprintln(os.Stderr, "usage: stream-compat serve|connect ...")
 		os.Exit(2)
 	}
 	// every line of the library, for the test that reads this program's
@@ -190,7 +190,7 @@ func main() {
 		}
 		time.Sleep(time.Duration(hold * float64(time.Second)))
 		fmt.Println("served", rows)
-	case "attach-rich":
+	case "connect-rich":
 		minRows, _ := strconv.Atoi(os.Args[4])
 		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: 20000}})
 		if err != nil {
@@ -270,7 +270,7 @@ func main() {
 		}
 		time.Sleep(time.Duration(hold * float64(time.Second)))
 		fmt.Println("served", rows)
-	case "attach-nx":
+	case "connect-nx":
 		minRows, _ := strconv.Atoi(os.Args[4])
 		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive})
 		if err != nil {
@@ -328,7 +328,7 @@ func main() {
 		}
 		time.Sleep(time.Duration(hold * float64(time.Second)))
 		fmt.Println("served", rows)
-	case "attach":
+	case "connect":
 		minRows, _ := strconv.Atoi(os.Args[4])
 		var pqdir, label string
 		if len(os.Args) > 6 {

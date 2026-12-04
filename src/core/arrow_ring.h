@@ -198,7 +198,7 @@ int ar_commit(ArRing *ring, int64_t *out_committed_count, Report *report);
  * and no row of the batch is taken. */
 int ar_append_batch(ArRing *ring, struct ArrowArray *batch, Report *report);
 
-/* Append a batch AT an absolute sequence number -- the attach-side
+/* Append a batch AT an absolute sequence number -- the reader's
  * seq-alignment primitive. Each wire batch carries the origin seq of
  * its first row; appending at that seq keeps the subscriber ring on
  * the PUBLISHER's seq axis, so Parquet files (which record their

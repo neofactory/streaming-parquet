@@ -524,7 +524,7 @@ func (r *Ring) AppendRecord(rec arrow.RecordBatch) error {
 }
 
 // AppendRecordAt ingests at an absolute sequence number — the
-// attach-side alignment primitive (each wire batch carries the origin
+// reader's alignment primitive (each wire batch carries the origin
 // seq of its first row; appending there keeps the local ring on the
 // publisher's seq axis). A forward jump is a loud GAP that raises the
 // readable floor; a regression is an error. firstSeq -1 = next.

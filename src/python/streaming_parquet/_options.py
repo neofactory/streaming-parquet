@@ -1,6 +1,6 @@
 """The option objects and the named results of the public API.
 
-Options, given once at create_stream / attach:
+Options, given once at create_stream / connect:
 
     MemoryOptions(rows, segment_bytes)
     ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds,

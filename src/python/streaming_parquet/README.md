@@ -292,7 +292,7 @@ however long it runs, and the writer never waits. Without a live writer
 
 The archive is `<archive>/streams/<name>` under the archive the reader
 connected through; a direct-ticket connect passes `archive=`. A Stream
-reads through the same face as an Attached, so the writer has its own
+reads through the same face as a Connection, so the writer has its own
 views with the same calls, following its ticket in memory.
 
 ## Layout (the archive)
@@ -758,8 +758,8 @@ encodes). Archives: a directory, file:// and s3://bucket[/prefix], the same
 ticket objects the Python module writes (tickets_s3.go, on the
 standard AWS credential chain). Cross-language gate:
 `run_go_streaming_compat.py` (hermetic file root) — Go publisher ->
-Python attach() exact; Python publisher -> Go attach exact, with the
-Go side archiving to a finalized parquet file while attached, read
+Python connect() exact; Python publisher -> Go Connect exact, with the
+Go side archiving to a finalized parquet file while connected, read
 back exactly by pyarrow.
 
 ## Migration charter (binding)

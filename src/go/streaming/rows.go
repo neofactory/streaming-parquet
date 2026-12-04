@@ -13,7 +13,7 @@ import (
 // ring that holds them is not part of the API.
 
 // Column names one column of a stream for the row calls: the answer of
-// Stream.Column or Attached.Column. A column inside a struct has a
+// Stream.Column or Connection.Column. A column inside a struct has a
 // dotted path ("pos.x").
 type Column int32
 
@@ -371,7 +371,7 @@ func (s *Stream) MemoryState() MemoryState {
 
 // current is the memory the reader reads now: nil before its first
 // connection.
-func (a *Attached) current() *ring.Ring {
+func (a *Connection) current() *ring.Ring {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.ring
@@ -379,7 +379,7 @@ func (a *Attached) current() *ring.Ring {
 
 // Schema is the stream's Arrow schema (of the columns this reader
 // takes), and nil before the first connection.
-func (a *Attached) Schema() *arrow.Schema {
+func (a *Connection) Schema() *arrow.Schema {
 	if r := a.current(); r != nil {
 		return r.Schema()
 	}
@@ -389,21 +389,21 @@ func (a *Attached) Schema() *arrow.Schema {
 // Column answers the column at path, for the getters. It is an error
 // before the first connection: the columns are not known yet
 // (WaitConnected).
-func (a *Attached) Column(path string) (Column, error) {
+func (a *Connection) Column(path string) (Column, error) {
 	return columnOf(a.current(), "reader of "+a.Name, path)
 }
 
 // NewestRow is the newest row this reader has, and false while it has
 // none or is not connected yet.
-func (a *Attached) NewestRow() (Row, bool) { return newestRow(a.current()) }
+func (a *Connection) NewestRow() (Row, bool) { return newestRow(a.current()) }
 
 // Cursor answers a cursor on this reader's memory: the rows that
 // arrive from now on.
-func (a *Attached) Cursor() *Cursor { return newCursor(a.current) }
+func (a *Connection) Cursor() *Cursor { return newCursor(a.current) }
 
 // ArrowTable gives every row this reader has in memory as one table,
 // no copy. columns names a subset. Release the table when done with it.
-func (a *Attached) ArrowTable(columns ...string) (arrow.Table, error) {
+func (a *Connection) ArrowTable(columns ...string) (arrow.Table, error) {
 	r := a.current()
 	if r == nil {
 		return emptyTable(nil, columns)
@@ -414,12 +414,12 @@ func (a *Attached) ArrowTable(columns ...string) (arrow.Table, error) {
 
 // ArrowTableNewest gives the newest `rows` rows this reader has in
 // memory as one table (fewer when it has fewer).
-func (a *Attached) ArrowTableNewest(rows int64, columns ...string) (arrow.Table, error) {
+func (a *Connection) ArrowTableNewest(rows int64, columns ...string) (arrow.Table, error) {
 	return newestOf(a.current(), rows, columns)
 }
 
 // MemoryState answers what this reader holds in memory right now.
-func (a *Attached) MemoryState() MemoryState {
+func (a *Connection) MemoryState() MemoryState {
 	st := MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
 	a.mu.Lock()
 	if a.pw != nil { // a reader that writes files of its own
@@ -432,7 +432,7 @@ func (a *Attached) MemoryState() MemoryState {
 // WaitConnected waits until the reader has its first connection, so
 // that the stream's columns are known, or returns an error after
 // timeout that says the reader's state.
-func (a *Attached) WaitConnected(timeout time.Duration) error {
+func (a *Connection) WaitConnected(timeout time.Duration) error {
 	_, err := a.waitRing(timeout)
 	return err
 }

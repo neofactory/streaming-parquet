@@ -1,14 +1,14 @@
-"""Attached: the read face of a stream, local or remote.
+"""Connection: the read face of a stream, local or remote.
 
-connect() (in __init__) returns an Attached either way:
+connect() (in __init__) returns a Connection either way:
 
-  LOCAL  -- the named stream is published in this process: the Attached
+  LOCAL  -- the named stream is published in this process: the Connection
             wraps the publisher's own _StreamData. Zero copies, no
             Flight loopback, no threads. Memory is the publisher's
             business and must not be passed.
   REMOTE -- a _Feeder owns a Flight receive thread that fills a local
             _StreamData ring via append_batch (the C memcpy ingest).
-            One feeder per attach; closing the Attached stops it.
+            One feeder per connection; closing the Connection stops it.
 
 A feeder's rules (where the writer is, when to wait, when to start
 again on a fresh ring, what to log) are the stream core's: src/core/sp.h,
@@ -32,7 +32,7 @@ nothing calls them back (house polling idiom).
     a.archive_state(), a.get_archive_row_number()
                                     # a reader with a own_archive
 
-Feeder states (attached.state):
+Feeder states (connection.state):
     "archive-unreachable" -- the archive can't be read (remote)
     "no-ticket"    -- archive readable, no ticket there (remote)
     "waiting"      -- have a stale ticket, publisher appears dead (remote)
@@ -80,13 +80,13 @@ class Cursor:
     or after `since=(column, value)`. Rows recycled before this reader
     saw them are counted in `lost`. On a publisher restart (a new run)
     the stream's row numbering starts over; the cursor follows today's
-    rule and the attached ring is replaced underneath it."""
+    rule and the reader's ring is replaced underneath it."""
 
-    def __init__(self, attached, since=None, columns=None):
-        self._a = attached
+    def __init__(self, connection, since=None, columns=None):
+        self._a = connection
         self._columns = list(columns) if columns else None
         self.lost = 0
-        d = attached._resolve()
+        d = connection._resolve()
         self._data = d
         self._next = 0
         if d is not None:
@@ -148,7 +148,7 @@ class Cursor:
         return t.select(cols) if cols else t
 
 
-class Attached:
+class Connection:
     """Read face over a _StreamData. See module docstring."""
 
     def __init__(self, data=None, feeder=None, on_close=None,
@@ -193,7 +193,7 @@ class Attached:
         return self.state == "streaming"
 
     def _resolve(self):
-        """Remote attaches get their _StreamData from the feeder --
+        """Remote connections get their _StreamData from the feeder --
         re-checked every call, because a new run (publisher respawn)
         swaps in a fresh ring."""
         if self._feeder is not None:
@@ -206,7 +206,7 @@ class Attached:
         d = self._resolve()
         if d is None:
             raise StaleReadError(
-                f"attach({self.name!r}): not yet connected (state="
+                f"connect({self.name!r}): not yet connected (state="
                 f"{self.state})")
         return d
 
@@ -647,7 +647,7 @@ class _Copy:
 class _Feeder:
     """Owns a _StreamData and the Flight receive thread that fills it.
 
-    One per remote attach. Lifecycle: poll the discovery root for a
+    One per remote connection. Lifecycle: poll the discovery root for a
     live ticket (<root>/tickets/<name>.json), connect, discover the
     schema (get_flight_info), build the ring, do_get, append every
     received batch into the ring; reconnect with exponential backoff

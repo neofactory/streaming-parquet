@@ -75,7 +75,7 @@ from ._parquet_writer import ParquetWriter
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F401
                        ArchiveState, MemoryState, View)
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
-from ._attach import Attached, Cursor, _Feeder, _Copy  # noqa: F401
+from ._connect import Connection, Cursor, _Feeder, _Copy  # noqa: F401
 from ._files import _ring_sizes
 from ._flight_server import start_flight_server
 
@@ -88,8 +88,8 @@ _lock = threading.Lock()
 _flight_server = None
 _flight_port = None
 _streams = {}        # name -> Stream (local publishers)
-_attached = {}       # id -> Attached (read faces)
-_feeders = {}        # id -> _Feeder (one per remote attach)
+_connections = {}       # id -> Connection (read faces)
+_feeders = {}        # id -> _Feeder (one per remote connection)
 
 
 def list_streams(archive=None):
@@ -383,14 +383,14 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
                 raise ValueError(
                     f"connect({name!r}): column subsets are a remote "
                     f"feature; a local connect reads the publisher's ring")
-            a = Attached(data=local._data, feeder=None,
-                         on_close=_forget_attached,
+            a = Connection(data=local._data, feeder=None,
+                         on_close=_forget_connection,
                          archive_location=local._archive_location,
                          only_in_memory=local._rows_only_in_memory,
                          source=local._view_source(),
                          run=lambda: local._run)
             with _lock:
-                _attached[id(a)] = a
+                _connections[id(a)] = a
             return a
 
     # Remote path: spin up a feeder.
@@ -428,7 +428,7 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
                      local=local if ticket is None else None,
                      who=(f"connect({name!r})" if ticket is None
                           else f"connect(ticket={resolved_name!r})"))
-    a = Attached(data=None, feeder=feeder, on_close=_forget_attached,
+    a = Connection(data=None, feeder=feeder, on_close=_forget_connection,
                  only_in_memory=copy.rows_only_in_memory if copy is not None else None,
                  lost_rows=copy.lost_rows if copy is not None else None)
     if feeder_archive is not None:
@@ -441,7 +441,7 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
                                  window=lambda a=a: a._require().window())
     with _lock:
         _feeders[id(feeder)] = feeder
-        _attached[id(a)] = a
+        _connections[id(a)] = a
     return a
 
 
@@ -466,10 +466,10 @@ def _forget_stream(stream):
             _streams.pop(stream.name)
 
 
-def _forget_attached(a, feeder=None):
-    """Remove a closed Attached and its now-unused remote feeder."""
+def _forget_connection(a, feeder=None):
+    """Remove a closed Connection and its now-unused remote feeder."""
     with _lock:
-        _attached.pop(id(a), None)
+        _connections.pop(id(a), None)
         if feeder is not None:
             _feeders.pop(id(feeder), None)
 
@@ -523,7 +523,7 @@ def stop_parquet():
 
 
 def close():
-    """Close all streams and attached readers, shut down Flight.
+    """Close all streams and connections, shut down Flight.
 
     Streams do a final cut on close, then subscribers get up to 2s to
     consume pending batches before the Flight server shuts down.
@@ -533,11 +533,11 @@ def close():
     import time as _time
 
     with _lock:
-        attached_list = list(_attached.values())
+        connections = list(_connections.values())
         feeder_list = list(_feeders.values())
         stream_list = list(_streams.values())
 
-    for a in attached_list:
+    for a in connections:
         try:
             a.close()
         except Exception:
@@ -579,7 +579,7 @@ def close():
 
     with _lock:
         _streams.clear()
-        _attached.clear()
+        _connections.clear()
         _feeders.clear()
 
         server = _flight_server

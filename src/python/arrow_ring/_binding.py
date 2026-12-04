@@ -551,7 +551,7 @@ class Ring:
         """Append a pyarrow RecordBatch with this ring's schema.
 
         at_seq places the batch at an absolute sequence number (the
-        attach-side alignment primitive: keep the local ring on the
+        reader's alignment primitive: keep the local ring on the
         publisher's seq axis). A forward jump is a loud GAP that
         raises the readable floor; a regression is an error. None =
         next expected."""

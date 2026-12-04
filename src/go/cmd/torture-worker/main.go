@@ -8,7 +8,7 @@
 // kind: num (n int64, x float64=n*0.5) | str (adds s utf8 deterministic)
 // Publishers write n=0,1,2,... at ~rate rows/s in 20ms bursts and
 // Publish each burst; with an archive dir they churn parquet sessions
-// (Start/StopParquet with labels) every 45-180s. Subscribers attach by
+// (Start/StopParquet with labels) every 45-180s. Subscribers connect by
 // root-ticket discovery and continuously verify contiguity: within an epoch n
 // must ascend by exactly 1; n restarting at a lower value is an EPOCH
 // (publisher respawn), counted, not a failure; falling behind the ring
