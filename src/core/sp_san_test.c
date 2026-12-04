@@ -106,6 +106,39 @@ int main(void) {
     CHECK(t_ticket_is_stale(t, 0, 30));                    /* no ts: stale */
     sp_ticket_free(t);
 
+    /* a ticket from a writer before 2026-12: three members have their
+     * old names, and are read as the new ones */
+    const char *before = "{\"name\":\"air/dfw\",\"host\":\"h\",\"port\":1,\"ts\":100,"
+        "\"upload_seconds\":15,\"stored_row\":995,\"stored_at\":99.5}";
+    t = t_ticket_read(before, strlen(before), err, sizeof err);
+    CHECK(t != NULL);
+    if (t) {
+        int64_t row;
+        double at, every;
+        CHECK(sp_ticket_integer(t, SP_T_ARCHIVED_ROW, &row) && row == 995);
+        CHECK(sp_ticket_number(t, SP_T_ARCHIVED_AT, &at) && at == 99.5);
+        CHECK(sp_ticket_number(t, SP_T_ARCHIVE_SECONDS, &every) && every == 15);
+        /* written with the new names alone */
+        text = t_ticket_write(t, NULL);
+        CHECK(text && strstr(text, "\"archived_row\": 995") && strstr(text, "\"archive_seconds\": 15"));
+        CHECK(text && !strstr(text, "stored_") && !strstr(text, "upload_seconds"));
+        sp_free(text);
+    }
+    sp_ticket_free(t);
+    /* a ticket with both names: the new one stands, in either order;
+     * an old name of the wrong kind is refused, named as the ticket has it */
+    const char *both[2] = {
+        "{\"stored_row\":1,\"archived_row\":7}", "{\"archived_row\":7,\"stored_row\":1}"};
+    for (int i = 0; i < 2; i++) {
+        int64_t row = -2;
+        t = t_ticket_read(both[i], strlen(both[i]), err, sizeof err);
+        CHECK(t != NULL && sp_ticket_integer(t, SP_T_ARCHIVED_ROW, &row) && row == 7);
+        sp_ticket_free(t);
+    }
+    const char *wrong = "{\"stored_row\":\"many\"}";
+    t = t_ticket_read(wrong, strlen(wrong), err, sizeof err);
+    CHECK(t == NULL && strstr(err, "stored_row is not a number"));
+
     /* an old ticket: few members, one the core does not know, escapes */
     const char *old = " {\"name\":\"air/dfw\","
         "\"host\":\"h:\\/\\/b\\u00e9\\ud83c\\udfaf\","

@@ -3558,6 +3558,29 @@ def _():
         _core.test_system_clock()
 
 
+@test("a ticket from a writer before 2026-12 is read: stored_row, stored_at "
+      "and upload_seconds are archived_row, archived_at and archive_seconds")
+def _():
+    from streaming_parquet import _core
+    old = _core.ticket_from_text('{"name": "a", "host": "h", "port": 1, "ts": 5.0, '
+                                 '"upload_seconds": 15, "stored_row": 995, "stored_at": 4.5}')
+    assert (old["archived_row"], old["archived_at"], old["archive_seconds"]) == (995, 4.5, 15), old
+    assert not {"stored_row", "stored_at", "upload_seconds"} & set(old)
+    # this library writes the new names alone
+    text = _core.ticket_text(old)
+    assert '"archived_row": 995' in text and "stored_" not in text and "upload_seconds" not in text
+    # the new name stands when a ticket has both
+    both = _core.ticket_from_text('{"stored_row": 1, "archived_row": 7}')
+    assert both["archived_row"] == 7
+    # in the archive, where a reader finds it
+    with tempfile.TemporaryDirectory() as root:
+        path = os.path.join(root, "tickets", "v2test", "before.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write('{"name": "v2test/before", "host": "h", "port": 1, "ts": 5.0, "stored_row": 41}')
+        assert sp._tickets.get_ticket(root, "v2test/before")["archived_row"] == 41
+
+
 print("\n--- the reader's rules (src/core/sp.h: THE READER) ---")
 
 
