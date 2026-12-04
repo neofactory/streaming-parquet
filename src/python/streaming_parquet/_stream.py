@@ -1,12 +1,30 @@
-"""Stream: a local publishing stream -- an arrow_ring Ring with a name,
-a ticket heartbeat in the archive, Flight fan-out, and parquet files.
+"""Stream: the newest rows of a stream in memory (an arrow_ring Ring),
+under a name. The one class of the API: create_stream() and connect()
+both return it.
+
+A stream gets its rows from one source:
+
+  this program's writes   create_stream() made it. It has a ticket
+                          heartbeat in the archive, serves its rows to
+                          other programs (Flight), and writes the
+                          parquet files.
+  the writer, elsewhere   connect() made it. A feed (_connect._Feeder)
+                          pulls the writer's rows into a ring of its
+                          own. The write calls are an error.
+  a stream of this program  connect() made it, in the program that
+                          writes the stream: it reads that stream's
+                          ring in place, with no copy. The write calls
+                          are an error, and closing it does not close
+                          the writer's stream.
+
+The read calls are the same for all three, and they are written once,
+here.
 
 The writer is only for very fast, low-latency operations. It fills rows
 with get_mutable_row, from_wire or append. commit() triggers worker
 threads inside the library to forward the data, write the files, and
 do everything slow; cut() triggers them too. A reader, in any thread,
-calls one of the reader verbs (the Stream reads the same way an
-Connection does), and it all just works.
+calls one of the read calls, and it all just works.
 
 How commit triggers the work (_publish): compare the committed count
 with three cursors and submit at most one task per kind to the worker
@@ -28,10 +46,12 @@ import time
 import pyarrow as pa
 
 import parquet_checkpoint
+from arrow_ring import StaleReadError
 
 from ._diag import _diag
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,
-                       ArchiveState)
+                       ArchiveState, MemoryState, ConnectionState, View)
+from ._connect import Cursor, _empty_table, _safe
 from ._stream_data import _StreamData
 from ._worker_pool import get_pool
 from ._files import (Files, KEEP_LABEL, DEFAULT_ROW_GROUP_ROWS,  # noqa: F401
@@ -55,7 +75,9 @@ def _get_local_ip():
 
 
 class Stream:
-    """A local publishing stream. Create via streaming_parquet.create_stream()."""
+    """A stream: streaming_parquet.create_stream() makes one this
+    program writes, streaming_parquet.connect() one it reads. See the
+    module docstring."""
 
     #: the heartbeat thread never sleeps longer than this between its
     #: time-due checks, whatever the intervals say
@@ -80,7 +102,11 @@ class Stream:
         the Flight server."""
         memory = memory or MemoryOptions()
         self.name = name
-        self.schema = schema
+        # the source of the rows: this program's writes
+        self._connected = False
+        self._feeder = None
+        self._shared = None
+        self._on_close = None
         self._memory = memory
         self._archive = archive
         self._local_dir = local_dir
@@ -141,16 +167,6 @@ class Stream:
         self._closed = False
         self._first_write_logged = False
 
-        # The reader face: a Stream reads the same way a Connection does
-        # (its archive views get their ticket from this writer, in
-        # memory, and are set up once the ticket is: _view_source).
-        from ._connect import Connection
-        self._face = Connection(data=self._data, feeder=None, on_close=None,
-                              archive_location=self._archive_location,
-                              only_in_memory=self._rows_only_in_memory,
-                              lost_rows=lambda: self._files.lost_rows,
-                              run=lambda: self._run)
-
         # The heartbeat thread: the ticket beat, and the time-due work on
         # a stream committing nothing (the tail checkpoint, the next
         # archive pass). Always runs; the ticket part only with a root.
@@ -181,7 +197,8 @@ class Stream:
         self._ticket_deleted = False
         if self._parquet is not None:
             self._parquet.on_ticket = self._write_ticket
-        self._face._source = self._view_source()
+        # the archive views get their ticket from this writer, in memory
+        self._source = self._own_view_source()
         self._heartbeat_stop = threading.Event()
         # set to end the heartbeat's wait early: by close(), and by a
         # commit that leaves a line of the ring's core to log
@@ -189,6 +206,118 @@ class Stream:
         self._heartbeat = threading.Thread(target=self._heartbeat_loop,
                                            daemon=True)
         self._heartbeat.start()
+
+    @classmethod
+    def _connect(cls, name, feeder=None, shared=None, on_close=None):
+        """A connected stream: connect() makes it. Its rows come from
+        `feeder` (a _connect._Feeder: the writer is in another program,
+        or not found yet), or from `shared`, the Stream of this name
+        that this program writes, whose ring it reads in place.
+        `on_close(stream, feeder)` is called when it closes."""
+        s = cls.__new__(cls)
+        s.name = name
+        s._connected = True
+        s._feeder = feeder
+        s._shared = shared
+        s._on_close = on_close
+        s._closed = False
+        # the memory: the writer's own ring, or none until the feed has
+        # its first connection (_resolve)
+        s._data = shared._data if shared is not None else None
+        # the archive views' ticket: the writer's own, in memory; a fed
+        # stream's is set by connect() (it reads the archive's)
+        s._source = shared._own_view_source() if shared is not None else None
+        return s
+
+    # --- the memory, for every kind of stream --------------------------------
+
+    @property
+    def schema(self):
+        """The stream's Arrow schema; None for a connected stream before
+        its first connection."""
+        d = self._resolve()
+        return d.schema if d is not None else None
+
+    def _resolve(self):
+        """The memory to read: the stream's _StreamData. A fed stream
+        gets its ring from the feed -- looked at again at every call,
+        because a new run (the writer started again) puts a fresh ring
+        in its place. None before the first connection."""
+        if self._feeder is not None:
+            d = self._feeder.data
+            if d is not None:
+                self._data = d
+        return self._data
+
+    def _require(self):
+        d = self._resolve()
+        if d is None:
+            raise StaleReadError(
+                f"connect({self.name!r}): not yet connected (state="
+                f"{self.connection_state().state})")
+        return d
+
+    def _memory_run(self):
+        """The run the rows in memory belong to."""
+        if not self._connected:
+            return self._run
+        if self._shared is not None:
+            return self._shared._run
+        return self._feeder._run
+
+    def _own_files(self):
+        """The parquet files of a connected stream's own (_connect._Copy);
+        None when it writes none."""
+        return self._feeder.copy if self._feeder is not None else None
+
+    def _needs_own_files(self, call):
+        """The same, for a call that needs them: the error says why
+        this stream has none."""
+        copy = self._own_files()
+        if copy is None:
+            if self._feeder is None:
+                raise ValueError(
+                    f"{call}: this connected stream reads a stream of this "
+                    f"process in place, and that stream writes the parquet "
+                    f"files; a connected stream writes files of its own "
+                    f"when it is connected with own_archive=")
+            raise ValueError(
+                f"{call}: this connected stream has no archive for files: "
+                f"connect({self.name!r}, ..., own_archive=...) names it")
+        return copy
+
+    def _refuse_write(self, call):
+        raise ValueError(
+            f"{call}: stream {self.name!r} is connected: this program reads "
+            f"it and does not write it. Its writer made it with "
+            f"create_stream()")
+
+    def connection_state(self):
+        """The link to the writer of a connected stream
+        (ConnectionState: state, reason); None for a stream this
+        program writes. state is "streaming" while rows flow, and
+        reason says in words why they do not. A dashboard shows it; a
+        daemon's check folds it into its own."""
+        if not self._connected:
+            return None
+        if self._closed:
+            state = "closed"
+        elif self._feeder is not None:
+            state = self._feeder.state
+        elif self._data.closed:
+            state = "closed"
+        else:
+            state = "streaming"
+        reason = None
+        if state != "streaming":
+            if self._feeder is not None:
+                reason = self._feeder.reason or f"not streaming: {state}"
+            elif self._closed:
+                reason = "this connected stream is closed"
+            else:
+                reason = (f"the stream {self.name!r} of this process, read "
+                          f"in place, is closed")
+        return ConnectionState(state=state, reason=reason)
 
     def _set_beat(self):
         """The ticket's beat: the longest gap between ticket writes, the
@@ -245,7 +374,11 @@ class Stream:
     def parquet_options(self):
         """The ParquetOptions this stream writes its files with: given at
         creation or to a start_parquet. None when it was given none and
-        no file was ever started."""
+        no file was ever started. A connected stream: the options of
+        the files of its own archive."""
+        if self._connected:
+            copy = self._own_files()
+            return copy.options if copy is not None else None
         return self._files.options
 
     @property
@@ -270,6 +403,9 @@ class Stream:
 
     @property
     def ticket_revision(self):
+        if self._connected:
+            src = self._shared if self._shared is not None else self._feeder
+            return src.ticket_revision
         return self._ticket_revision
 
     def wait_ticket_revision(self, seen, timeout, stopped=None):
@@ -278,6 +414,9 @@ class Stream:
         writer's own views follow its ticket this way, in memory.
         `stopped`: the waiter's own "stop now"; it ends the wait when
         the waiter notifies _revision_cond."""
+        if self._connected:
+            src = self._shared if self._shared is not None else self._feeder
+            return src.wait_ticket_revision(seen, timeout, stopped)
         with self._revision_cond:
             if self._revision_cond.wait_for(
                     lambda: (self._ticket_revision != seen or self._closed
@@ -286,8 +425,8 @@ class Stream:
                 return self._ticket_revision
         return None
 
-    def _view_source(self):
-        """The TicketSource for views over this stream in this process:
+    def _own_view_source(self):
+        """The TicketSource for views over a stream this process writes:
         the ticket as this writer holds it, its revisions, its run and
         its ring. None without a ticket (no archive)."""
         if self._ticket_root is None:
@@ -384,13 +523,17 @@ class Stream:
 
     @property
     def published(self):
-        """True when other processes can find and read the stream."""
-        return self._published
+        """True when this program writes the stream and other processes
+        can find and read it. False for a connected stream: its writer
+        publishes it."""
+        return (not self._connected) and self._published
 
     def publish(self):
         """Let other processes find the stream (its ticket in the archive)
         and read it (the Flight server). Takes the stream's writer lock;
         raises, naming the holder, when another writer has it."""
+        if self._connected:
+            self._refuse_write("publish")
         if self._closed:
             raise ValueError(f"stream {self.name!r} is closed")
         self._own()
@@ -407,6 +550,8 @@ class Stream:
         """Make the stream internal: its ticket is deleted and the Flight
         server stops serving it. A connected reader sees what it sees
         when a writer closes. Code in this process still reads it."""
+        if self._connected:
+            self._refuse_write("unpublish")
         with self._ticket_lock:
             if not self._published:
                 return
@@ -424,7 +569,11 @@ class Stream:
 
     def get_mutable_row(self, block_s=0.0):
         """Allocate the next slot; the ring vocabulary all the way up.
-        On this origin ring, PinStalledError is fatal territory."""
+        On this origin ring, PinStalledError is fatal territory. An
+        error on a connected stream, as every write call is: this
+        program does not write it."""
+        if self._connected:
+            self._refuse_write("get_mutable_row")
         return self._ring.get_mutable_row(block_s=block_s)
 
     def commit(self):
@@ -432,6 +581,8 @@ class Stream:
         publish step (memory writes and queue puts): the Flight push, the
         parquet write when due, the archive pass when due are submitted to
         the worker pool. Nothing slow runs here."""
+        if self._connected:
+            self._refuse_write("commit")
         count = self._ring.commit()
         if count > 0:
             if not self._first_write_logged:
@@ -445,6 +596,8 @@ class Stream:
         """Many rows at once: a pyarrow RecordBatch or Table (one C
         memcpy set per batch), or a dict for one flat row. Committed as
         a unit, then published like commit()."""
+        if self._connected:
+            self._refuse_write("append")
         if isinstance(rows, pa.Table):
             n = 0
             for batch in rows.to_batches():
@@ -469,9 +622,13 @@ class Stream:
         return n
 
     def wire_map(self, entries):
+        if self._connected:
+            self._refuse_write("wire_map")
         return self._ring.wire_map(entries)
 
     def from_wire(self, wmap, frame):
+        if self._connected:
+            self._refuse_write("from_wire")
         return self._ring.from_wire(wmap, frame)
 
     # --- the publish step: what commit triggers ---------------------------------
@@ -503,9 +660,10 @@ class Stream:
 
     def local_dir_state(self):
         """The local dir's standing (LocalDirState), for a program's
-        display and status; None for a stream with no local dir. A
-        failing local dir means rows are nowhere but the ring."""
-        if self._local_dir is None:
+        display and status; None for a stream with no local dir (a
+        connected stream has none). A failing local dir means rows are
+        nowhere but the ring."""
+        if self._connected or self._local_dir is None:
             return None
         w = self._files.write_state()
         return LocalDirState(
@@ -518,7 +676,19 @@ class Stream:
         to the archive: a failure of it loses nothing, the rows wait in
         the local dir, and not_archived names the finished files that
         wait. With no local dir it is the writes themselves: a failure
-        means rows are nowhere but the ring."""
+        means rows are nowhere but the ring.
+
+        A connected stream: the standing of its own archive
+        (connect(own_archive=)), where the rows it receives are written
+        straight; None when it has none."""
+        if self._connected:
+            copy = self._own_files()
+            if copy is None:
+                return None
+            w = copy.write_state()
+            return ArchiveState(failing=w.failing, error=w.error,
+                                location=w.location, not_archived=[],
+                                catalog_error=w.catalog_error)
         if self._archive is None:
             return None
         w = self._files.write_state()
@@ -545,7 +715,7 @@ class Stream:
         commit; a write fault shows in local_dir_state(). A row
         committed while parquet was off is in no file: the number
         passes it when a later row is written."""
-        if self._local_dir is None:
+        if self._connected or self._local_dir is None:
             return -1
         return self._files.written_row_number()
 
@@ -556,7 +726,11 @@ class Stream:
         it moves at each archive pass, and after a cut it reaches the
         cut's last row when the finished file is in the archive. With
         no local dir it moves at each checkpoint. A fault shows in
-        archive_state()."""
+        archive_state(). A connected stream: the newest row in its own
+        archive (connect(own_archive=)); -1 when it has none."""
+        if self._connected:
+            copy = self._own_files()
+            return copy.written_row_number() if copy is not None else -1
         if self._archive is None:
             return -1
         if self._local_dir is None:
@@ -568,18 +742,35 @@ class Stream:
         """The name of the Parquet file open right now, or None when
         none is: the next committed row then opens a new one (a host
         stamps header state onto the rows it writes while that is so,
-        so the state lands in the new file's first records)."""
+        so the state lands in the new file's first records). A
+        connected stream: the open file of its own archive."""
+        if self._connected:
+            copy = self._own_files()
+            return copy.write_state().file if copy is not None else None
         return self._files.write_state().file
 
     def get_newest_row_number(self):
         """The number of the newest committed row, and -1 when there is
         none: after a commit(), the number of the last row that commit
-        held. The first row a writer commits is 0."""
+        held. The first row a writer commits is 0. A connected stream:
+        the newest row it has received, with the number its writer gave
+        it; -1 before the first."""
+        if self._connected:
+            d = self._resolve()
+            return d.newest_visible_seq() if d is not None else -1
         return self._ring.newest_seq
 
-    def _archive_location(self):
-        """The stream's folder in the archive, None with no archive."""
-        return _tickets.stream_folder(self._archive, self.name)
+    @property
+    def archive_location(self):
+        """Where the stream's files are: <archive>/streams/<name> in the
+        archive the stream is in (the writer's archive, or the one this
+        stream connected through). None when unknown: a stream with no
+        archive, or one connected by a ticket given directly."""
+        if not self._connected:
+            return _tickets.stream_folder(self._archive, self.name)
+        if self._shared is not None:
+            return self._shared.archive_location
+        return self._feeder.archive_location
 
     # --- the archive pass ---------------------------------------------------
 
@@ -629,11 +820,36 @@ class Stream:
 
     def _rows_only_in_memory(self):
         """Committed rows in no file yet: everything past the last
-        checkpoint. On a stream that writes no files, everything."""
-        return self._files.rows_only_in_memory()
+        checkpoint. On a stream that writes no files, everything. None
+        for a fed stream that writes no files of its own: no file of
+        this program's has any row of it."""
+        if not self._connected:
+            return self._files.rows_only_in_memory()
+        if self._shared is not None:
+            return self._shared._rows_only_in_memory()
+        copy = self._own_files()
+        return copy.rows_only_in_memory() if copy is not None else None
+
+    def _lost_rows(self):
+        """Rows that left memory before they were written to a file."""
+        if not self._connected:
+            return self._files.lost_rows
+        if self._shared is not None:
+            return self._shared._lost_rows()
+        copy = self._own_files()
+        return copy.lost_rows() if copy is not None else 0
 
     def memory_state(self):
-        return self._face.memory_state()
+        """What the stream holds in memory right now (MemoryState)."""
+        d = self._resolve()
+        if d is None:
+            return MemoryState(rows=0, rows_only_in_memory=0, capacity=0)
+        newest = d.newest_visible_seq()
+        held = 0 if newest < 0 else newest - d.oldest_seq + 1
+        only = int(self._rows_only_in_memory() or 0)
+        return MemoryState(rows=held, rows_only_in_memory=min(only, held),
+                           capacity=d.ring.capacity,
+                           lost_rows=int(self._lost_rows()))
 
     # --- the boundaries of the files ----------------------------------------
 
@@ -644,7 +860,14 @@ class Stream:
         clears it, a string sets it. No committed row is skipped. The
         boundary call for a continuously recording host (a program
         start: cut(label=program); its end: cut(label=None)). Triggers
-        the pool like commit does; returns at once."""
+        the pool like commit does; returns at once.
+
+        A connected stream cuts the files of its own archive
+        (connect(own_archive=)), at the last row received; with no
+        archive of its own it has no files, and the call is an error."""
+        if self._connected:
+            self._needs_own_files("cut").cut(label)
+            return
         self._files.cut(label)
 
     def start_parquet(self, label=None, options=None):
@@ -663,45 +886,200 @@ class Stream:
             creation.
 
         The stream stays live throughout. Returns at once: the pool
-        ends the old file and builds what the new one needs."""
+        ends the old file and builds what the new one needs.
+
+        A connected stream starts a file of the rows it receives, in
+        its own archive: <own_archive>/streams/<name>/. Before the
+        first connection the call is noted, and the files begin with
+        the first row received. With no archive of its own the call is
+        an error."""
+        if self._connected:
+            self._needs_own_files("start_parquet").start(label, options)
+            return
         self._files.start(label, options)
 
     def stop_parquet(self):
         """End the open file, with every row committed up to now in it.
         Rows still flow to readers and to memory. The stream keeps its
-        options for the next start_parquet."""
+        options for the next start_parquet. A connected stream ends
+        the open file of its own archive."""
+        if self._connected:
+            self._needs_own_files("stop_parquet").stop()
+            return
         self._files.stop()
 
-    # --- reading: a Stream reads the same way a Connection does -------------
+    # --- reading: the same calls on every stream --------------------------------
 
     def newest_row(self):
-        return self._face.newest_row()
+        """The newest visible row, or None while the stream is empty or
+        not yet connected."""
+        d = self._resolve()
+        if d is None:
+            return None
+        seq = d.newest_visible_seq()
+        if seq < 0:
+            return None
+        try:
+            return d.read_row(seq)
+        except StaleReadError:
+            return None
 
     def cursor(self, since=None, columns=None):
-        return self._face.cursor(since=since, columns=columns)
+        """The rows this reader has not seen: iterate for rows, or
+        .arrow_table() for all of them as one table. since=(column,
+        value) starts at the first row at or after that value. Each
+        cursor keeps its own place."""
+        return Cursor(self, since=since, columns=columns)
 
     def arrow_table(self, columns=None, rows=None, since=None):
-        return self._face.arrow_table(columns=columns, rows=rows, since=since)
+        """Memory as one Arrow table, zero copy: the table pins the
+        rows it holds, and no others, until it is dropped (drop it or
+        copy it; a numpy view of a column keeps it).
+
+        No selector: the rows not yet in a file. On a stream that
+        writes no files, everything it holds.
+        rows=N: the newest N rows, fewer if memory holds fewer.
+        since=(column, value): from the first row at or after `value`.
+        columns: a subset of the columns."""
+        d = self._resolve()
+        cols = list(columns) if columns else None
+        if d is None:
+            return _empty_table(None)
+        # The selector names the seq range first; the pin covers that
+        # range and nothing else.
+        hi = d.newest_visible_seq() + 1
+        lo = d.oldest_seq
+        if since is not None:
+            column, value = since
+            seq = d.seq_at_or_after(column, value)
+            lo = max(lo, seq) if seq >= 0 else hi
+        elif rows is not None:
+            lo = max(lo, hi - int(rows))
+        else:
+            only = self._rows_only_in_memory()
+            if only is not None:
+                lo = max(lo, hi - int(only))
+        if hi <= lo:
+            return _empty_table(d.schema, cols)
+        rs = d.pin(lo, hi)
+        if rs.hi <= rs.lo:
+            rs.release()
+            return _empty_table(d.schema, cols)
+        t = rs.detach()
+        return t.select(cols) if cols else t
+
+    # --- DuckDB views ------------------------------------------------------------
 
     def duckdb_live(self, con, name=None, row_ids=False):
-        return self._face.duckdb_live(con, name=name, row_ids=row_ids)
+        """Memory as a DuckDB view that stays current: register once,
+        every query sees the current rows. A scan reads memory a chunk
+        at a time and pins only the chunk in hand, so a query holds
+        nothing of the ring between chunks, however long it runs.
+        row_ids: also the columns sp_run_start_time and
+        sp_run_row_number (src/core/sp.h: ROW IDS)."""
+        from arrow_ring import DynamicRelation
+        d = self._require()
+        vname = name or f"sp_live_{_safe(d.name)}"
+        if row_ids:
+            from . import _core
+            from ._views import _MemoryProxy, refuse_row_id_columns
+            refuse_row_id_columns(d.name, d.schema)
+            mem = f"__sp_live_{_safe(vname)}"
+            con.register(mem, _MemoryProxy(
+                lambda lo: self._require().iter_chunks(lo), d.schema,
+                run=self._memory_run))
+            con.execute(_core.view_live_sql(vname, mem))
+            return View(con, vname, unregister=lambda: con.unregister(mem))
+        con.register(vname, DynamicRelation(d))
+        return View(con, vname, unregister=lambda: con.unregister(vname))
+
+    def _view_source(self, archive):
+        """The TicketSource for this stream's archive views: its own
+        (the archive it is in), or one over `archive` (a stream
+        connected by a ticket given directly names it)."""
+        from ._views import TicketSource
+        if archive is None:
+            if self._source is None:
+                raise ValueError(
+                    f"{self.name!r}: the archive views read the archive, and "
+                    f"this stream has none: give create_stream() or "
+                    f"connect() an archive=, or pass archive= here")
+            return self._source
+        feeder = self._feeder
+
+        def memory_chunks(lo):
+            return self._require().iter_chunks(lo)
+        return TicketSource(
+            self.name, archive, revisions=feeder,
+            run=(lambda: feeder._run) if feeder is not None else None,
+            memory=memory_chunks, window=lambda: self._require().window())
 
     def duckdb_archive(self, con, name=None, archive=None, row_ids=False):
-        return self._face.duckdb_archive(con, name=name, archive=archive,
-                                         row_ids=row_ids)
+        """The stream's files as one DuckDB view: the finished files of
+        the catalog the ticket names and the unfinished files it lists,
+        kept current from the ticket (_views). The DuckDB connection
+        must be opened with allow_unsigned_extensions. Needs no link to
+        the writer: the files know the columns. row_ids: as
+        duckdb_live."""
+        from ._views import ArchiveView
+        src = self._view_source(archive)
+        return ArchiveView(con, src, name or f"sp_archive_{_safe(self.name)}",
+                           self.schema, with_memory=False, row_ids=row_ids)
 
     def duckdb_all(self, con, name=None, archive=None, row_ids=False):
-        return self._face.duckdb_all(con, name=name, archive=archive,
-                                     row_ids=row_ids)
+        """Memory plus the files, one DuckDB view, exact at the seam:
+        the files the ticket names up to the seam, memory after it. To
+        the extent that rows are in memory the view uses them: the seam
+        is the oldest row boundary the archive has above the ring's
+        oldest quarter (_views). A connected stream with no link to its
+        writer leaves the memory piece out, and connection_state() says
+        why; the files still answer. row_ids: as duckdb_live."""
+        from ._views import ArchiveView
+        src = self._view_source(archive)
+        return ArchiveView(con, src, name or f"sp_{_safe(self.name)}",
+                           self.schema, with_memory=True, row_ids=row_ids)
+
+    # --- private: the sequence axis (the library's row address) ------------------
+
+    @property
+    def _oldest_seq(self):
+        d = self._resolve()
+        return d.oldest_seq if d is not None else 0
+
+    @property
+    def _newest_seq(self):
+        d = self._resolve()
+        return d.newest_visible_seq() if d is not None else -1
+
+    def _read_row(self, seq):
+        return self._require().read_row(seq)
+
+    def _seq_at_or_after(self, column, value):
+        d = self._resolve()
+        return d.seq_at_or_after(column, value) if d is not None else -1
 
     # --- Lifecycle -----------------------------------------------------------
 
     def close(self):
         """Final publish + cut, drain tasks, close parquet, stop the
-        heartbeat, unregister, clear the retained ticket."""
+        heartbeat, unregister, clear the retained ticket.
+
+        A connected stream: its feed stops and the open file of its own
+        archive ends. The writer's stream is not closed, also when this
+        stream read its ring in place."""
         if self._closed:
             return
         self._closed = True
+        if self._connected:
+            feeder = self._feeder
+            if feeder is not None:
+                feeder.close()
+            if self._on_close is not None:
+                try:
+                    self._on_close(self, feeder)
+                except Exception:
+                    pass
+            return
         # Every step of close is timed and reported in ONE line at the
         # end, so a slow shutdown names its step (2026-10-23: a 55 KB
         # file took 16 s to finish at close and nothing said where).

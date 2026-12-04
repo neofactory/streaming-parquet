@@ -14,6 +14,7 @@ Results, read whenever a host wants them:
     LocalDirState  the local dir's standing
     ArchiveState   the archive's standing
     MemoryState    what the stream holds in memory
+    ConnectionState  a connected stream's link to its writer
     View           a DuckDB view registered on a connection
 
 Named objects with attributes, not dicts: a misspelled attribute is an
@@ -100,6 +101,22 @@ class ArchiveState:
     location: Optional[str]
     not_archived: list = field(default_factory=list)
     catalog_error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ConnectionState:
+    """A connected stream's link to its writer.
+
+    state: "streaming" while rows flow. Else why they do not:
+        "archive-unreachable" (the archive cannot be read), "no-ticket"
+        (the archive has no ticket of that name: no writer yet),
+        "waiting" (the ticket is stale: the writer appears dead),
+        "connecting", "reconnecting" (the connection was lost), or
+        "closed".
+    reason: the same in words, for a display or a log; None while
+        streaming."""
+    state: str
+    reason: Optional[str]
 
 
 @dataclass(frozen=True)

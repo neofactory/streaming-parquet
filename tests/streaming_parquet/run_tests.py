@@ -156,12 +156,123 @@ def _():
     s = sp.create_stream("v2test/basic", SCHEMA, memory=MemoryOptions(rows=500))
     fill(s, 10)
     a = sp.connect("v2test/basic")
-    assert a.state == "streaming"
+    assert a.connection_state().state == "streaming"
     assert a._newest_seq == 9
     r = a._read_row(3)
     assert r.tv == 3.0 and r.servo.pos == 30 and r.servo.vel == -3
     assert r.label == 'r3'
     assert a._read_row(1).mark is None and a._read_row(2).mark == 2
+
+
+@test("one class: create_stream() and connect() both return a Stream, "
+      "with the same read calls")
+def _():
+    s = sp.create_stream("v2test/one", SCHEMA, memory=MemoryOptions(rows=500))
+    fill(s, 10)
+    local = sp.connect("v2test/one")                    # reads the ring in place
+    fed = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
+    assert type(s) is sp.Stream and type(local) is sp.Stream and type(fed) is sp.Stream
+    assert not hasattr(sp, "Connection")
+    wait_for(lambda: fed.connection_state().state == "streaming", what="the feed")
+    fill(s, 10, start=10)
+    wait_for(lambda: fed.get_newest_row_number() == 19, what="rows over Flight")
+    for x in (s, local, fed):
+        assert x.name == "v2test/one" and x.schema == SCHEMA, x.schema
+        assert x.newest_row().tv == 19.0
+        assert x.get_newest_row_number() == 19
+        assert x.arrow_table(rows=5).column("tv").to_pylist() == [15.0, 16.0, 17.0, 18.0, 19.0]
+        assert x.memory_state().rows >= 10
+    c = [x.cursor() for x in (s, local, fed)]
+    fill(s, 3, start=20)
+    wait_for(lambda: fed.get_newest_row_number() == 22, what="three more rows")
+    for cur in c:
+        assert [r.tv for r in cur] == [20.0, 21.0, 22.0]
+
+
+@test("a write call on a connected stream is an error: this program does not write it")
+def _():
+    s = sp.create_stream("v2test/nowrite", SCHEMA, memory=MemoryOptions(rows=500))
+    fill(s, 5)
+    local = sp.connect("v2test/nowrite")
+    fed = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
+    wait_for(lambda: fed.connection_state().state == "streaming", what="the feed")
+    for kind, a in (("in place", local), ("fed", fed)):
+        for call, fn in (
+                ("get_mutable_row", lambda a=a: a.get_mutable_row()),
+                ("commit", lambda a=a: a.commit()),
+                ("append", lambda a=a: a.append({"tv": 1.0})),
+                ("wire_map", lambda a=a: a.wire_map([("tv", 0, 8)])),
+                ("from_wire", lambda a=a: a.from_wire(None, b"")),
+                ("publish", lambda a=a: a.publish()),
+                ("unpublish", lambda a=a: a.unpublish())):
+            try:
+                fn()
+            except ValueError as e:
+                assert call in str(e) and "does not write it" in str(e), (kind, call, e)
+            else:
+                assert False, f"{call} on a connected stream ({kind}) was not refused"
+        assert a.published is False
+    # nothing was written, and the writer's stream goes on
+    assert s.get_newest_row_number() == 4
+    fill(s, 1, start=5)
+    assert local.get_newest_row_number() == 5
+
+
+@test("connect() in the program that writes the stream shares its ring: "
+      "no copy, and closing it does not close the writer's stream")
+def _():
+    s = sp.create_stream("v2test/share", SCHEMA, memory=MemoryOptions(rows=500))
+    fill(s, 10)
+    a = sp.connect("v2test/share")
+    b = sp.connect("v2test/share")
+    assert a is not s and b is not a
+    assert a._require() is s._data and b._require().ring is s._ring, "one ring"
+    assert a._feeder is None, "no feed and no thread for a ring read in place"
+    fill(s, 1, start=10)
+    assert a.newest_row().tv == 10.0                    # at once: the same memory
+    assert a.memory_state() == s.memory_state()
+    assert a.archive_location == s.archive_location
+    a.close()
+    assert a.connection_state().state == "closed"
+    assert s.connection_state() is None                  # the writer's stream is not closed
+    fill(s, 1, start=11)
+    assert s.get_newest_row_number() == 11 and b.newest_row().tv == 11.0
+    s.close()
+    cs = b.connection_state()
+    assert cs.state == "closed" and "is closed" in cs.reason, cs
+
+
+@test("connection_state(): None on a stream this program writes; a state "
+      "and a reason on a connected one; the places a connected stream "
+      "does not have read None and -1")
+def _():
+    s = sp.create_stream("v2test/cs", SCHEMA, memory=MemoryOptions(rows=500))
+    assert s.connection_state() is None
+    local = sp.connect("v2test/cs")
+    cs = local.connection_state()
+    assert isinstance(cs, sp.ConnectionState) and cs.state == "streaming" and cs.reason is None, cs
+    fed = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
+    wait_for(lambda: fed.connection_state().state == "streaming", what="the feed")
+    assert fed.connection_state().reason is None
+    for a in (local, fed):
+        assert not hasattr(a, "state") and not hasattr(a, "reason")
+        assert not hasattr(a, "is_connected")
+        assert a.local_dir_state() is None and a.get_local_dir_row_number() == -1
+        assert a.archive_state() is None and a.get_archive_row_number() == -1
+        assert a.get_in_progress_parquet_file() is None
+        assert a.parquet_options is None
+        for call, fn in (("cut", lambda a=a: a.cut()),
+                         ("start_parquet", lambda a=a: a.start_parquet("x")),
+                         ("stop_parquet", lambda a=a: a.stop_parquet())):
+            try:
+                fn()
+            except ValueError as e:
+                assert call in str(e), (call, e)
+            else:
+                assert False, f"{call} on a connected stream with no archive of its own was not refused"
+    s.close()
+    wait_for(lambda: fed.connection_state().state != "streaming", what="the feed losing the writer")
+    assert fed.connection_state().reason
 
 
 @test("append: a dict row and a record batch land identically")
@@ -194,12 +305,12 @@ def _():
         pass
 
 
-@test("a record set over the ring's rows via a._ring + DuckDB over the hot window")
+@test("a record set over the ring's rows via the stream's ring + DuckDB over the hot window")
 def _():
     s = sp.create_stream("v2test/rel", SCHEMA, memory=MemoryOptions(rows=500))
     fill(s, 100)
     a = sp.connect("v2test/rel")
-    with all_rows(a._ring) as rs:
+    with all_rows(a._require().ring) as rs:
         assert (rs.lo, rs.hi) == (0, 100)
         con = duckdb.connect()
         con.register('hot', rs.table)
@@ -253,7 +364,7 @@ def _():
     s = sp.create_stream("v2test/pin", SCHEMA, memory=MemoryOptions(rows=32))
     fill(s, 32)
     a = sp.connect("v2test/pin")
-    rs = all_rows(a._ring)
+    rs = all_rows(a._require().ring)
     try:
         s.get_mutable_row(block_s=0.05)
         assert False, "pinned ring should stall the writer"
@@ -418,7 +529,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         s = sp.create_stream("v2test/hostile", HOSTILE_SCHEMA, memory=MemoryOptions(rows=6000), archive=tmp, parquet=ParquetOptions(checkpoint_seconds=0.15, row_group_rows=500, row_group_seconds=0.4))
         a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=6000))
-        wait_for(lambda: a.state == "streaming", what="feeder connect")
+        wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
         N = 2000
         for k in range(4):
             s.append(hostile_table(k * 500, 500).to_batches()[0])
@@ -426,7 +537,7 @@ def _():
         time.sleep(0.5)
         wait_for(lambda: a._newest_seq == N - 1, what="hostile rows over Flight")
         # the reader's ring carried nulls/NaN/unicode/lists intact
-        with all_rows(a._ring) as rs:
+        with all_rows(a._require().ring) as rs:
             assert_hostile_equal(rs.table, 0, N)
         # and the whole timeline (catalog + unfinished file + memory) is exact
         con = view_con()
@@ -467,7 +578,7 @@ def _():
             time.sleep(0.3)
         time.sleep(0.5)
         a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=5000))
-        wait_for(lambda: a.state == "streaming", what="feeder connect")
+        wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
         con = view_con()
         rel = a.duckdb_all(con, archive=tmp)       # a direct ticket names no archive
         # mid-stream connect: the history before the connect comes from the
@@ -816,7 +927,7 @@ def _():
     s = sp.create_stream("v2test/nosub", SCHEMA, memory=MemoryOptions(rows=500))
     fill(s, 50)                          # nobody connected; nothing is sent to anyone
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
-    wait_for(lambda: a.state == "streaming", what="feeder connect")
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     fill(s, 10, start=50)
     wait_for(lambda: a._newest_seq == 59, what="rows after connect")
     assert a._oldest_seq == 50, a._oldest_seq
@@ -866,7 +977,7 @@ def _():
     client.close()
     # the feeder on the same wire: at rest, one row commits and arrives within a round trip
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
-    wait_for(lambda: a.state == "streaming", what="feeder connect")
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     t0 = time.monotonic()
     fill(s, 1, start=101)
     wait_for(lambda: a._newest_seq == 101, what="the row after one commit")
@@ -887,9 +998,9 @@ def _():
         # rides in the name; the feeder discovers the ticket)
         a = sp.connect(f"file://{root}/streams/v2test/disc",
                               memory=MemoryOptions(rows=500))
-        wait_for(lambda: a.state == "streaming",
+        wait_for(lambda: a.connection_state().state == "streaming",
                  what="feeder connect via archive discovery")
-        assert a.reason is None, a.reason
+        assert a.connection_state().reason is None, a.connection_state().reason
         fill(s, 25)
         wait_for(lambda: a._newest_seq == 24, what="rows over Flight")
         assert a._read_row(24).tv == 24.0
@@ -932,8 +1043,8 @@ def _():
             _json.dump({"name": "v2test/dead", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 3600, "run": "x"}, f)
         a = sp.connect("v2test/dead", archive=root, memory=MemoryOptions(rows=500))
-        wait_for(lambda: a.state == "waiting", what="stale ticket seen")
-        assert a.reason and "stale" in a.reason, a.reason
+        wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
+        assert a.connection_state().reason and "stale" in a.connection_state().reason, a.connection_state().reason
         con = view_con()
         arch = a.duckdb_archive(con)
         assert con.sql(f"SELECT count(*), max(n) FROM {arch.name}").fetchall()[0] == (150, 149)
@@ -955,7 +1066,7 @@ def _():
             _json.dump({"name": "v2test/stale", "host": "127.0.0.1",
                         "port": 1, "ts": time.time() - 3600}, f)
         a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), archive=root)
-        wait_for(lambda: a.state == "waiting", what="stale ticket seen")
+        wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
         a.close()
 
 
@@ -966,7 +1077,7 @@ def _():
         s = sp.create_stream("v2test/epoch", SCHEMA, memory=MemoryOptions(rows=500), archive=root)
         # through the URI so the feeder path is exercised, not the local face
         a = sp.connect(f"file://{root}/streams/v2test/epoch", memory=MemoryOptions(rows=500))
-        wait_for(lambda: a.state == "streaming", what="first epoch connect")
+        wait_for(lambda: a.connection_state().state == "streaming", what="first epoch connect")
         fill(s, 20)
         wait_for(lambda: a._newest_seq == 19, what="epoch-1 rows")
         s.close()   # deletes the ticket AND unregisters the name
@@ -1039,7 +1150,7 @@ def _():
 def _():
     s = sp.create_stream("v2test/flight", SCHEMA, memory=MemoryOptions(rows=500))
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
-    wait_for(lambda: a.state == "streaming", what="feeder connect")
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     fill(s, 30)
     wait_for(lambda: a._newest_seq == 29, what="rows over Flight")
     r = a._read_row(29)
@@ -1048,7 +1159,7 @@ def _():
     # second wave
     fill(s, 30, start=30)
     wait_for(lambda: a._newest_seq == 59, what="second wave")
-    with all_rows(a._ring) as rs:
+    with all_rows(a._require().ring) as rs:
         assert rs.table.num_rows == 60
 
 
@@ -1083,7 +1194,7 @@ def _():
     s = sp.create_stream("v2test/seqax", SCHEMA, memory=MemoryOptions(rows=500))
     fill(s, 40)                      # published BEFORE anyone connects
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
-    wait_for(lambda: a.state == "streaming", what="feeder connect")
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     fill(s, 20, start=40)
     wait_for(lambda: a._newest_seq == 59, what="post-connect rows")
     # the local ring is on the PUBLISHER's seq axis: the first received
@@ -1091,7 +1202,7 @@ def _():
     assert a._oldest_seq == 40, a._oldest_seq
     for seq in (40, 50, 59):
         assert a._read_row(seq).tv == float(seq)
-    with all_rows(a._ring) as rs:
+    with all_rows(a._require().ring) as rs:
         assert rs.lo == 40 and rs.hi == 60
 
 
@@ -1101,7 +1212,7 @@ def _():
                       F('big', pa.utf8(), nullable=False)])
     s = sp.create_stream("v2test/cols", flat, memory=MemoryOptions(rows=500))
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500), columns=['tv'])
-    wait_for(lambda: a.state == "streaming", what="feeder connect")
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     for i in range(10):
         s.append({'tv': float(i), 'big': 'x' * 100})
     wait_for(lambda: a._newest_seq == 9, what="subset rows")
@@ -1620,23 +1731,23 @@ def _():
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 3, "stale_after": 1.0}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
-        wait_for(lambda: a.state == "waiting", what="stale by its own stale_after")
-        assert "stale after 1 s" in a.reason, a.reason
+        wait_for(lambda: a.connection_state().state == "waiting", what="stale by its own stale_after")
+        assert "stale after 1 s" in a.connection_state().reason, a.connection_state().reason
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 20}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
-        wait_for(lambda: a.state in ("connecting", "reconnecting"),
+        wait_for(lambda: a.connection_state().state in ("connecting", "reconnecting"),
                  what="a 20 s old ticket without stale_after is live")
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
                         "ts": time.time() - 40}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
-        wait_for(lambda: a.state == "waiting",
+        wait_for(lambda: a.connection_state().state == "waiting",
                  what="a 40 s old ticket without stale_after is stale")
-        assert "stale after 30 s" in a.reason, a.reason
+        assert "stale after 30 s" in a.connection_state().reason, a.connection_state().reason
         a.close()
         # the one rule: three beats, at least 30 seconds
         assert sp._tickets.stale_after({}) == parquet_checkpoint.dead_after() == 30.0
@@ -2599,7 +2710,7 @@ def _():
                 time.sleep(0.2)
             a = sp.connect("v2test/rid", archive=root,
                            memory=MemoryOptions(rows=500))
-            wait_for(lambda: a.state == "streaming" and a.newest_row() is not None
+            wait_for(lambda: a.connection_state().state == "streaming" and a.newest_row() is not None
                      and a.newest_row().n == 1034, what="the reader has every row")
 
             def check(view, rows, runs):
@@ -3121,13 +3232,13 @@ def _():
         assert "v2test/int" not in sp.list_streams(tmp)
         # this process reads it
         a = sp.connect("v2test/int")
-        assert a.state == "streaming" and a._newest_seq == 9
+        assert a.connection_state().state == "streaming" and a._newest_seq == 9
         # another process, even one that knows the host and port, does not
         direct = {"name": "v2test/int", "host": "127.0.0.1", "port": s._port,
                   "run": s._run}
         b = sp.connect(ticket=direct, memory=MemoryOptions(rows=500))
         time.sleep(1.0)
-        assert b.state != "streaming", b.state
+        assert b.connection_state().state != "streaming", b.connection_state().state
         b.close()
 
 
@@ -3143,7 +3254,7 @@ def _():
                  what="the ticket after publish()")
         b = sp.connect(ticket=sp._tickets.get_ticket(tmp, "v2test/pub"),
                        memory=MemoryOptions(rows=500))
-        wait_for(lambda: b.state == "streaming",
+        wait_for(lambda: b.connection_state().state == "streaming",
                  what="a reader over Flight after publish()")
         fill(s, 5, start=10)
         wait_for(lambda: b._newest_seq == 14, what="rows over Flight")
@@ -3152,7 +3263,7 @@ def _():
         assert sp._tickets.get_ticket(tmp, "v2test/pub") is None
         time.sleep(0.5)                  # heartbeats: none writes it back
         assert sp._tickets.get_ticket(tmp, "v2test/pub") is None
-        wait_for(lambda: b.state != "streaming", what="the reader losing the stream")
+        wait_for(lambda: b.connection_state().state != "streaming", what="the reader losing the stream")
         b.close()
         # still readable here, and still writable
         fill(s, 5, start=15)
@@ -3278,7 +3389,7 @@ def _():
                        parquet=ParquetOptions(checkpoint_seconds=0.05))
         try:
             fill(s, 7)              # before the reader streams: not its rows
-            wait_for(lambda: a.state == "streaming", what="the reader streams")
+            wait_for(lambda: a.connection_state().state == "streaming", what="the reader streams")
             assert a.get_archive_row_number() == -1
             fill(s, 30, start=7)
             wait_for(lambda: a.get_archive_row_number() == 36,
@@ -3320,7 +3431,7 @@ def _():
         a = sp.connect("v2test/copy2", archive=archive, own_archive=copies,
                        memory=MemoryOptions(rows=500))
         try:
-            wait_for(lambda: a.state == "streaming", what="the reader streams")
+            wait_for(lambda: a.connection_state().state == "streaming", what="the reader streams")
             fill(s, 10)
             wait_for(lambda: a.memory_state().rows == 10, what="10 rows received")
             assert a.get_in_progress_parquet_file() is None
@@ -3382,7 +3493,7 @@ def _():
                            memory=MemoryOptions(rows=500),
                            parquet=ParquetOptions(checkpoint_seconds=0.05))
             try:
-                wait_for(lambda: a.state == "streaming" and b.state == "streaming",
+                wait_for(lambda: a.connection_state().state == "streaming" and b.connection_state().state == "streaming",
                          what="both readers stream")
                 fill(s, 10)
                 wait_for(lambda: a.archive_state().failing
@@ -3485,7 +3596,7 @@ def _():
         assert time.monotonic() - t0 < 1.0
         # a name with no folder is in the archive itself: it waits
         a = sp.connect("alone", archive=tmp)
-        assert a.state == "no-ticket", a.state
+        assert a.connection_state().state == "no-ticket", a.connection_state().state
         a.close()
 
 
@@ -3498,8 +3609,8 @@ def _():
             with _Lines() as lines:
                 # the folder rd/shop has a ticket: a wrong last part waits
                 a = sp.connect("rd/shop/two", archive=tmp + "/")      # another archive text: not the local path
-                assert a.state == "no-ticket", a.state
-                assert "no ticket for rd/shop/two" in a.reason, a.reason
+                assert a.connection_state().state == "no-ticket", a.connection_state().state
+                assert "no ticket for rd/shop/two" in a.connection_state().reason, a.connection_state().reason
                 time.sleep(2.3)                                     # two more polls
                 said = [m for _lvl, m in lines if "rd/shop/two" in m]
                 assert len(said) == 1 and said[0].endswith("no writer is up: waiting for a writer"), said
@@ -3509,7 +3620,7 @@ def _():
         # the folder has files and no ticket now: still waits
         os.makedirs(os.path.join(tmp, "streams", "rd", "old", "x"))
         a = sp.connect("rd/old/y", archive=tmp)
-        assert a.state == "no-ticket"
+        assert a.connection_state().state == "no-ticket"
         a.close()
 
 
@@ -3519,24 +3630,24 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         other = sp.create_stream("rd/late/other", flat, publish=False)    # the folder exists in this process alone
         a = sp.connect("rd/late/s", archive=tmp)
-        assert a.state == "no-ticket", a.state
+        assert a.connection_state().state == "no-ticket", a.connection_state().state
         s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False) # internal: no ticket, no Flight
         s.append(pa.record_batch([pa.array(range(10))], schema=flat))
         s.commit()
-        wait_for(lambda: a.state == "streaming", what="the reader finds the local stream")
-        assert a.reason is None
+        wait_for(lambda: a.connection_state().state == "streaming", what="the reader finds the local stream")
+        assert a.connection_state().reason is None
         assert a.arrow_table().num_rows == 10
         cur = a.cursor()
         s.append(pa.record_batch([pa.array(range(10, 15))], schema=flat))
         s.commit()
         assert [r.n for r in cur] == [10, 11, 12, 13, 14]
         s.close()
-        wait_for(lambda: a.state == "no-ticket", what="the reader waits again")
+        wait_for(lambda: a.connection_state().state == "no-ticket", what="the reader waits again")
         # a new stream of the name: found again, a fresh ring
         s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False)
         s.append(pa.record_batch([pa.array(range(3))], schema=flat))
         s.commit()
-        wait_for(lambda: a.state == "streaming" and a.arrow_table().num_rows == 3,
+        wait_for(lambda: a.connection_state().state == "streaming" and a.arrow_table().num_rows == 3,
                  what="the reader finds the new local stream")
         a.close()
         assert s.arrow_table().num_rows == 3            # the reader's close leaves the writer's ring

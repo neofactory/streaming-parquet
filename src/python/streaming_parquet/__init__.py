@@ -1,11 +1,15 @@
 """streaming-parquet: live streaming of Arrow rows, written to Parquet
 files in an archive, on the arrow_ring core. Schemas are Arrow schemas.
 
+One class, Stream: create_stream() makes a stream this program writes,
+connect() one it reads. Both read the same way; the write calls are an
+error on a connected stream.
+
 The writer is only for very fast, low-latency operations. It fills rows
 with get_mutable_row, from_wire or append. commit() triggers worker
 threads inside the library to forward the data, write the files, and
 do everything slow; cut() triggers them too. A reader, in any thread,
-calls one of the reader verbs, and it all just works.
+calls one of the read calls, and it all just works.
 
     import streaming_parquet as sp
 
@@ -30,22 +34,25 @@ calls one of the reader verbs, and it all just works.
     s.get_in_progress_parquet_file()     # the file open now, or None
     s.close()
 
-    # ---- reading (a Stream reads the same way) -----------------------
-    a = sp.connect(name, archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
-    a.newest_row()                       # one row: row.tv, row.x ...
-    for row in a.cursor(): ...           # the rows this reader has not seen
-    a.cursor().arrow_table()             #   the same rows as one table
-    a.arrow_table(columns, rows, since)  # memory as one Arrow table
-    a.duckdb_live(con)                   # memory as a DuckDB view, current
-    a.duckdb_archive(con)                # the files as a DuckDB view
-    a.duckdb_all(con)                    # memory plus the files, exact
-    a.name, a.schema, a.state, a.reason, a.memory_state(), a.close()
+    # ---- reading: the same calls on every Stream ----------------------
+    s = sp.connect(name, archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
+    s.newest_row()                       # one row: row.tv, row.x ...
+    for row in s.cursor(): ...           # the rows this reader has not seen
+    s.cursor().arrow_table()             #   the same rows as one table
+    s.arrow_table(columns, rows, since)  # memory as one Arrow table
+    s.duckdb_live(con)                   # memory as a DuckDB view, current
+    s.duckdb_archive(con)                # the files as a DuckDB view
+    s.duckdb_all(con)                    # memory plus the files, exact
+    s.name, s.schema, s.memory_state(), s.close()
+    s.connection_state()                 # .state, .reason: the link to the writer;
+                                         #   None on a stream this program writes
+    s.commit()                           # an error: this program does not write it
 
-    # ---- a reader that writes files of its own ------------------------
-    a = sp.connect(name, archive=ARCHIVE, own_archive="/data/copies",
+    # ---- a connected stream that writes files of its own --------------
+    s = sp.connect(name, archive=ARCHIVE, own_archive="/data/copies",
             parquet=sp.ParquetOptions(...))      # None = no files until start_parquet
-    a.start_parquet(label, options), a.stop_parquet(), a.cut(label)
-    a.archive_state(), a.get_archive_row_number()
+    s.start_parquet(label, options), s.stop_parquet(), s.cut(label)
+    s.archive_state(), s.get_archive_row_number()
 
     # ---- module ---------------------------------------------------------
     sp.list_streams(archive=ARCHIVE)
@@ -73,9 +80,9 @@ from . import _tickets
 from ._tickets import DEFAULT_PUBLIC_ARCHIVE, DEFAULT_LOCK_DIR  # noqa: F401 -- public API
 from ._parquet_writer import ParquetWriter
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F401
-                       ArchiveState, MemoryState, View)
+                       ArchiveState, MemoryState, ConnectionState, View)
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
-from ._connect import Connection, Cursor, _Feeder, _Copy  # noqa: F401
+from ._connect import Cursor, _Feeder, _Copy  # noqa: F401
 from ._files import _ring_sizes
 from ._flight_server import start_flight_server
 
@@ -87,9 +94,9 @@ _diag = logging.getLogger("streaming_parquet")
 _lock = threading.Lock()
 _flight_server = None
 _flight_port = None
-_streams = {}        # name -> Stream (local publishers)
-_connections = {}       # id -> Connection (read faces)
-_feeders = {}        # id -> _Feeder (one per remote connection)
+_streams = {}        # name -> Stream: the streams this process writes
+_connections = {}    # id -> Stream: the connected streams
+_feeders = {}        # id -> _Feeder: one for each fed stream
 
 
 def list_streams(archive=None):
@@ -310,16 +317,19 @@ def create_playback_stream(name, parquet_path, *,
 
 def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
             parquet=None, own_archive=None):
-    """Connect to a stream for reading (non-blocking).
+    """Connect to a stream for reading (non-blocking). Returns a Stream:
+    the same class create_stream() returns, with the same read calls.
+    Its write calls are an error: this program does not write it.
 
-    Dispatch:
+    Where its rows come from:
       - If `name` is a stream this process writes (and `archive` names no
-        other archive), the result is a read face over the publisher's
-        own ring. Zero copies, no Flight loopback, no threads. `memory`
-        is accepted and has no effect: the reader sees the publisher's
-        ring, as the publisher sized it (so the same call works whether
-        the stream is published here or elsewhere).
-      - Otherwise a Flight feeder fills a local ring: `memory.rows`
+        other archive), the connected stream reads that stream's own
+        ring in place. Zero copies, no Flight loopback, no threads.
+        `memory` is accepted and has no effect: it is the writer's
+        ring, as the writer sized it (so the same call works whether
+        the stream is written here or elsewhere). Closing the connected
+        stream does not close the writer's.
+      - Otherwise a Flight feeder fills a ring of its own: `memory.rows`
         sizes it (default two DuckDB row groups, 245,760 rows), `columns`
         may request a top-level field subset. The feeder polls the
         ticket at <archive>/tickets/<name> (archive: the argument, else
@@ -329,19 +339,19 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
     `name` may be a fully-qualified stream URI
     ("s3://bucket/streams/air/dfw"): the archive rides in the name.
 
-    A reader that writes files: `own_archive` names an archive of the
-    reader's own, and the rows it receives are written to
+    A connected stream that writes files: `own_archive` names an archive of
+    its own, and the rows it receives are written to
     <own_archive>/streams/<name>/ as a stream's are, with the row
     numbers and the run the writer gave them. `parquet` (a
     ParquetOptions) writes them from the first row received; without it
-    no file is written until `a.start_parquet(label, options)`. The
+    no file is written until `s.start_parquet(label, options)`. The
     files are plain parquet files: no ticket and no catalog names them,
     and they are written straight into the archive (no local_dir). It cannot
     be the archive the stream is in: that folder is the writer's. Such a
-    reader has memory of its own, also for a stream of this process.
+    stream has memory of its own, also for a stream of this process.
 
-    Returns a Stream to read. Check `.state`: "streaming" means data
-    flows; "archive-unreachable", "no-ticket", "waiting", "connecting",
+    Check `s.connection_state().state`: "streaming" means rows flow;
+    "archive-unreachable", "no-ticket", "waiting", "connecting",
     "reconnecting" say why not, and `.reason` says it in words.
     """
     if name is None and ticket is None:
@@ -383,12 +393,8 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
                 raise ValueError(
                     f"connect({name!r}): column subsets are a remote "
                     f"feature; a local connect reads the publisher's ring")
-            a = Connection(data=local._data, feeder=None,
-                         on_close=_forget_connection,
-                         archive_location=local._archive_location,
-                         only_in_memory=local._rows_only_in_memory,
-                         source=local._view_source(),
-                         run=lambda: local._run)
+            a = Stream._connect(name, shared=local,
+                                on_close=_forget_connection)
             with _lock:
                 _connections[id(a)] = a
             return a
@@ -428,9 +434,8 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
                      local=local if ticket is None else None,
                      who=(f"connect({name!r})" if ticket is None
                           else f"connect(ticket={resolved_name!r})"))
-    a = Connection(data=None, feeder=feeder, on_close=_forget_connection,
-                 only_in_memory=copy.rows_only_in_memory if copy is not None else None,
-                 lost_rows=copy.lost_rows if copy is not None else None)
+    a = Stream._connect(resolved_name, feeder=feeder,
+                        on_close=_forget_connection)
     if feeder_archive is not None:
         from ._views import TicketSource
 
@@ -467,7 +472,7 @@ def _forget_stream(stream):
 
 
 def _forget_connection(a, feeder=None):
-    """Remove a closed Connection and its now-unused remote feeder."""
+    """Remove a closed connected stream, and its feeder."""
     with _lock:
         _connections.pop(id(a), None)
         if feeder is not None:
@@ -475,7 +480,8 @@ def _forget_connection(a, feeder=None):
 
 
 def _get_streams():
-    """Dict of all open streams (read-only view), keyed by name."""
+    """Dict of the open streams this process writes (read-only view),
+    keyed by name."""
     with _lock:
         return dict(_streams)
 

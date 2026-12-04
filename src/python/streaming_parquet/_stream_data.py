@@ -2,10 +2,10 @@
 lifecycle flag.
 
 Owned by exactly one of:
-  - A local Stream (its writes feed the ring).
-  - A remote Connection's receive thread (Flight batches feed the ring).
+  - A Stream this process writes (its writes feed the ring).
+  - A connected Stream's feed (Flight batches feed the ring).
 
-Referenced by zero or more Connection read faces. Reads are lock-free
+Read by its Stream, and by every connected Stream that reads it in place. Reads are lock-free
 against writes (the ring's committed cursor is an atomic); the only way
 a reader gets stale data is falling more than `capacity` rows behind,
 which raises StaleReadError. There is NO back-pressure on the producer
@@ -43,7 +43,7 @@ _SEQ_SEARCH_RETRIES = 8
 class _StreamData:
     """The data backing a telemetry stream: one arrow_ring Ring plus the
     playback clamp and the seq-search helpers. One per stream-name per
-    process; held jointly by the producer and every Connection."""
+    process; held jointly by the producer and every Stream that reads it."""
 
     __slots__ = ("name", "schema", "ring", "_closed", "_lock",
                  "_playback_clock")
@@ -68,7 +68,7 @@ class _StreamData:
                 f"stream schema fields {self.schema.names}")
         self._playback_clock = (timestamp_col_name, clock_fn)
 
-    # --- read API (Connection faces call these) ---------------------------
+    # --- read API (a Stream's read calls come here) ------------------------
 
     @property
     def oldest_seq(self):
