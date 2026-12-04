@@ -13,7 +13,7 @@ import (
 // ring that holds them is not part of the API.
 
 // Column names one column of a stream for the row calls: the answer of
-// Stream.Column or Connection.Column. A column inside a struct has a
+// Stream.Column. A column inside a struct has a
 // dotted path ("pos.x").
 type Column int32
 
@@ -38,12 +38,37 @@ func columnOf(r *ring.Ring, who, path string) (Column, error) {
 
 // ---- writing ---------------------------------------------------------------
 
-// Schema is the stream's Arrow schema.
-func (s *Stream) Schema() *arrow.Schema { return s.ring.Schema() }
+// current is the memory the stream's read calls read now: its ring. A
+// connected stream's ring is its feed's: nil before the first
+// connection, and another one after the writer started again.
+func (s *Stream) current() *ring.Ring {
+	if s.feed != nil {
+		return s.feed.current()
+	}
+	return s.ring
+}
 
-// Column answers the column at path, for the setters and getters.
+// notWriter is the error of a write call on a connected stream.
+func (s *Stream) notWriter(call string) error {
+	return fmt.Errorf("stream %s: %s: the stream is connected: this program "+
+		"reads it and does not write it. Its writer made it with CreateStream",
+		s.Name, call)
+}
+
+// Schema is the stream's Arrow schema. A connected stream: of the
+// columns it takes, and nil before the first connection.
+func (s *Stream) Schema() *arrow.Schema {
+	if r := s.current(); r != nil {
+		return r.Schema()
+	}
+	return nil
+}
+
+// Column answers the column at path, for the setters and getters. On a
+// connected stream it is an error before the first connection: the
+// columns are not known yet (WaitConnected).
 func (s *Stream) Column(path string) (Column, error) {
-	return columnOf(s.ring, "stream "+s.Name, path)
+	return columnOf(s.current(), "stream "+s.Name, path)
 }
 
 // MutableRow is the row a writer is filling: the answer of
@@ -56,8 +81,13 @@ type MutableRow struct {
 
 // MutableRow begins the next row. ONE goroutine writes a stream. When
 // the memory is full and a reader holds the oldest rows, it waits up to
-// block for the reader to let go, and then returns an error.
+// block for the reader to let go, and then returns an error. An error
+// on a connected stream, as every write call is: this program does not
+// write it.
 func (s *Stream) MutableRow(block time.Duration) (MutableRow, error) {
+	if s.feed != nil {
+		return MutableRow{}, s.notWriter("MutableRow")
+	}
 	n, err := s.ring.RowBegin(block)
 	return MutableRow{s.ring, n}, err
 }
@@ -87,12 +117,18 @@ func (m MutableRow) FromWire(wm *WireMap, frame []byte) error {
 // WireMap makes a map from the bytes of a packed frame to columns, for
 // MutableRow.FromWire. Close it when done with it.
 func (s *Stream) WireMap(entries []WireEntry) (*WireMap, error) {
+	if s.feed != nil {
+		return nil, s.notWriter("WireMap")
+	}
 	return s.ring.NewWireMap(entries)
 }
 
 // Append writes many rows at once, the rows of an Arrow record batch,
 // and commits them: readers see them at once, as after Commit.
 func (s *Stream) Append(rec arrow.RecordBatch) error {
+	if s.feed != nil {
+		return s.notWriter("Append")
+	}
 	err := s.ring.AppendRecord(rec)
 	s.committed()
 	return err
@@ -287,10 +323,10 @@ func newestOf(r *ring.Ring, rows int64, columns []string) (arrow.Table, error) {
 	return t, err
 }
 
-// MemoryState is what a stream, or a reader, holds in memory right now.
+// MemoryState is what a stream holds in memory right now.
 type MemoryState struct {
 	Rows             int64 // committed rows readable from memory
-	RowsOnlyInMemory int64 // of those, rows in no file yet, in the local dir or in the archive (0 for a reader that writes none)
+	RowsOnlyInMemory int64 // of those, rows in no file yet, in the local dir or in the archive (0 for a connected stream)
 	Capacity         int64 // rows the memory can hold
 	LostRows         int64 // rows that left memory before they were written to a file; it never resets
 }
@@ -306,16 +342,15 @@ func rowsIn(r *ring.Ring) int64 {
 	return newest - r.OldestSeq() + 1
 }
 
-// ---- a stream reads the same way a reader does -------------------------------
+// ---- the read calls: the same on every stream -------------------------------
 
-// NewestRow is the newest committed row, and false while there is none.
-func (s *Stream) NewestRow() (Row, bool) { return newestRow(s.ring) }
+// NewestRow is the newest committed row, and false while there is none
+// (and while a connected stream has no connection yet).
+func (s *Stream) NewestRow() (Row, bool) { return newestRow(s.current()) }
 
-// Cursor answers a cursor on the stream's memory: the rows committed
-// from now on.
-func (s *Stream) Cursor() *Cursor {
-	return newCursor(func() *ring.Ring { return s.ring })
-}
+// Cursor answers a cursor on the stream's memory: the rows committed,
+// or received, from now on.
+func (s *Stream) Cursor() *Cursor { return newCursor(s.current) }
 
 // onlyInMemory is the count of committed rows not yet written to a file:
 // all of them for a stream that writes none.
@@ -337,18 +372,27 @@ func (s *Stream) onlyInMemory() int64 {
 }
 
 // ArrowTable gives the rows in memory that are not yet in a file as
-// one table, no copy; on a stream that writes no files, every row in
-// memory. columns names a subset. Release the table when done with it:
-// it holds its rows in memory, and the writer waits for a table that
-// holds the oldest rows of a full memory.
+// one table, no copy; on a stream that writes no files, and on a
+// connected stream, every row in memory. columns names a subset.
+// Release the table when done with it: it holds its rows in memory,
+// and the writer waits for a table that holds the oldest rows of a
+// full memory.
 func (s *Stream) ArrowTable(columns ...string) (arrow.Table, error) {
+	if s.feed != nil {
+		r := s.current()
+		if r == nil {
+			return emptyTable(nil, columns)
+		}
+		t, _, err := tableOf(r, r.OldestSeq(), r.NewestSeq()+1, columns)
+		return t, err
+	}
 	return newestOf(s.ring, s.onlyInMemory(), columns)
 }
 
 // ArrowTableNewest gives the newest `rows` rows in memory as one table
 // (fewer when memory holds fewer), as ArrowTable does.
 func (s *Stream) ArrowTableNewest(rows int64, columns ...string) (arrow.Table, error) {
-	return newestOf(s.ring, rows, columns)
+	return newestOf(s.current(), rows, columns)
 }
 
 // lostRows is the count of rows the ring reused before they were written.
@@ -363,76 +407,42 @@ func (s *Stream) lostRows() int64 {
 
 // MemoryState answers what the stream holds in memory right now.
 func (s *Stream) MemoryState() MemoryState {
+	if s.feed != nil {
+		return s.feed.memoryState()
+	}
 	return MemoryState{Rows: rowsIn(s.ring), RowsOnlyInMemory: s.onlyInMemory(),
 		Capacity: s.ringRows, LostRows: s.lostRows()}
 }
 
-// ---- a reader -----------------------------------------------------------------
+// WaitConnected waits until a connected stream has its first
+// connection, so that the stream's columns are known, or returns an
+// error after timeout that says the state of the connection. A stream
+// this program writes is there already: nil at once.
+func (s *Stream) WaitConnected(timeout time.Duration) error {
+	if s.feed == nil {
+		return nil
+	}
+	_, err := s.feed.waitRing(timeout)
+	return err
+}
 
-// current is the memory the reader reads now: nil before its first
+// ---- a connected stream's feed ----------------------------------------------
+
+// current is the ring the feed has now: nil before its first
 // connection.
-func (a *Connection) current() *ring.Ring {
+func (a *feed) current() *ring.Ring {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.ring
 }
 
-// Schema is the stream's Arrow schema (of the columns this reader
-// takes), and nil before the first connection.
-func (a *Connection) Schema() *arrow.Schema {
-	if r := a.current(); r != nil {
-		return r.Schema()
-	}
-	return nil
-}
-
-// Column answers the column at path, for the getters. It is an error
-// before the first connection: the columns are not known yet
-// (WaitConnected).
-func (a *Connection) Column(path string) (Column, error) {
-	return columnOf(a.current(), "reader of "+a.Name, path)
-}
-
-// NewestRow is the newest row this reader has, and false while it has
-// none or is not connected yet.
-func (a *Connection) NewestRow() (Row, bool) { return newestRow(a.current()) }
-
-// Cursor answers a cursor on this reader's memory: the rows that
-// arrive from now on.
-func (a *Connection) Cursor() *Cursor { return newCursor(a.current) }
-
-// ArrowTable gives every row this reader has in memory as one table,
-// no copy. columns names a subset. Release the table when done with it.
-func (a *Connection) ArrowTable(columns ...string) (arrow.Table, error) {
-	r := a.current()
-	if r == nil {
-		return emptyTable(nil, columns)
-	}
-	t, _, err := tableOf(r, r.OldestSeq(), r.NewestSeq()+1, columns)
-	return t, err
-}
-
-// ArrowTableNewest gives the newest `rows` rows this reader has in
-// memory as one table (fewer when it has fewer).
-func (a *Connection) ArrowTableNewest(rows int64, columns ...string) (arrow.Table, error) {
-	return newestOf(a.current(), rows, columns)
-}
-
-// MemoryState answers what this reader holds in memory right now.
-func (a *Connection) MemoryState() MemoryState {
+// memoryState answers what a connected stream holds in memory.
+func (a *feed) memoryState() MemoryState {
 	st := MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
 	a.mu.Lock()
-	if a.pw != nil { // a reader that writes files of its own
+	if a.pw != nil { // a feed that writes files of its own
 		st.LostRows = a.pw.lost()
 	}
 	a.mu.Unlock()
 	return st
-}
-
-// WaitConnected waits until the reader has its first connection, so
-// that the stream's columns are known, or returns an error after
-// timeout that says the reader's state.
-func (a *Connection) WaitConnected(timeout time.Duration) error {
-	_, err := a.waitRing(timeout)
-	return err
 }

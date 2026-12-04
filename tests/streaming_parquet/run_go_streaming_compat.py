@@ -92,7 +92,7 @@ def _():
         a = sp.connect('x/gopub', archive=ROOT)
         deadline = time.time() + 20
         while time.time() < deadline:
-            if a.state == 'streaming' and a._newest_seq >= 0:
+            if a.connection_state().state == 'streaming' and a._newest_seq >= 0:
                 break
             time.sleep(0.05)
         # wait for the stream's tail
@@ -184,11 +184,11 @@ def _():
         a = sp.connect('x/rich-go', archive=ROOT)
         deadline = time.time() + 25
         while time.time() < deadline:
-            if a.state == 'streaming' and a._newest_seq >= 1499:
+            if a.connection_state().state == 'streaming' and a._newest_seq >= 1499:
                 break
             time.sleep(0.05)
-        assert a._newest_seq >= 1499, (a.state, a._newest_seq)
-        with a._ring.pin(0, a._ring.newest_seq + 1) as rs:   # every row
+        assert a._newest_seq >= 1499, (a.connection_state().state, a._newest_seq)
+        with a._require().ring.pin(0, a._require().ring.newest_seq + 1) as rs:   # every row
             t = rs.table
             lo = t.column('n').to_pylist()[0]
             for i, n in enumerate(t.column('n').to_pylist()):
@@ -341,7 +341,7 @@ def _():
         assert f["first_row"] == 0 and f["rows"] == t["archived_row"] + 1, t
         assert f["final_rows"] % 500 == 0 and os.path.exists(f["checkpoint"]), t
         a = sp.connect('x/gopq', archive=ROOT)
-        while a.state != 'streaming' and time.time() < deadline:
+        while a.connection_state().state != 'streaming' and time.time() < deadline:
             time.sleep(0.05)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
         rel = a.duckdb_all(con)

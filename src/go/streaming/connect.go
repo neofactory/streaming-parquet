@@ -20,13 +20,14 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// Connection is a reader of a stream: the answer of Connect. A stream of
-// this process is read in place. A stream of another process is found
+// feed is the source of a connected stream's rows: what a Stream that
+// Connect made has in place of a writer. A stream of this process is
+// read in place, in its own ring. A stream of another process is found
 // by its ticket in the archive (or by a Ticket the caller gives) and its
-// rows are pulled over Flight into memory of this reader's own. The
-// reading calls are the same as a Stream's. A reader with parquet
-// options can also write the rows it receives to files.
-type Connection struct {
+// rows are pulled over Flight into a ring of the feed's own. A feed
+// with parquet options also writes the rows it receives to files, in an
+// archive of its own.
+type feed struct {
 	Name string
 	log  *slog.Logger
 
@@ -87,10 +88,12 @@ type ConnectOptions struct {
 	Parquet *ParquetOptions
 }
 
-// Connect opens a reader of a stream. Remote: a feeder goroutine waits for a
-// live ticket, connects, and appends every received batch into the
-// local ring (reconnecting with backoff). State() reports where it is.
-func (t *process) Connect(name string, o ConnectOptions) (*Connection, error) {
+// Connect answers a stream to read: a Stream whose rows come from a
+// feed. The feed's goroutine reads a stream of this process in place;
+// else it waits for a live ticket, connects, and appends every batch it
+// receives into a ring of its own (connecting again, with longer waits,
+// when the connection is lost). ConnectionState says where it is.
+func (t *process) Connect(name string, o ConnectOptions) (*Stream, error) {
 	root, tickets, err := t.resolve(o.Archive)
 	if err != nil {
 		return nil, err
@@ -130,7 +133,7 @@ func (t *process) Connect(name string, o ConnectOptions) (*Connection, error) {
 			return nil, err
 		}
 	}
-	a := &Connection{Name: name, capacity: ringRows, columns: o.Columns,
+	a := &feed{Name: name, capacity: ringRows, columns: o.Columns,
 		parquetOpt: parquetOpt, files: files, ownArchive: o.OwnArchive,
 		copyTickets: copyTickets, written: -1,
 		closed: make(chan struct{}), log: t.log,
@@ -155,7 +158,7 @@ func (t *process) Connect(name string, o ConnectOptions) (*Connection, error) {
 	t.mu.Unlock()
 	a.done.Add(1)
 	go a.lifecycle(t)
-	return a, nil
+	return &Stream{Name: name, proc: t, feed: a}, nil
 }
 
 // sameArchive reports whether two archive names are one place.
@@ -173,18 +176,18 @@ func sameArchive(a, b string) bool {
 	return a != "" && b != "" && clean(a) == clean(b)
 }
 
-func (a *Connection) State() string { return a.state.Load().(string) }
+func (a *feed) stateText() string { return a.state.Load().(string) }
 
-// Reason says why the reader is not streaming, in words; "" while it is.
-func (a *Connection) Reason() string {
-	if a.State() == "streaming" {
+// reasonText says why the feed is not streaming, in words; "" while it is.
+func (a *feed) reasonText() string {
+	if a.stateText() == "streaming" {
 		return ""
 	}
 	return a.reason.Load().(string)
 }
 
 // took notes what the core said, and logs its lines.
-func (a *Connection) took(st readerStep) readerStep {
+func (a *feed) took(st readerStep) readerStep {
 	if st.action != doLocal {
 		// a local stream's state shows once its ring is in place
 		// (run): "streaming" with no ring would be a state to trip on
@@ -201,7 +204,7 @@ func (a *Connection) took(st readerStep) readerStep {
 // for a reader that needs its own ring: one with a column subset or
 // one that writes files), and whether this process has a stream in the
 // name's folder.
-func (a *Connection) lookLocal(t *process) (*Stream, bool) {
+func (a *feed) lookLocal(t *process) (*Stream, bool) {
 	if a.direct != nil {
 		return nil, false
 	}
@@ -224,7 +227,7 @@ func (a *Connection) lookLocal(t *process) (*Stream, bool) {
 
 // poll looks for the stream, in this process and then in the archive,
 // and takes the core's step for what was found.
-func (a *Connection) poll(t *process) readerStep {
+func (a *feed) poll(t *process) readerStep {
 	local, localFolder := a.lookLocal(t)
 	if local != nil {
 		a.local = local
@@ -269,23 +272,23 @@ func (a *Connection) poll(t *process) readerStep {
 
 // waitRing waits until the reader has its memory (the schema is known,
 // at the first connection) or timeout.
-func (a *Connection) waitRing(timeout time.Duration) (*ring.Ring, error) {
+func (a *feed) waitRing(timeout time.Duration) (*ring.Ring, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		if r := a.current(); r != nil {
 			return r, nil
 		}
 		if time.Now().After(deadline) {
-			reason := a.Reason()
+			reason := a.reasonText()
 			if reason != "" {
 				reason = ": " + reason
 			}
-			return nil, fmt.Errorf("reader of %s: no connection within %s "+
-				"(state %s)%s", a.Name, timeout, a.State(), reason)
+			return nil, fmt.Errorf("connected stream %s: no connection within %s "+
+				"(state %s)%s", a.Name, timeout, a.stateText(), reason)
 		}
 		select {
 		case <-a.closed:
-			return nil, fmt.Errorf("reader of %s: it is closed", a.Name)
+			return nil, fmt.Errorf("connected stream %s: it is closed", a.Name)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -294,7 +297,7 @@ func (a *Connection) waitRing(timeout time.Duration) (*ring.Ring, error) {
 // beginFile starts a file of this reader's rows, the mark at row number
 // mark (negative: after the newest row received). The first file makes
 // what writes them and takes the folder's writer lock. Caller holds mu.
-func (a *Connection) beginFile(mark int64) error {
+func (a *feed) beginFile(mark int64) error {
 	if a.pw == nil {
 		var opts ParquetOptions
 		if a.parquetOpt != nil {
@@ -325,7 +328,7 @@ func (a *Connection) beginFile(mark int64) error {
 
 // wroteFiles notes the outcome of a write of this reader's files.
 // Caller holds mu.
-func (a *Connection) wroteFiles(err error) {
+func (a *feed) wroteFiles(err error) {
 	if a.pw != nil && a.pw.writtenRow > a.written {
 		a.written = a.pw.writtenRow
 	}
@@ -342,21 +345,21 @@ func (a *Connection) wroteFiles(err error) {
 	}
 }
 
-func (a *Connection) needsArchive(call string) error {
+func (a *feed) needsArchive(call string) error {
 	if a.files == nil {
-		return fmt.Errorf("reader of %s: %s: this reader has no archive for "+
-			"files: ConnectOptions.OwnArchive names it", a.Name, call)
+		return fmt.Errorf("connected stream %s: %s: this stream has no archive "+
+			"for files: ConnectOptions.OwnArchive names it", a.Name, call)
 	}
 	return nil
 }
 
-// StartParquet starts a new file of the rows this reader receives, as
-// Stream.StartParquet does for the rows a stream writes: a mark in the
-// rows, label in the file's name, o for the files from this one on (nil:
-// the options the reader has, or the defaults). The files go to
+// startParquet is Stream.StartParquet for a connected stream: a new
+// file of the rows the feed receives, a mark in the rows, label in the
+// file's name, o for the files from this one on (nil: the options the
+// feed has, or the defaults). The files go to
 // <OwnArchive>/streams/<name>/. Before the first connection it is
 // noted, and the files begin with the first row received.
-func (a *Connection) StartParquet(label string, o *ParquetOptions) error {
+func (a *feed) startParquet(label string, o *ParquetOptions) error {
 	if err := a.needsArchive("StartParquet"); err != nil {
 		return err
 	}
@@ -391,9 +394,9 @@ func (a *Connection) StartParquet(label string, o *ParquetOptions) error {
 	return err
 }
 
-// StopParquet ends the open file, with every row received up to now in
-// it. The reader keeps its options for the next StartParquet.
-func (a *Connection) StopParquet() error {
+// stopParquet ends the open file, with every row received up to now in
+// it. The feed keeps its options for the next StartParquet.
+func (a *feed) stopParquet() error {
 	if err := a.needsArchive("StopParquet"); err != nil {
 		return err
 	}
@@ -408,15 +411,9 @@ func (a *Connection) StopParquet() error {
 	return err
 }
 
-// Cut ends the current file at the last row received; the next row
-// begins a new file with the same label.
-func (a *Connection) Cut() error { return a.cut(false, "") }
-
-// CutLabel is Cut, and the next file carries label in its name ("" for
-// no label).
-func (a *Connection) CutLabel(label string) error { return a.cut(true, label) }
-
-func (a *Connection) cut(setLabel bool, label string) error {
+// cut ends the current file at the last row received; the next row
+// begins a new file, with label in its name when setLabel.
+func (a *feed) cut(setLabel bool, label string) error {
 	if err := a.needsArchive("Cut"); err != nil {
 		return err
 	}
@@ -436,10 +433,10 @@ func (a *Connection) cut(setLabel bool, label string) error {
 	return err
 }
 
-// ArchiveState answers the standing of this reader's own archive: its
+// archiveState answers the standing of the feed's own archive: its
 // writes go straight to it, so a failure means the rows it receives are
-// in no file. Nil for a reader with no archive of its own.
-func (a *Connection) ArchiveState() *ArchiveState {
+// in no file. Nil for a feed with no archive of its own.
+func (a *feed) archiveState() *ArchiveState {
 	if a.ownArchive == "" {
 		return nil
 	}
@@ -452,9 +449,9 @@ func (a *Connection) ArchiveState() *ArchiveState {
 	return st
 }
 
-// InProgressParquetFile answers the name of the Parquet file of this
-// reader's own that is open right now, "" when none is.
-func (a *Connection) InProgressParquetFile() string {
+// inProgressParquetFile answers the name of the Parquet file of the
+// feed's own that is open right now, "" when none is.
+func (a *feed) inProgressParquetFile() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.pw == nil {
@@ -463,10 +460,22 @@ func (a *Connection) InProgressParquetFile() string {
 	return a.pw.fileName
 }
 
-// ArchiveRowNumber answers the number of the newest row that is in this
-// reader's own archive, in a written piece of a file or in a
-// checkpoint, and -1 when no row is there yet.
-func (a *Connection) ArchiveRowNumber() int64 {
+// parquetOptions answers the options of the feed's own files, nil when
+// it has none.
+func (a *feed) parquetOptions() *ParquetOptions {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.parquetOpt == nil {
+		return nil
+	}
+	o := *a.parquetOpt
+	return &o
+}
+
+// writtenRow answers the number of the newest row that is in the
+// feed's own archive, in a written piece of a file or in a checkpoint,
+// and -1 when no row is there yet, or it has no archive.
+func (a *feed) writtenRow() int64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.written
@@ -476,7 +485,7 @@ func (a *Connection) ArchiveRowNumber() int64 {
 // local stream it belonged to closed). A ring this reader made closes,
 // so a holder fails loudly and does not read a run that is over; a
 // recording of that run is finished first.
-func (a *Connection) dropRing(own bool) {
+func (a *feed) dropRing(own bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.pw != nil && a.pw.writtenRow > a.written {
@@ -496,7 +505,7 @@ func (a *Connection) dropRing(own bool) {
 	a.ring, a.pw, a.ownRing = nil, nil, false
 }
 
-func (a *Connection) lifecycle(t *process) {
+func (a *feed) lifecycle(t *process) {
 	defer a.done.Done()
 	defer a.rules.close()
 	wait := func(d time.Duration) bool { // false = closed
@@ -560,17 +569,17 @@ func (a *Connection) lifecycle(t *process) {
 	}
 }
 
-// ArchiveLocation is the stream's folder in the archive this reader looks
+// archiveLocation is the stream's folder in the archive the feed looks
 // in, <archive>/streams/<name>: where the stream's files are. "" for a
-// reader with no archive (a direct ticket).
-func (a *Connection) ArchiveLocation() string {
+// feed with no archive (a direct ticket).
+func (a *feed) archiveLocation() string {
 	if a.root == "" {
 		return ""
 	}
 	return strings.TrimSuffix(a.root, "/") + "/streams/" + a.Name
 }
 
-func (a *Connection) receive(tk *Ticket) error {
+func (a *feed) receive(tk *Ticket) error {
 	addr := fmt.Sprintf("%s:%d", tk.Host, tk.Port)
 	client, err := flight.NewClientWithMiddleware(addr, nil, nil,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -712,8 +721,9 @@ func (a *Connection) receive(tk *Ticket) error {
 	return nil
 }
 
-// Close stops the feeder, finalizes any recording, frees the ring.
-func (a *Connection) Close() error {
+// close stops the feed, finishes its open file, and frees a ring of
+// its own. A ring read in place is the writer's, and stays.
+func (a *feed) close() error {
 	select {
 	case <-a.closed:
 		return nil

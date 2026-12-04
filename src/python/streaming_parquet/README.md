@@ -250,7 +250,7 @@ view without row ids has the stream's columns alone. A filter on
 the stream opens only the files that can hold it, as without row ids.
 
 **How long a view lives.** Until `view.close()`, or the end of the
-process. Closing the stream or the reader it was made from does not
+process. Closing the stream it was made from does not
 close it: the view goes on answering from what is there (the archive's
 files; for `duckdb_live`, the rows the ring held), and with no live
 writer it looks at the archive every 15 seconds. The rules of the view
@@ -290,10 +290,10 @@ the chunk in hand, so a query holds nothing of the ring between chunks
 however long it runs, and the writer never waits. Without a live writer
 (no ticket, or a stale one) the views read the archive's current catalog.
 
-The archive is `<archive>/streams/<name>` under the archive the reader
-connected through; a direct-ticket connect passes `archive=`. A Stream
-reads through the same face as a Connection, so the writer has its own
-views with the same calls, following its ticket in memory.
+The archive is `<archive>/streams/<name>` under the archive the stream
+is in; a stream connected by a ticket given directly passes `archive=`.
+The views are calls of the one class, `Stream`, so a stream this program
+writes has them too, following its ticket in memory.
 
 ## Layout (the archive)
 
@@ -499,11 +499,19 @@ connect, 15 s read, 2 attempts).
 
 ## API
 
+One class, `Stream`. A program writes a stream (`create_stream`) or
+reads it (`connect`), and both calls return a `Stream` with the same
+read calls. A stream gets its rows from one source: this program's
+writes, or its writer. The write calls are an error on a connected
+stream. In the program that writes a stream, `connect` shares the
+writer's ring: no copy, and closing the connected stream does not close
+the writer's.
+
 The writer is only for very fast, low-latency operations. It fills rows
 with `get_mutable_row`, `from_wire` or `append`. `commit` triggers worker
 threads inside the library to forward the data, write the files, and do
 everything slow; `cut` triggers them too. A reader, in any thread, calls
-one of the reader verbs, and it all just works.
+one of the read calls, and it all just works.
 
 ```
 log_to_file(path)              # the library's log lines to a file as well
@@ -524,29 +532,41 @@ create_stream(name, schema, archive=ARCHIVE, local_dir=None, memory=MemoryOption
 create_playback_stream(name, parquet_path, timestamp_column, latency_s, memory)
 connect(name | ticket, archive=ARCHIVE, memory=MemoryOptions(...), columns,
         own_archive=..., parquet=ParquetOptions(...))
-    # own_archive: an archive of the reader's own; the rows it receives
-    #         are written to <own_archive>/streams/<name>/ as a
-    #         stream's are, with the writer's run and row numbers. No
+    # returns a Stream, as create_stream does: the same read calls; its
+    #         write calls are an error
+    # own_archive: an archive of the connected stream's own; the rows it
+    #         receives are written to <own_archive>/streams/<name>/ as a
+    #         written stream's are, with the writer's run and row numbers. No
     #         ticket, no catalog, no local dir. Not the archive the stream is in.
     # parquet: files from the first row received; None = none until
-    #         a.start_parquet(label, options)
-    # the reader then has start_parquet, stop_parquet, cut,
-    #         archive_state and get_archive_row_number, as a stream has
+    #         s.start_parquet(label, options)
+    # start_parquet, stop_parquet and cut then work on those files, and
+    #         archive_state and get_archive_row_number report them;
+    #         with no own_archive the three calls are an error
 list_streams(archive=ARCHIVE)
 cut(label) / start_parquet(label, options) / stop_parquet()   # the local streams
 streams ; close()
 
-Stream (writing): get_mutable_row(block_s) commit()
+Stream, writing (an error on a connected stream):
+                  get_mutable_row(block_s) commit()
                   append(batch | table | dict)
                   wire_map(entries) from_wire(wmap, frame)
+                  publish() unpublish()
+
+Stream, the files and the places (None or -1 for a place the stream
+does not have):
                   cut(label) start_parquet(label, options) stop_parquet()
-                  parquet_options  publish() unpublish() published
+                  parquet_options  published
                   local_dir_state() archive_state() memory_state()
                   get_newest_row_number() get_local_dir_row_number()
                   get_archive_row_number() get_in_progress_parquet_file()
+                  archive_location
+                  connection_state() -> ConnectionState | None
+                      the link to the writer; None on a stream this
+                      program writes
                   close()
 
-reading (a stream we write and one we connect to, alike):
+Stream, reading (every stream):
                   newest_row() -> Row | None
                   cursor(since=None, columns=None) -> Cursor
                       for row in cursor ; cursor.arrow_table() ; cursor.lost
@@ -556,11 +576,12 @@ reading (a stream we write and one we connect to, alike):
                       the archive views follow the ticket; con opened with
                       allow_unsigned_extensions (the parquet_checkpoint extension)
                   memory_state() -> MemoryState
-                  .name .schema .state .reason is_connected() close()
+                  .name .schema
 
 results: LocalDirState(failing, error, location)
          ArchiveState(failing, error, location, not_archived, catalog_error)
          MemoryState(rows, rows_only_in_memory, capacity, lost_rows)
+         ConnectionState(state, reason)
          View(name, close())
 errors:  StaleReadError, PinStalledError
 ```
@@ -585,15 +606,19 @@ s.cut(label="O0019")                 # end the file; the next carries the label 
                                      # is named by its first row's commit time
 s.start_parquet("O0019"); s.stop_parquet()   # parquet on and off, stream live
 
-a = sp.connect(name, archive=...)      # local: the publisher's ring, zero
-                                     # copies. Remote: a ring fed by Flight.
-a.newest_row().tv                    # one row, attribute per column
-for row in a.cursor(): ...           # the rows this reader has not seen
-t = a.arrow_table(rows=1000)         # the newest 1000 rows, zero copy;
+r = sp.connect(name, archive=...)    # a Stream too. In the writer's program:
+                                     # the writer's ring, zero copies.
+                                     # Elsewhere: a ring fed by Flight.
+r.newest_row().tv                    # one row, attribute per column
+for row in r.cursor(): ...           # the rows this reader has not seen
+t = r.arrow_table(rows=1000)         # the newest 1000 rows, zero copy;
                                      # the table pins its rows until dropped
-t = a.arrow_table(since=('tv', t0))  # from a time onward
-view = a.duckdb_all(con)             # register once with DuckDB;
+t = r.arrow_table(since=('tv', t0))  # from a time onward
+view = r.duckdb_all(con)             # register once with DuckDB;
 con.sql(f"select ... from {view.name}")   # every query sees current data
+r.connection_state()                 # .state "streaming", or why not, and
+                                     # .reason in words; None on s
+r.commit()                           # ValueError: this program does not write it
 ```
 
 `arrow_table()` with no selector is the rows not yet on disk. The
@@ -616,8 +641,8 @@ serves it, so they read it. An internal stream (`publish=False`) has
 neither: only code in its own process reads it, with `connect(name)` or
 the `Stream` object. It can still write parquet, and its own views read
 those files. `publish()` and `unpublish()` change a running stream; a
-reader connected at an `unpublish()` sees what it sees when a writer
-closes. In `connect(name)` a stream this process writes is found first,
+stream connected from another process at an `unpublish()` sees what it
+sees when a writer closes. In `connect(name)` a stream this process writes is found first,
 so a local name wins over the same name in the archive.
 
 **Where a reader looks, and when it waits.** `connect(name)` returns at
@@ -632,11 +657,11 @@ does not exist is a wrong path, and `connect` raises `ValueError` at
 once; the error names the folder. A folder is made the first time a
 writer of a stream under it runs, so in a new archive the writer starts
 before its readers. A reader that waits says so: one log line when the wait starts,
-one warning when it has waited 30 seconds, and `reason` gives the
-reason at any time. When the writer starts again (a new run in the
+one warning when it has waited 30 seconds, and
+`connection_state().reason` gives the reason at any time. When the writer starts again (a new run in the
 ticket) the reader starts on a fresh ring, since row numbers start
 again at 0. Go has the same rules: `Connect` returns the error, and
-`Reason()` is `reason`. These rules are in the stream core
+`ConnectionState().Reason` is the reason. These rules are in the stream core
 (`src/core/sp.h`, THE READER), once, for both languages.
 
 **One writer per stream.** A stream takes its writer lock the first time
@@ -737,17 +762,20 @@ s.Commit()                      // readers see the rows at once; the
 // StreamOptions{Internal: true} makes a stream no other process finds
 // or reads; s.Publish() and s.Unpublish() change it later.
 
-a, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
+// Connect answers a *Stream too: the same read calls, and its write
+// calls return an error.
+r, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
         Archive: "/data/streams",
         Parquet: &streaming.ParquetOptions{},
-        OwnArchive: "/data/copies"})   // a reader's files: an archive of its own
-a.WaitConnected(5 * time.Second)      // the columns are known from here
-newest, ok := a.NewestRow()           // newest.F64(column)
-cursor := a.Cursor()                  // cursor.Next(): the rows not yet seen
-table, _ := a.ArrowTable()            // every row in memory, no copy; Release it
-a.StartParquet("cal-run", nil)        // a reader with a OwnArchive writes files too
+        OwnArchive: "/data/copies"})   // its own files: an archive of its own
+r.WaitConnected(5 * time.Second)      // the columns are known from here
+newest, ok := r.NewestRow()           // newest.F64(column)
+cursor := r.Cursor()                  // cursor.Next(): the rows not yet seen
+table, _ := r.ArrowTable()            // every row in memory, no copy; Release it
+r.StartParquet("cal-run", nil)        // a connected stream with an OwnArchive writes files too
+st := r.ConnectionState()             // st.State, st.Reason; nil on s
 
-streaming.Close()                     // every stream and reader of the process
+streaming.Close()                     // every stream of the process
 ```
 
 `streaming.SetLogger(logger)` and `streaming.SetFlightAddress(":8815")`

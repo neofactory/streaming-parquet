@@ -13,15 +13,21 @@
 //	row.SetF64(x, 1.0)
 //	s.Commit()
 //
-//	a, _ := streaming.Connect("probe/voltages",
+//	r, _ := streaming.Connect("probe/voltages",
 //	        streaming.ConnectOptions{Archive: "/data/streams"})
-//	newest, ok := a.NewestRow()
+//	newest, ok := r.NewestRow()
+//
+// Both calls answer a Stream, with the same read calls. A stream gets
+// its rows from one source: this program's writes (CreateStream), or
+// its writer (Connect); the write calls are an error on a connected
+// stream.
 //
 // A process that creates a stream serves it over Flight on a port the
 // system gives it, and the stream's ticket in the archive names that
-// port. A reader finds the ticket and pulls the rows into memory of its
-// own. Which side a process is on is decided for each stream, not for
-// the process.
+// port. A connected stream finds the ticket and pulls the rows into
+// memory of its own; in the process that writes the stream it reads
+// the writer's memory in place. Which side a process is on is decided
+// for each stream, not for the process.
 package streaming
 
 import (
@@ -39,7 +45,8 @@ import (
 )
 
 // process holds what the streams of one process share: the Flight
-// face, the logger, and the streams and readers it has. A program has
+// face, the logger, and the streams it writes and the feeds of its
+// connected streams. A program has
 // one, made at its first call (theProcess). A test makes more than
 // one, to be two writers in one test process.
 type process struct {
@@ -49,7 +56,7 @@ type process struct {
 
 	mu       sync.Mutex
 	streams  map[string]*Stream
-	readers  map[*Connection]struct{}
+	readers  map[*feed]struct{}
 	archives map[string]ticketArchive // the ticket archive of each archive used
 	sinks    map[string]pqc.Sink      // where the files of each archive used go
 }
@@ -67,7 +74,7 @@ func newProcess(cfg processConfig) (*process, error) {
 		return nil, err
 	}
 	t := &process{flight: f, log: cfg.Logger, archive: cfg.Archive,
-		streams: map[string]*Stream{}, readers: map[*Connection]struct{}{},
+		streams: map[string]*Stream{}, readers: map[*feed]struct{}{},
 		archives: map[string]ticketArchive{}, sinks: map[string]pqc.Sink{}}
 	if t.log == nil {
 		t.log = slog.New(slog.NewTextHandler(os.Stderr,
@@ -194,14 +201,14 @@ func (t *process) Close() error {
 	for _, s := range t.streams {
 		streams = append(streams, s)
 	}
-	readers := make([]*Connection, 0, len(t.readers))
+	readers := make([]*feed, 0, len(t.readers))
 	for a := range t.readers {
 		readers = append(readers, a)
 	}
 	t.mu.Unlock()
 	var first error
 	for _, a := range readers {
-		if err := a.Close(); err != nil && first == nil {
+		if err := a.close(); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -280,12 +287,14 @@ func CreateStream(name string, schema *arrow.Schema, o StreamOptions) (*Stream, 
 	return t.CreateStream(name, schema, o)
 }
 
-// Connect opens a reader of a stream: one this process writes, read in
-// place, or one another process writes, found by its ticket in the
-// archive and pulled over Flight. A reader that starts before its writer
-// waits for it; a name whose folder does not exist in the archive is an
-// error at once.
-func Connect(name string, o ConnectOptions) (*Connection, error) {
+// Connect answers a stream to read: a Stream, as CreateStream answers,
+// with the same read calls; its write calls are an error. A stream this
+// process writes is read in place, in the writer's memory. A stream
+// another process writes is found by its ticket in the archive and
+// pulled over Flight. A stream connected before its writer starts waits
+// for it (ConnectionState says so); a name whose folder does not exist
+// in the archive is an error at once.
+func Connect(name string, o ConnectOptions) (*Stream, error) {
 	t, err := ours()
 	if err != nil {
 		return nil, err

@@ -1,45 +1,30 @@
-"""Connection: the read face of a stream, local or remote.
+"""What a connected stream is made of: the feed, the files of its own,
+and the cursor. connect() (in __init__) makes the Stream.
 
-connect() (in __init__) returns a Connection either way:
+A Stream gets its rows from one source (_stream.Stream). For a
+connected stream that source is one of two:
 
-  LOCAL  -- the named stream is published in this process: the Connection
-            wraps the publisher's own _StreamData. Zero copies, no
-            Flight loopback, no threads. Memory is the publisher's
-            business and must not be passed.
-  REMOTE -- a _Feeder owns a Flight receive thread that fills a local
-            _StreamData ring via append_batch (the C memcpy ingest).
-            One feeder per connection; closing the Connection stops it.
+  the writer's own ring -- the named stream is written in this process:
+            the connected stream reads that stream's _StreamData in
+            place. Zero copies, no Flight loopback, no threads.
+  a feed -- a _Feeder owns a Flight receive thread that fills a
+            _StreamData ring of the connected stream's own via
+            append_batch (the C memcpy ingest). One feeder for each
+            connected stream; closing the stream stops it.
 
 A feeder's rules (where the writer is, when to wait, when to start
 again on a fresh ring, what to log) are the stream core's: src/core/sp.h,
 THE READER. A waiting feeder looks among this process's streams at
 every poll, before the archive, and reads one it finds in place.
 
-The read surface is identical in both cases because both cases ARE a
-ring, and a Stream reads through the same face. Consumers poll;
-nothing calls them back (house polling idiom).
-
-    a.newest_row()                       one row, or None while empty
-    for row in a.cursor(): ...           the rows this reader has not seen
-    a.cursor().arrow_table()             the same rows as one table
-    a.arrow_table(columns, rows, since)  memory as one Arrow table
-    a.duckdb_live(con)                   memory as a DuckDB view, current
-    a.duckdb_archive(con)                the files as a DuckDB view
-    a.duckdb_all(con)                    memory plus the files, exact
-    a.memory_state()                     rows held, rows not on disk
-    a.name, a.schema, a.state, a.reason, a.close()
-    a.start_parquet(label, options), a.stop_parquet(), a.cut(label)
-    a.archive_state(), a.get_archive_row_number()
-                                    # a reader with a own_archive
-
-Feeder states (connection.state):
-    "archive-unreachable" -- the archive can't be read (remote)
-    "no-ticket"    -- archive readable, no ticket there (remote)
-    "waiting"      -- have a stale ticket, publisher appears dead (remote)
-    "connecting"   -- attempting Flight connection (remote)
-    "streaming"    -- data flowing (always, for local)
-    "reconnecting" -- lost connection, retrying with backoff (remote)
-    "closed"       -- shut down (or local publisher closed)
+The states of a feed (ConnectionState.state):
+    "archive-unreachable" -- the archive can't be read
+    "no-ticket"    -- archive readable, no ticket there
+    "waiting"      -- have a stale ticket, the writer appears dead
+    "connecting"   -- attempting the Flight connection
+    "streaming"    -- rows flow (always, for a ring read in place)
+    "reconnecting" -- lost the connection, retrying with backoff
+    "closed"       -- closed (or the stream read in place closed)
 """
 
 import os
@@ -53,7 +38,7 @@ import pyarrow.flight as flight
 from arrow_ring import StaleReadError
 
 from ._diag import _diag
-from ._options import ArchiveState, MemoryState, ParquetOptions, View
+from ._options import ParquetOptions
 from ._files import Files, KEEP_LABEL, WriteState, _ring_sizes
 from ._stream_data import _StreamData
 from . import _tickets
@@ -74,7 +59,7 @@ def _empty_table(schema, columns=None):
 
 
 class Cursor:
-    """A reader's position in a stream's memory: iterating it yields the
+    """One reader's position in a stream's memory: iterating it yields the
     rows committed since the last pass, as rows; arrow_table() gives
     them as one table. Starts at the newest row, or at the first row at
     or after `since=(column, value)`. Rows recycled before this reader
@@ -82,11 +67,11 @@ class Cursor:
     the stream's row numbering starts over; the cursor follows today's
     rule and the reader's ring is replaced underneath it."""
 
-    def __init__(self, connection, since=None, columns=None):
-        self._a = connection
+    def __init__(self, stream, since=None, columns=None):
+        self._a = stream
         self._columns = list(columns) if columns else None
         self.lost = 0
-        d = connection._resolve()
+        d = stream._resolve()
         self._data = d
         self._next = 0
         if d is not None:
@@ -146,324 +131,6 @@ class Cursor:
         t = rs.detach()
         self._next = rs.hi
         return t.select(cols) if cols else t
-
-
-class Connection:
-    """Read face over a _StreamData. See module docstring."""
-
-    def __init__(self, data=None, feeder=None, on_close=None,
-                 archive_location=None, only_in_memory=None, lost_rows=None,
-                 source=None, run=None):
-        self._data = data          # _StreamData (local) or None until the
-        self._feeder = feeder      #   remote feeder discovers the schema
-        self._source = source      # _views.TicketSource, or None (no archive)
-        # callable -> the run the memory's rows belong to
-        self._run_fn = run or ((lambda: feeder._run) if feeder is not None
-                               else (lambda: None))
-        self._on_close = on_close
-        self._closed = False
-        self._archive_location_fn = archive_location   # callable -> the stream's folder in the archive
-        self._only_in_memory_fn = only_in_memory       # callable -> rows in no Parquet file yet
-        self._lost_rows_fn = lost_rows                 # callable -> rows lost before a write
-
-    # ---- identity / state ----------------------------------------------
-
-    @property
-    def name(self):
-        d = self._resolve()
-        return d.name if d is not None else (
-            self._feeder.name if self._feeder else None)
-
-    @property
-    def schema(self):
-        d = self._resolve()
-        return d.schema if d is not None else None
-
-    @property
-    def state(self):
-        if self._closed:
-            return "closed"
-        if self._feeder is not None:
-            return self._feeder.state
-        if self._data is None or self._data.closed:
-            return "closed"
-        return "streaming"
-
-    def is_connected(self):
-        return self.state == "streaming"
-
-    def _resolve(self):
-        """Remote connections get their _StreamData from the feeder --
-        re-checked every call, because a new run (publisher respawn)
-        swaps in a fresh ring."""
-        if self._feeder is not None:
-            d = self._feeder.data
-            if d is not None:
-                self._data = d
-        return self._data
-
-    def _require(self):
-        d = self._resolve()
-        if d is None:
-            raise StaleReadError(
-                f"connect({self.name!r}): not yet connected (state="
-                f"{self.state})")
-        return d
-
-    # ---- the read surface (identical local/remote) ------------------------
-
-    def newest_row(self):
-        """The newest visible row, or None while the stream is empty or
-        not yet connected."""
-        d = self._resolve()
-        if d is None:
-            return None
-        seq = d.newest_visible_seq()
-        if seq < 0:
-            return None
-        try:
-            return d.read_row(seq)
-        except StaleReadError:
-            return None
-
-    def cursor(self, since=None, columns=None):
-        """The rows this reader has not seen: iterate for rows, or
-        .arrow_table() for all of them as one table. since=(column,
-        value) starts at the first row at or after that value."""
-        return Cursor(self, since=since, columns=columns)
-
-    def arrow_table(self, columns=None, rows=None, since=None):
-        """Memory as one Arrow table, zero copy: the table pins the
-        rows it holds, and no others, until it is dropped (drop it or
-        copy it; a numpy view of a column keeps it).
-
-        No selector: the rows not yet on disk. On a reader with no
-        archive of its own, everything it holds.
-        rows=N: the newest N rows, fewer if memory holds fewer.
-        since=(column, value): from the first row at or after `value`.
-        columns: a subset of the columns."""
-        d = self._resolve()
-        cols = list(columns) if columns else None
-        if d is None:
-            return _empty_table(None)
-        # The selector names the seq range first; the pin covers that
-        # range and nothing else.
-        hi = d.newest_visible_seq() + 1
-        lo = d.oldest_seq
-        if since is not None:
-            column, value = since
-            seq = d.seq_at_or_after(column, value)
-            lo = max(lo, seq) if seq >= 0 else hi
-        elif rows is not None:
-            lo = max(lo, hi - int(rows))
-        elif self._only_in_memory_fn is not None:
-            lo = max(lo, hi - int(self._only_in_memory_fn()))
-        if hi <= lo:
-            return _empty_table(d.schema, cols)
-        rs = d.pin(lo, hi)
-        if rs.hi <= rs.lo:
-            rs.release()
-            return _empty_table(d.schema, cols)
-        t = rs.detach()
-        return t.select(cols) if cols else t
-
-    def memory_state(self):
-        d = self._resolve()
-        if d is None:
-            return MemoryState(rows=0, rows_only_in_memory=0, capacity=0)
-        newest = d.newest_visible_seq()
-        held = 0 if newest < 0 else newest - d.oldest_seq + 1
-        only = int(self._only_in_memory_fn()) if self._only_in_memory_fn else 0
-        lost = int(self._lost_rows_fn()) if self._lost_rows_fn else 0
-        return MemoryState(rows=held, rows_only_in_memory=min(only, held),
-                           capacity=d.ring.capacity, lost_rows=lost)
-
-    # ---- DuckDB views ------------------------------------------------------
-
-    def duckdb_live(self, con, name=None, row_ids=False):
-        """Memory as a DuckDB view that stays current: register once,
-        every query sees the current rows. A scan reads memory a chunk
-        at a time and pins only the chunk in hand, so a query holds
-        nothing of the ring between chunks, however long it runs.
-        row_ids: also the columns sp_run_start_time and
-        sp_run_row_number (src/core/sp.h: ROW IDS)."""
-        from arrow_ring import DynamicRelation
-        d = self._require()
-        vname = name or f"sp_live_{_safe(d.name)}"
-        if row_ids:
-            from . import _core
-            from ._views import _MemoryProxy, refuse_row_id_columns
-            refuse_row_id_columns(d.name, d.schema)
-            mem = f"__sp_live_{_safe(vname)}"
-            con.register(mem, _MemoryProxy(
-                lambda lo: self._require().iter_chunks(lo), d.schema,
-                run=self._run_fn))
-            con.execute(_core.view_live_sql(vname, mem))
-            return View(con, vname, unregister=lambda: con.unregister(mem))
-        con.register(vname, DynamicRelation(d))
-        return View(con, vname, unregister=lambda: con.unregister(vname))
-
-    @property
-    def reason(self):
-        """Why this reader is not streaming, in words; None while it is
-        (and always for a local stream). A dashboard shows it; a
-        daemon's check folds it into its own."""
-        if self._feeder is None or self.state == "streaming":
-            return None
-        return self._feeder.reason or f"not streaming: {self.state}"
-
-    def _view_source(self, archive):
-        """The TicketSource for this reader's archive views: its own
-        (the archive it connected through, or the writer's), or one over
-        `archive` (a direct-ticket connect names it)."""
-        from ._views import TicketSource
-        if archive is None:
-            if self._source is None:
-                raise ValueError(
-                    f"{self.name!r}: the archive views read the archive, and "
-                    f"this reader has none: connect(name, archive=...), or "
-                    f"pass archive=")
-            return self._source
-        feeder = self._feeder
-
-        def memory_chunks(lo):
-            return self._require().iter_chunks(lo)
-        return TicketSource(
-            self.name, archive, revisions=feeder,
-            run=(lambda: feeder._run) if feeder is not None else None,
-            memory=memory_chunks, window=lambda: self._require().window())
-
-    def duckdb_archive(self, con, name=None, archive=None, row_ids=False):
-        """The stream's files as one DuckDB view: the finished files of
-        the catalog the ticket names and the unfinished files it lists,
-        kept current from the ticket (_views). The connection must be
-        opened with allow_unsigned_extensions. Needs no live connection:
-        the files know the columns. row_ids: as duckdb_live."""
-        from ._views import ArchiveView
-        src = self._view_source(archive)
-        return ArchiveView(con, src, name or f"sp_archive_{_safe(self.name)}",
-                         self._resolve().schema if self._resolve() else None,
-                         with_memory=False, row_ids=row_ids)
-
-    def duckdb_all(self, con, name=None, archive=None, row_ids=False):
-        """Memory plus the files, one DuckDB view, exact at the seam:
-        the files the ticket names up to the seam, memory after it. To
-        the extent that rows are in memory the view uses them: the seam
-        is the oldest row boundary the archive has above the ring's
-        oldest quarter (_views). Without the live connection the memory
-        piece is left out and `reason` says why; the files still
-        answer. row_ids: as duckdb_live."""
-        from ._views import ArchiveView
-        src = self._view_source(archive)
-        return ArchiveView(con, src, name or f"sp_{_safe(self.name)}",
-                         self._resolve().schema if self._resolve() else None,
-                         with_memory=True, row_ids=row_ids)
-
-    @property
-    def archive_location(self):
-        """Where the stream's files live: <archive>/streams/<name> under
-        the archive this reader connected through, or the local
-        publisher's own archive directory. None when unknown (a direct
-        ticket, or a local stream with no archive)."""
-        if self._archive_location_fn is not None:
-            return self._archive_location_fn()
-        if self._feeder is not None:
-            return self._feeder.archive_location
-        return None
-
-    # ---- private: the sequence axis (the library's row address) ----------
-
-    @property
-    def _oldest_seq(self):
-        d = self._resolve()
-        return d.oldest_seq if d is not None else 0
-
-    @property
-    def _newest_seq(self):
-        d = self._resolve()
-        return d.newest_visible_seq() if d is not None else -1
-
-    def _read_row(self, seq):
-        return self._require().read_row(seq)
-
-    def _seq_at_or_after(self, column, value):
-        d = self._resolve()
-        return d.seq_at_or_after(column, value) if d is not None else -1
-
-    @property
-    def _ring(self):
-        return self._require().ring
-
-    # ---- a reader that writes files ---------------------------------------
-
-    def _copy(self, call):
-        """The reader's own files (_Copy), or the reason it has none."""
-        copy = self._feeder.copy if self._feeder is not None else None
-        if copy is None:
-            if self._feeder is None:
-                raise ValueError(
-                    f"{call}: this reader reads a stream of this process "
-                    f"in place, and that stream writes the files; a reader "
-                    f"writes files of its own when it is connected with "
-                    f"own_archive=")
-            raise ValueError(
-                f"{call}: this reader has no archive for files: "
-                f"connect({self.name!r}, ..., own_archive=...) names it")
-        return copy
-
-    def start_parquet(self, label=None, options=None):
-        """Start a new file of the rows this reader receives, as
-        Stream.start_parquet does for the rows a stream writes: a mark
-        in the rows, `label` in the file's name, `options` (a
-        ParquetOptions) for the files from this one on. The files go to
-        <own_archive>/streams/<name>/. Before the first connection it
-        is noted, and the files begin with the first row received."""
-        self._copy("start_parquet").start(label, options)
-
-    def stop_parquet(self):
-        """End the open file, with every row received up to now in it."""
-        self._copy("stop_parquet").stop()
-
-    def cut(self, label=KEEP_LABEL):
-        """End the current file at the last row received; the next row
-        begins a new file. `label`: omitted keeps the current label,
-        None clears it, a string sets it."""
-        self._copy("cut").cut(label)
-
-    def archive_state(self):
-        """The standing of this reader's own archive (ArchiveState): its
-        writes go straight to it, so a failure means the rows it
-        receives are in no file."""
-        w = self._copy("archive_state").write_state()
-        return ArchiveState(failing=w.failing, error=w.error,
-                            location=w.location, not_archived=[],
-                            catalog_error=w.catalog_error)
-
-    def get_archive_row_number(self):
-        """The number of the newest row that is in this reader's own
-        archive, in a written piece of a file or in a checkpoint; -1
-        for none."""
-        return self._copy("get_archive_row_number").written_row_number()
-
-    def get_in_progress_parquet_file(self):
-        """The name of the Parquet file of this reader's own that is
-        open right now, or None when none is."""
-        return self._copy("get_in_progress_parquet_file").write_state().file
-
-    # ---- lifecycle ---------------------------------------------------------
-
-    def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        feeder = self._feeder
-        if feeder is not None:
-            feeder.close()
-        if self._on_close is not None:
-            try:
-                self._on_close(self, feeder)
-            except Exception:
-                pass
 
 
 def _side_data(meta):
