@@ -3512,6 +3512,84 @@ def _():
             s.close()
 
 
+@test("a view gives DuckDB boto3's keys again when boto3 has renewed them, "
+      "at a look that does not rebuild the view")
+def _():
+    import collections
+    import duckdb
+    from parquet_checkpoint import _s3
+    from streaming_parquet import _views
+    Keys = collections.namedtuple("Keys", "access_key secret_key token")
+
+    class Session:                      # boto3's session, with keys this test renews
+        region_name = "us-west-2"
+        keys = Keys("AKIDFIRST", "first-secret", "first-token")
+
+        def get_credentials(self):
+            return self
+
+        def get_frozen_credentials(self):
+            return self.keys
+
+    def secret(con):
+        rows = con.execute("select secret_string from duckdb_secrets() "
+                           "where name = '__sp_s3_some_bucket'").fetchall()
+        return rows[0][0] if rows else None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        s = sp.create_stream("v2test/keys", SCHEMA, archive=tmp,
+                             memory=MemoryOptions(rows=500),
+                             parquet=ParquetOptions(checkpoint_seconds=0.1))
+        fill(s, 10)
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        view = s.duckdb_all(con)
+        session, real = Session(), _s3.session
+        made = []
+        _s3.session = lambda: session
+        try:
+            # an archive in a directory: DuckDB is given no keys
+            assert view._s3_bucket is None and secret(con) is None
+            # as a view of an archive in S3 does it: the same code, a bucket named
+            with view._lock:
+                view._s3_bucket = "some-bucket"
+                give = view._give_duckdb_s3
+                view._give_duckdb_s3 = lambda: (made.append(view._s3_given), give())[1]
+            view.refresh()
+            first = secret(con)
+            assert "key_id=AKIDFIRST" in first and "region=us-west-2" in first, first
+            assert "scope=s3://some-bucket" in first and "first-secret" not in first, first
+            assert view._s3_given not in (None, "") and "first-secret" not in view._s3_given
+            given, rebuilds, looks = view._s3_given, view.rebuilds, len(made)
+            # more looks, the same keys: asked at every look, the secret not made again
+            wait_for(lambda: len(made) >= looks + 2, what="two more looks by the view's loop")
+            assert view._s3_given == given and secret(con) == first
+            # boto3 renews its keys: the next look gives DuckDB the new ones
+            session.keys = Keys("AKIDSECOND", "second-secret", "second-token")
+            wait_for(lambda: "key_id=AKIDSECOND" in (secret(con) or ""),
+                     what="the renewed keys in DuckDB's secret")
+            assert view._s3_given != given
+            assert view.rebuilds == rebuilds, "the view was rebuilt: this test is of a look that is not a rebuild"
+            # and the user's own cursor of that connection reads with them
+            assert "key_id=AKIDSECOND" in con.cursor().execute(
+                "select secret_string from which_secret('s3://some-bucket/x.parquet', 's3') w "
+                "join duckdb_secrets() d on d.name = w.name").fetchone()[0]
+            # keys with no session token (a user's long-lived keys)
+            session.keys = Keys("AKIDTHIRD", "third-secret", None)
+            wait_for(lambda: "key_id=AKIDTHIRD" in (secret(con) or ""),
+                     what="keys with no session token in DuckDB's secret")
+            # no keys at all: the look fails and says so; the view goes on
+            session.get_credentials = lambda: None
+            wait_for(lambda: "boto3 found no AWS credentials" in (view.error or ""),
+                     what="the view's error when boto3 has no keys")
+            del session.get_credentials
+            wait_for(lambda: view.error is None, what="the view following again")
+            assert con.execute(f"select count(*) from {view.name}").fetchone()[0] == 10
+        finally:
+            _s3.session = real
+            view.close()
+            s.close()
+
+
 print("\n--- the stream core, side by side ---")
 
 @test("the ticket in the archive is the core's text, with every member")

@@ -62,6 +62,7 @@ DuckDB aborts the process).
 """
 
 import atexit
+import hashlib
 import os
 import re
 import shutil
@@ -287,6 +288,11 @@ class ArchiveView:
             self._empty_name if schema is not None else None,
             row_ids=row_ids)
         self._seen_revision = None
+        # the bucket DuckDB reads when the archive is in S3 (else None),
+        # and a digest of the keys it was last given (_give_duckdb_s3)
+        self._s3_bucket = (source.folder[len("s3://"):].split("/", 1)[0]
+                           if source.folder.startswith("s3://") else None)
+        self._s3_given = None
         self.seam = None                # the row the text changes at
         self.rebuilds = 0               # times the view's text was replaced
         self.error = None               # the last refresh's failure
@@ -318,6 +324,10 @@ class ArchiveView:
 
     def _refresh(self):
         src = self._source
+        if self._s3_bucket is not None:
+            # at every look, not only when the view's text changes: a view
+            # of a quiet stream is not rebuilt, and its keys still expire
+            self._give_duckdb_s3()
         if src.revisions is not None:
             self._seen_revision = getattr(src.revisions, "ticket_revision", None)
         t = src.ticket()
@@ -335,8 +345,6 @@ class ArchiveView:
         elif plan.catalog == _core.CATALOG_CURRENT:
             catalog = self._catalog(None, exact=False)
         sql = self._rules.sql(catalog)  # nothing to read: ValueError
-        if src.folder.startswith("s3://"):
-            self._give_duckdb_s3(src.folder)
         self._cur.execute(sql)
         self._rules.built()
         self.seam = plan.seam
@@ -390,19 +398,64 @@ class ArchiveView:
                 _diag.warning(f"[{self._source.name}] view {self.name}: "
                               f"detaching an old catalog copy: {e}")
 
-    def _give_duckdb_s3(self, folder):
-        """The S3 secret DuckDB reads the archive with: boto3's current
-        credentials (an assumed role included), scoped to the bucket."""
+    def _give_duckdb_s3(self):
+        """Give DuckDB the keys it reads the archive's bucket with: boto3's
+        current ones, as a DuckDB secret for that bucket. Called at every
+        look at the ticket; the secret is replaced when boto3's keys have
+        changed.
+
+        Why the library does this, and does not leave the credentials to
+        DuckDB. DuckDB can look for AWS credentials itself (its `aws`
+        extension: a default secret, or CREATE SECRET ... PROVIDER
+        credential_chain), and that would be less code here. But it does
+        not find every kind that boto3 finds. Measured 2026-12-04, DuckDB
+        2.0.0 on Linux, with an assume-role profile (`role_arn` and
+        `source_profile` in ~/.aws/config, chosen with AWS_PROFILE):
+
+          - no secret made, `aws` loaded (DuckDB's default): the read was
+            refused, HTTP 403;
+          - CREATE SECRET (TYPE s3, PROVIDER credential_chain), and the same
+            with CHAIN 'process': refused when made, "Secret Validation
+            Failure";
+          - the same with CHAIN 'sts' and ASSUME_ROLE_ARN: refused when
+            made, the same way;
+          - boto3's keys given as below: the same file was read.
+
+        boto3 is AWS's own library, and the library's other S3 calls (the
+        ticket, the catalog) already go through it. With its keys given to
+        DuckDB, a view reads the archive as the same identity as the rest
+        of the library, for every kind of credentials boto3 knows.
+
+        Why at every look. The keys of an assumed role, of SSO or of an
+        instance role are temporary: an hour for an assumed role, unless
+        the role says otherwise. A DuckDB secret is a copy, and nothing in
+        DuckDB renews a copy made this way. boto3 renews its own keys some
+        minutes before they expire, at the call below. So the copy is
+        compared at every look, which is seconds apart (with no live
+        writer, SP_VIEW_POLL_DEFAULT_SECONDS; with one, each write of its
+        ticket), and replaced when it differs. The comparison is in memory:
+        it costs no call to AWS. Before 2026-12 the copy was made only when the view's
+        text was replaced, so a view of a quiet stream failed with
+        ExpiredToken once its keys ran out.
+
+        The secret is temporary (in the memory of this DuckDB, never on
+        disk) and scoped to the one bucket: DuckDB uses the secret with
+        the longest matching scope, so for this bucket it is used before
+        a secret the caller made for all of S3."""
         from parquet_checkpoint import _s3
-        bucket = folder[len("s3://"):].split("/", 1)[0]
+        bucket = self._s3_bucket
         session = _s3.session()
         c = session.get_credentials()
         if c is None:
             raise RuntimeError(f"{self.name}: boto3 found no AWS "
                                f"credentials to read s3://{bucket}")
-        c = c.get_frozen_credentials()
-        token = f", SESSION_TOKEN '{c.token}'" if c.token else ""
+        c = c.get_frozen_credentials()  # boto3 renews temporary keys here
         region = session.region_name or "us-east-1"
+        given = hashlib.sha256("\0".join(
+            (c.access_key, c.secret_key, c.token or "", region)).encode()).hexdigest()
+        if given == self._s3_given:
+            return                      # DuckDB has these keys
+        token = f", SESSION_TOKEN '{c.token}'" if c.token else ""
         try:
             self._cur.execute(
                 f"CREATE OR REPLACE SECRET __sp_s3_{_safe(bucket)} (TYPE s3, "
@@ -415,6 +468,10 @@ class ArchiveView:
                     msg = msg.replace(v, "<redacted>")
             raise RuntimeError(f"{self.name}: DuckDB refused the S3 secret "
                                f"made from boto3's credentials: {msg}") from None
+        if self._s3_given is not None:
+            _diag.info(f"[{self._source.name}] view {self.name}: boto3's keys "
+                       f"changed; DuckDB has the new ones for s3://{bucket}")
+        self._s3_given = given
 
     # ---- staying current ----------------------------------------------------
 
