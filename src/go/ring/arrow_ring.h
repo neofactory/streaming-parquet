@@ -156,12 +156,15 @@ const char *ar_leaf_path(const ArRing *ring, int32_t leaf);
 
 /* ---- write side (single writer thread) --------------------------------- */
 
-/* Allocate the next slot ("the open row"). Allocating seq S recycles
- * seq S - capacity: if a pin holds that seq, the call answers
+/* Allocate the next slot ("the open row"). Allocating seq S uses the
+ * slot of an older row again (seq S - capacity when the row numbers
+ * have no jump): if a pin holds that row, the call answers
  * REPORT_BLOCKED, with the pin and its age named in the report's
  * error, and nothing has changed: the host waits and calls again (the
- * core does not wait). Nullable leaves reset to null; var-width leaves
- * reset to empty. out_seq may be NULL. */
+ * core does not wait). The look for a pin and the step that takes the
+ * older row out of the readable window are one step for a pin in
+ * another thread (ar_pin). Nullable leaves reset to null; var-width
+ * leaves reset to empty. out_seq may be NULL. */
 int ar_row_begin(ArRing *ring, int64_t *out_seq, Report *report);
 
 /* Setters write the open row. Integer setters range-check against the
@@ -195,7 +198,10 @@ int ar_commit(ArRing *ring, int64_t *out_committed_count, Report *report);
  * offset rebase, bitmaps memcpy when the landing slot is 8-aligned and
  * shift-copied when not. Auto-commits. THIS is how a received Flight/
  * IPC stream enters the ring. A row whose slot a pin holds: REPORT_BLOCKED,
- * and no row of the batch is taken. */
+ * and no row of the batch is taken. The rows whose slots the batch
+ * uses leave the readable window (ar_oldest_seq) before the copy
+ * begins, in one step with the look for a pin; the new rows are
+ * readable when the copy is complete. */
 int ar_append_batch(ArRing *ring, struct ArrowArray *batch, Report *report);
 
 /* Append a batch AT an absolute sequence number -- the reader's
@@ -207,7 +213,9 @@ int ar_append_batch(ArRing *ring, struct ArrowArray *batch, Report *report);
  *   first_seq  > next expected  a GAP (reconnect / upstream drop):
  *       jump forward loudly (a warning line in the report) -- counters
  *       advance, the readable floor rises to first_seq, pre-gap rows
- *       become REPORT_STALE.
+ *       become REPORT_STALE. A pin taken before the jump still holds
+ *       the slots of its rows: a batch that needs one of them is
+ *       REPORT_BLOCKED until the pin is dropped.
  *       Requires no open (uncommitted) rows.
  *   first_seq  < next expected  REPORT_INVALID (seq regression)
  * first_seq == -1 means "next expected" (identical to
@@ -286,6 +294,10 @@ int64_t  ar_pool_oversized_count(const ArRing *ring, int32_t leaf);
 /* Pin a record set over the rows the caller names, [lo, hi), and no
  * others. The pin is the guarantee: a set that is held never becomes
  * invalid, and the var-width segments it references are held too. The
+ * pin takes its rows from the readable window and is in force in one
+ * step for the writer's thread: the writer either finds the pin or has
+ * already taken the rows it writes over out of the window, and then
+ * the pin does not include them. The
  * writer meets this pin only when it is a whole ring past the pin's
  * first row (REPORT_BLOCKED names the range): a pin on the oldest
  * row of a full ring makes the writer wait at once. lo below the

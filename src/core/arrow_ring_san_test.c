@@ -2,12 +2,15 @@
  * under AddressSanitizer/UBSan (make san). Exercises, with no Python in
  * the loop: mixed-schema writes (fixed/struct/null/utf8/list), heavy
  * wrap, relations + stream export consumed and released in C,
- * ring-to-ring streaming (export -> ar_append_batch), wire maps, and
- * pin stall/release. Exits non-zero on any failure.
+ * ring-to-ring streaming (export -> ar_append_batch), wire maps,
+ * pin stall/release, and a pin taken in one thread while another thread
+ * writes. Exits non-zero on any failure.
  */
 
 #include "arrow_ring.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +43,101 @@ static struct ArrowSchema mk(const char *format, const char *name,
   return s;
 }
 
+
+/* Rows [lo, lo + n) of src, appended to dst at row number `at`. */
+static int feed(ArRing *src, ArRing *dst, int64_t lo, int64_t n, int64_t at) {
+  ArChunkCursor *cur = NULL;
+  struct ArrowArray batch;
+  int64_t first = -1;
+  int st = ar_chunks_open(src, lo, lo + n, n, &cur, &R);
+  if (st == REPORT_OK) st = ar_chunks_next(cur, &batch, &first, &R);
+  if (st == REPORT_OK) st = ar_append_batch_at(dst, &batch, at, &R);
+  ar_chunks_free(cur);
+  return st;
+}
+
+/* ---- two threads: one writes a ring, the other pins its oldest rows ----
+ * Every row's value is its own row number, so a pinned row whose slot
+ * the writer used again shows another number. */
+
+typedef struct {
+  ArRing *ring;          /* the ring under test */
+  ArRing *src;           /* batches only: where the writer makes them */
+  int batch_rows;        /* 0: one row at a time (ar_row_begin) */
+  atomic_int stop, failed;
+  atomic_llong written;  /* rows of `ring` written so far */
+} Race;
+
+static void *race_writer(void *arg) {
+  Race *w = arg;
+  Report rep;
+  int64_t next = 0;
+  while (!atomic_load(&w->stop)) {
+    int st;
+    if (w->batch_rows == 0) {
+      int64_t seq = -1;
+      st = ar_row_begin(w->ring, &seq, &rep);
+      if (st == REPORT_BLOCKED) continue;       /* a pin: call again */
+      if (st == REPORT_OK) st = ar_set_i64(w->ring, 0, seq, &rep);
+      if (st == REPORT_OK) st = ar_commit(w->ring, NULL, &rep);
+      if (st == REPORT_OK) next = seq + 1;
+    } else {
+      int64_t n = w->batch_rows, src_first = -1, first = -1;
+      st = REPORT_OK;
+      for (int64_t i = 0; i < n && st == REPORT_OK; i++) {
+        int64_t s = -1;
+        st = ar_row_begin(w->src, &s, &rep);
+        if (i == 0) src_first = s;
+        if (st == REPORT_OK) st = ar_set_i64(w->src, 0, next + i, &rep);
+      }
+      if (st == REPORT_OK) st = ar_commit(w->src, NULL, &rep);
+      ArChunkCursor *cur = NULL;
+      struct ArrowArray batch;
+      if (st == REPORT_OK)
+        st = ar_chunks_open(w->src, src_first, src_first + n, n, &cur, &rep);
+      if (st == REPORT_OK) st = ar_chunks_next(cur, &batch, &first, &rep);
+      if (st == REPORT_OK) st = ar_append_batch_at(w->ring, &batch, next, &rep);
+      ar_chunks_free(cur);
+      if (st == REPORT_BLOCKED) continue;       /* a pin: the same rows again */
+      if (st == REPORT_OK) next += n;
+    }
+    if (st != REPORT_OK) {
+      fprintf(stderr, "FAIL race writer: %s\n", rep.error);
+      atomic_store(&w->failed, 1);
+      break;
+    }
+    atomic_store(&w->written, next);
+  }
+  return NULL;
+}
+
+/* Pin the oldest rows of w->ring `pins` times while the writer writes.
+ * The answer: how many pinned rows did not have their own value while
+ * their pin was held. */
+static long long race_reader(Race *w, int64_t capacity, long long pins) {
+  const uint8_t *data =
+      (const uint8_t *)(uintptr_t)ar_leaf_data_address(w->ring, 0);
+  long long wrong = 0;
+  Report rep;
+  while (atomic_load(&w->written) < 4 * capacity && !atomic_load(&w->failed)) {}
+  for (long long i = 0; i < pins && !atomic_load(&w->failed); i++) {
+    ArRecordSet *rs = NULL;
+    int64_t oldest = ar_oldest_seq(w->ring);
+    if (ar_pin(w->ring, oldest, oldest + 4, &rs, &rep) != REPORT_OK) {
+      fprintf(stderr, "FAIL race pin: %s\n", rep.error);
+      return -1;
+    }
+    int64_t lo = ar_recordset_lo(rs), hi = ar_recordset_hi(rs);
+    for (volatile int k = 0; k < 200; k++) {}   /* time for the writer */
+    for (int64_t s = lo; s < hi; s++) {
+      int64_t v;
+      memcpy(&v, data + (s % capacity) * 8, 8);
+      if (v != s) wrong++;
+    }
+    ar_recordset_release(rs);
+  }
+  return wrong;
+}
 
 int main(void) {
   /* schema: tv f64, servo{pos i32, vel i32}, mark i32 nullable,
@@ -274,6 +372,82 @@ int main(void) {
     CHECK(ar_newest_seq(dst) == 103 && ar_oldest_seq(dst) == 100, "gap axis");
     ar_ring_free(src);
     ar_ring_free(dst);
+  }
+
+  /* ---- a pin taken before a jump in the row numbers holds its slots:
+   * after a jump the row that has a slot is not always the row a whole
+   * ring behind the writer ---- */
+  {
+    struct ArrowSchema f0 = mk("l", "v", 0, 0, NULL);
+    struct ArrowSchema *kids2[] = { &f0 };
+    struct ArrowSchema top2 = mk("+s", "", 0, 1, kids2);
+    ArRing *src = NULL, *dst = NULL;
+    OK(ar_ring_new(&top2, 64, NULL, &src, &R), NULL, "jump source");
+    f0 = mk("l", "v", 0, 0, NULL);
+    top2 = mk("+s", "", 0, 1, kids2);
+    OK(ar_ring_new(&top2, 8, NULL, &dst, &R), NULL, "jump target");
+    for (int i = 0; i < 16; i++) {
+      OK(ar_row_begin(src, NULL, &R), src, "jump row");
+      OK(ar_set_i64(src, 0, i, &R), src, "jump set");
+    }
+    OK(ar_commit(src, NULL, &R), src, "jump commit");
+    const int64_t *slots =
+        (const int64_t *)(uintptr_t)ar_leaf_data_address(dst, 0);
+    OK(feed(src, dst, 0, 8, 0), dst, "rows 0..7: the ring is full");
+    ArRecordSet *held = NULL;
+    OK(ar_pin(dst, 2, 4, &held, &R), dst, "pin rows 2 and 3");
+    /* rows 100..103 go in slots 4..7, which the pin does not hold */
+    OK(feed(src, dst, 8, 4, 100), dst, "a jump past the pin's slots");
+    CHECK(ar_newest_seq(dst) == 103 && ar_oldest_seq(dst) == 100, "jump axis");
+    /* rows 104..107 need slots 0..3; rows 2 and 3 are still pinned there */
+    int st = feed(src, dst, 12, 4, 104);
+    CHECK(st == REPORT_BLOCKED &&
+          strstr(R.error, "writer stalled at seq 106") != NULL &&
+          strstr(R.error, "a pin on [2, 4)") != NULL,
+          "a pin from before the jump stalls the writer at its slot");
+    CHECK(ar_newest_seq(dst) == 103, "no row of the refused batch is taken");
+    CHECK(slots[0] == 0 && slots[1] == 1 && slots[2] == 2 && slots[3] == 3,
+          "the pinned rows have their own values");
+    ar_recordset_release(held);
+    OK(feed(src, dst, 12, 4, 104), dst, "the pin is gone: the rows are taken");
+    CHECK(ar_newest_seq(dst) == 107 && slots[2] == 14, "rows after the pin");
+    ar_ring_free(src);
+    ar_ring_free(dst);
+  }
+
+  /* ---- a pin on the oldest rows of a full ring holds them while
+   * another thread writes: one row at a time, then in batches (a pin
+   * and the writer chose at the same moment, and the pinned rows were
+   * written over; found 2026-12-05) ---- */
+  for (int batch_rows = 0; batch_rows <= 16; batch_rows += 16) {
+    struct ArrowSchema f0 = mk("l", "v", 0, 0, NULL);
+    struct ArrowSchema *kids2[] = { &f0 };
+    struct ArrowSchema top2 = mk("+s", "", 0, 1, kids2);
+    Race w;
+    memset(&w, 0, sizeof(w));
+    atomic_init(&w.stop, 0);
+    atomic_init(&w.failed, 0);
+    atomic_init(&w.written, 0);
+    w.batch_rows = batch_rows;
+    OK(ar_ring_new(&top2, 256, NULL, &w.ring, &R), NULL, "race ring");
+    f0 = mk("l", "v", 0, 0, NULL);
+    top2 = mk("+s", "", 0, 1, kids2);
+    OK(ar_ring_new(&top2, 64, NULL, &w.src, &R), NULL, "race source");
+    pthread_t t;
+    pthread_create(&t, NULL, race_writer, &w);
+    long long wrong = race_reader(&w, 256, 300000);
+    long long before = atomic_load(&w.written);
+    atomic_store(&w.stop, 1);
+    pthread_join(t, NULL);
+    CHECK(!atomic_load(&w.failed), "the writer had no error");
+    CHECK(before > 8 * 256, "the writer wrote while the reader pinned");
+    if (wrong)
+      fprintf(stderr, "  %lld pinned rows had another row's value (%s)\n",
+              wrong, batch_rows ? "batches" : "one row at a time");
+    CHECK(wrong == 0, batch_rows ? "a pin holds its rows against batches"
+                                 : "a pin holds its rows against row writes");
+    ar_ring_free(w.ring);
+    ar_ring_free(w.src);
   }
 
   /* ---- allocator fault injection: every alloc failure is a loud
