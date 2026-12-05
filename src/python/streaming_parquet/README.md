@@ -391,7 +391,14 @@ reports its progress; a stream's close stops it between two files.
 Dated copies, `catalog.<YYYYMMDD-HHMMSS>.sqlite`, are made at
 `ParquetOptions(catalog_copy_seconds)` (a day) only when the catalog
 changed. A view's DuckDB reads the files with boto3's credentials (an
-assumed role included). The files are the source of truth; the catalog
+assumed role included): the library gives DuckDB boto3's keys as a
+temporary secret for the archive's bucket, and gives them again when
+boto3 has renewed them, so a view that stays open for days goes on
+reading. It does not leave the credentials to DuckDB's own `aws`
+extension, which does not find every kind boto3 finds (an assume-role
+profile, for one; `_views.py`, `_give_duckdb_s3`, has what was
+measured). To choose the credentials, choose them for boto3, the
+standard way (`AWS_PROFILE`, the environment, `~/.aws`). The files are the source of truth; the catalog
 can be rebuilt from their footers. A catalog of the earlier kind
 (`catalog.ducklake`, a DuckDB file) is not read and not changed.
 
