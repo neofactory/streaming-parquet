@@ -225,7 +225,8 @@ lists, each up to the seam (read through the parquet_checkpoint
 extension, so the connection is opened with
 `allow_unsigned_extensions`), and memory: the ring's rows after the
 seam, same run only. `duckdb_archive(con)` is the files alone;
-`duckdb_live(con)` is memory alone.
+`duckdb_live(con)` is memory alone. It shows at most the newest three
+quarters of the ring's capacity (see "The scan of the ring" below).
 
 **Row ids.** `row_ids=True` on any of the three calls adds two
 columns that together name a row of the stream for good:
@@ -270,6 +271,18 @@ of two row groups the ring always holds the unfinished row group, so
 the view reads finished row groups from the archive, each once, and never
 the rows a checkpoint adds. This is the same for a remote reader, whose
 ring is fed over Flight, and for the process that writes the stream.
+
+**The scan of the ring.** A query reads the ring a chunk at a time and
+holds the rows of the chunk it reads. The writer cannot reuse a row that
+is held, so a scan at the oldest row of a full ring stops the writer at
+its next row. For that reason a scan does not begin at the ring's oldest
+rows. In `duckdb_all` it begins at the row after the seam. In
+`duckdb_live` it begins above the oldest quarter of a full ring, so a
+full ring of 40 seconds shows the newest 30; a ring that holds less than
+three quarters of its capacity shows every row. To see a given time in
+`duckdb_live`, connect with `MemoryOptions(rows=...)` a third larger.
+A `duckdb_all` query that began before the seam moved and scans the
+ring after it fails and says to run it again.
 
 **When the view changes.** The view's text names the catalog copy, the
 checkpoint versions and the seam, so a query never mixes two states.

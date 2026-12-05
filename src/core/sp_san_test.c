@@ -740,6 +740,16 @@ int main(void) {
         CHECK(sp_view_seam(t, full, &use, &why) == 749 && use && why == SP_SEAM_AS_WANTED);
         CHECK(sp_view_seam(NULL, full, &use, &why) == -1 && !use && why == SP_SEAM_SHORT);
         CHECK(sp_view_seam(NULL, NULL, NULL, NULL) == -1);
+        /* a scan of the ring for a view of the ring alone: above the
+         * oldest quarter of a full ring, at the oldest row of one that
+         * holds less */
+        CHECK(sp_view_scan_start(full) == 700);
+        CHECK(sp_view_scan_start(none) == 0 && sp_view_scan_start(NULL) == 0);
+        {
+            int64_t part[3] = {600, 700, 400}, most[3] = {600, 949, 400};
+            CHECK(sp_view_scan_start(part) == 600);
+            CHECK(sp_view_scan_start(most) == 650);
+        }
         {
             SpTicket *k = t_ticket_new();
             t_ticket_set_integer(k, SP_T_ARCHIVED_ROW, 650, err, sizeof err);
@@ -765,9 +775,9 @@ int main(void) {
                                  "read_parquet('pqc:///d/a.parquet.000003.ckpt', file_row_number=true) "
                                  "WHERE file_row_number <= 249) UNION ALL BY NAME "
                                  "(SELECT * EXCLUDE (_seq, _first) FROM \"__mem\" WHERE _seq > 749 "
-                                 "AND CASE WHEN _first > 750 THEN error('sp_x: the ring does not hold "
-                                 "row 750; it begins at row ' || _first || '. This query read the rows "
-                                 "up to 749 from the archive.") == sql);
+                                 "AND CASE WHEN _first > 750 THEN error('sp_x: this query needs row "
+                                 "750 from the ring, and its scan of the ring begins at row ' || _first "
+                                 "|| '. This query read the rows up to 749 from the archive.") == sql);
         sp_free(sql);
         /* the same view with row ids: each piece gives the two columns */
         sp_view_set_row_ids(v, 1);

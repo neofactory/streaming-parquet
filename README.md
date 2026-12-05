@@ -145,7 +145,9 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 - `newest_row()` — read the latest committed row in memory.
 - `cursor(since, columns)` — iterate unseen rows (or grab them as an Arrow table with `cursor.arrow_table()`).
 - `arrow_table(columns, rows, since)` — zero-copy PyArrow `Table` over memory.
-- `duckdb_live(con)` — live DuckDB view over memory only.
+- `duckdb_live(con)` — live DuckDB view over memory only: at most the
+  newest three quarters of the ring's capacity (a query does not hold the
+  rows the writer reuses next).
 - `duckdb_archive(con)` — live DuckDB view over the finished and in-progress files in the archive.
 - `duckdb_all(con)` — unified DuckDB view across the archive's finished files, its open checkpoints, and live memory.
 - `row_ids=True` on any of the three views adds two columns that identify a row for good: `sp_run_start_time` and `sp_run_row_number`.
