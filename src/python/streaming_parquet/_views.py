@@ -431,10 +431,13 @@ class ArchiveView:
         the role says otherwise. A DuckDB secret is a copy, and nothing in
         DuckDB renews a copy made this way. boto3 renews its own keys some
         minutes before they expire, at the call below. So the copy is
-        compared at every look, which is seconds apart (with no live
-        writer, SP_VIEW_POLL_DEFAULT_SECONDS; with one, each write of its
-        ticket), and replaced when it differs. The comparison is in memory:
-        it costs no call to AWS. Before 2026-12 the copy was made only when the view's
+        compared at every look and replaced when it differs. The looks are
+        SP_VIEW_POLL_DEFAULT_SECONDS apart with no live writer, and one
+        beat of the writer's ticket apart with one (`beat_seconds`: a
+        minute or less on the streams we know). That is often enough as
+        long as a beat is well under the time boto3 renews ahead of the
+        expiry (botocore: 15 minutes). The comparison is in memory: it
+        costs no call to AWS. Before 2026-12 the copy was made only when the view's
         text was replaced, so a view of a quiet stream failed with
         ExpiredToken once its keys ran out.
 
