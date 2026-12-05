@@ -975,22 +975,26 @@ class Stream:
         every query sees the current rows. A scan reads memory a chunk
         at a time and pins only the chunk in hand, so a query holds
         nothing of the ring between chunks, however long it runs.
+        The view shows at most the newest three quarters of the ring's
+        capacity: a scan does not begin in the oldest quarter of a full
+        ring, the rows the writer reuses next (src/core/sp.h: THE SCAN).
         row_ids: also the columns sp_run_start_time and
         sp_run_row_number (src/core/sp.h: ROW IDS)."""
-        from arrow_ring import DynamicRelation
+        from ._views import _LiveMemory, _MemoryProxy, live_first_row
         d = self._require()
         vname = name or f"sp_live_{_safe(d.name)}"
         if row_ids:
             from . import _core
-            from ._views import _MemoryProxy, refuse_row_id_columns
+            from ._views import refuse_row_id_columns
             refuse_row_id_columns(d.name, d.schema)
             mem = f"__sp_live_{_safe(vname)}"
             con.register(mem, _MemoryProxy(
                 lambda lo: self._require().iter_chunks(lo), d.schema,
-                run=self._memory_run))
+                run=self._memory_run,
+                first_row=lambda: live_first_row(self._require())))
             con.execute(_core.view_live_sql(vname, mem))
             return View(con, vname, unregister=lambda: con.unregister(mem))
-        con.register(vname, DynamicRelation(d))
+        con.register(vname, _LiveMemory(d))
         return View(con, vname, unregister=lambda: con.unregister(vname))
 
     def _view_source(self, archive):

@@ -646,6 +646,19 @@ const char *sp_reader_run(const SpReader *r);
  * the number of the first row the scan delivered. A query whose scan of
  * the ring begins past the row after the seam fails; it does not answer
  * short.
+ *
+ * THE SCAN of the ring by a view does not begin at the ring's oldest
+ * rows. A scan holds the rows of the chunk it reads, and the writer
+ * cannot reuse a row that is held: a scan at the oldest row of a full
+ * ring stops the writer at its next row. So the host begins a scan:
+ *
+ *   a view with a seam    at the row after the seam of its text
+ *                         (sp_view_seam_row + 1), which was above the
+ *                         oldest quarter when the text was made
+ *   a view of the ring    at sp_view_scan_start: the first row above
+ *   alone                 the oldest quarter of a full ring. The view
+ *                         shows at most the newest three quarters of
+ *                         the ring's capacity.
  */
 typedef struct SpView SpView;
 
@@ -675,6 +688,12 @@ typedef struct {
  * the ring after the seam. *why: SpSeam. */
 int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
                      int *why);
+
+/* The first row a scan of the ring reads for a view of the ring alone
+ * (THE SCAN). window: as sp_view_seam; NULL: 0. The first row above the
+ * oldest quarter of a full ring, or the ring's oldest row when that is
+ * later (a ring that holds less than three quarters of its capacity). */
+int64_t sp_view_scan_start(const int64_t *window);
 
 /* view: the view's name in SQL. stream: the stream's name, for the
  * messages. memory: the name the ring's relation is registered under,

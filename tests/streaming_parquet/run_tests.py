@@ -2495,6 +2495,13 @@ def _():
     old = [{"first_row": None, "final_rows": None, "rows": None}]
     assert choose_seam(990, old, full) == (990, True, None)
     assert _core.view_seam(None, full) == (-1, False, 'short'), "no ticket"
+    # a scan for a view of the ring alone: above the oldest quarter of a
+    # full ring, at the oldest row of a ring that holds less
+    assert _core.view_scan_start(full) == 700
+    assert _core.view_scan_start((600, 949, 400)) == 650
+    assert _core.view_scan_start((600, 700, 400)) == 600
+    assert _core.view_scan_start((0, -1, 400)) == 0
+    assert _core.view_scan_start(None) == 0
 
 
 @test("the ticket says where each unfinished file is: its first row, the "
@@ -2599,6 +2606,12 @@ def _():
             wait_for(lambda: v.seam == 599,
                      what="the seam at the end of the third row group")
             assert con.sql(f"SELECT count(*) FROM {v.name}").fetchall()[0][0] == 650
+            # a query's scan of the ring begins at the row after the seam,
+            # not at the ring's oldest row (250): it does not hold the
+            # rows the writer reuses next
+            assert s.memory_state().rows == 400
+            assert con.sql(f'SELECT min(_seq), min(_first), count(*) '
+                           f'FROM "{v._mem_name}"').fetchall()[0] == (600, 600, 50)
             # the view's text stays as it is (as for a query that began
             # now) while the stream writes more than the ring holds
             with v._lock:
@@ -2611,8 +2624,8 @@ def _():
                     got = con.sql(f"SELECT count(*) FROM {v.name}").fetchall()
                     raise AssertionError(f"the query answered {got}")
                 except duckdb.Error as e:
-                    assert ("the ring does not hold row 600; it begins "
-                            "at row 750") in str(e), e
+                    assert ("this query needs row 600 from the ring, and its "
+                            "scan of the ring begins at row 750") in str(e), e
                     assert "MemoryOptions(rows" in str(e), e
             # the view follows again, and every row is there
 
@@ -2627,6 +2640,59 @@ def _():
             v.close()
         finally:
             s.close()
+
+
+@test("duckdb_live on a full ring: a scan begins above the oldest quarter, "
+      "and the writer writes while a scan holds its chunk")
+def _():
+    from streaming_parquet._views import _LiveMemory, _MemoryProxy, live_first_row
+    flat = pa.schema([F('n', pa.int64(), nullable=False)])
+    s = sp.create_stream("v2test/livemargin", flat, memory=MemoryOptions(rows=400))
+    try:
+        con = view_con()
+        nxt = [0]
+
+        def write(rows):
+            for _ in range(rows):
+                row = s.get_mutable_row()
+                row.n = nxt[0]
+                s.commit()
+                nxt[0] += 1
+        write(250)
+        plain = s.duckdb_live(con, name="margin_plain")
+        ids = s.duckdb_live(con, name="margin_ids", row_ids=True)
+        # a ring that holds less than three quarters: every row
+        for v in (plain, ids):
+            got = con.sql(f"SELECT count(*), min(n), max(n) FROM {v.name}").fetchall()[0]
+            assert got == (250, 0, 249), (v.name, got)
+        write(750)                       # full: rows 600 to 999
+        assert s.memory_state().rows == 400
+        for v in (plain, ids):
+            got = con.sql(f"SELECT count(*), min(n), max(n) FROM {v.name}").fetchall()[0]
+            assert got == (300, 700, 999), (v.name, got)
+        d = s._data
+        sources = (_LiveMemory(d),
+                   _MemoryProxy(d.iter_chunks, d.schema,
+                                first_row=lambda: live_first_row(d)))
+        for source in sources:
+            # a scan with its first chunk in hand, as a query holds it
+            reader = pa.RecordBatchReader.from_stream(source)
+            batch = reader.read_next_batch()
+            held = nxt[0] - 300          # the first row the chunk holds
+            assert batch.column("n")[0].as_py() == held, (
+                batch.column("n")[0].as_py(), held)
+            write(100)                   # the oldest quarter: the writer has it
+            try:
+                s.get_mutable_row()
+                raise AssertionError("the writer took a row the scan holds")
+            except PinStalledError as e:
+                assert f"a pin on [{held}, {held + 300})" in str(e), e
+            del batch, reader            # the scan ends: its pin goes
+            write(1)
+        for v in (plain, ids):
+            v.close()
+    finally:
+        s.close()
 
 
 @test("a ring too short for the archive's lag: the view says so, and names "
@@ -2895,8 +2961,9 @@ def _():
             cpu = time.process_time() - cpu
             for v in views:
                 n = con.sql(f"SELECT count(*), count(DISTINCT n) FROM {v.name}").fetchall()[0]
-                # memory alone holds the ring's 400 rows
-                want = 400 if v is views[2] else 450
+                # memory alone: the newest three quarters of the full
+                # ring of 400 rows
+                want = 300 if v is views[2] else 450
                 assert n == (want, want), (v.name, n)
             assert cpu < 0.5, f"{cpu:.2f} s of CPU in 1.5 s after the close"
             assert views[0].error is None and views[1].error is None

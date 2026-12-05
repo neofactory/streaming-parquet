@@ -23,7 +23,9 @@ To the extent that rows are in the ring, the view uses them: the seam
 is the oldest row boundary the archive has that is above the ring's
 oldest quarter (the core: sp_view_seam). A view uses the newest three quarters of
 the ring; the oldest quarter is the time a running query has before the
-writer reuses the rows after its seam. With the default ring of two row
+writer reuses the rows after its seam. A query's scan of the ring begins
+at the row after the seam, and in duckdb_live above the oldest quarter
+of a full ring (_MemoryProxy says why; the core: THE SCAN). With the default ring of two row
 groups the ring always holds the unfinished row group, so the seam is
 the end of a finished row group: the view reads finished row groups
 from the archive, each once, and never the rows a checkpoint adds. This
@@ -127,23 +129,32 @@ class TicketSource:
 
 
 class _MemoryProxy:
-    """Per query: the ring's committed rows, each with its row number in
-    _seq and, in _first, the row number of the first row this read
-    delivered (the ring's oldest row when the scan began). The view's
-    text keeps the rows after its seam, and fails the query when _first
-    is past the row after the seam: the ring no longer held the rows the
-    query needed. Read a chunk at a time through Ring.iter_chunks, zero
-    copy: nothing is pinned until the scan reaches memory, which in a
-    query over the archive may be seconds in, and then only the chunk in
-    hand. (2026-10-27 a whole-window pin held for such a query stalled
-    the writer; a copy patched it; the chunk read retires the copy.)
+    """Per query: the ring's committed rows from the scan's first row
+    on, each with its row number in _seq and, in _first, the row number
+    of the first row this read delivered. The view's text keeps the rows
+    after its seam, and fails the query when _first is past the row
+    after the seam: the scan did not deliver the rows the query needed.
+    Read a chunk at a time through Ring.iter_chunks, zero copy: nothing
+    is pinned until the scan reaches memory, which in a query over the
+    archive may be seconds in, and then only the chunk in hand.
+    (2026-10-27 a whole-window pin held for such a query stalled the
+    writer; a copy patched it; the chunk read retires the copy.)
+
+    The scan does not begin at the ring's oldest rows (src/core/sp.h:
+    THE SCAN): the chunk in hand is pinned, and a pin on the oldest row
+    of a full ring stops the writer at its next row. (2026-12-05 a query
+    on a full reader's ring did that: the reader's feed took the refusal
+    for a lost connection and its ring started again.)
     A reader with no connection yet scans an empty memory."""
 
-    def __init__(self, chunks, schema, run=None):
-        """run: a callable that answers the run the ring's rows belong
+    def __init__(self, chunks, schema, run=None, first_row=None):
+        """first_row: a callable that answers the row the scan begins
+        at; None: the ring's oldest row.
+        run: a callable that answers the run the ring's rows belong
         to; given, every row also has that run's start time in the
         column sp_run_start_time (row ids, src/core/sp.h: ROW IDS)."""
         self._chunks = chunks
+        self._first_row = first_row
         self._run = run
         if run is not None:
             schema = schema.append(pa.field(_core.ROW_ID_RUN, _RUN_TYPE))
@@ -152,7 +163,8 @@ class _MemoryProxy:
 
     def __arrow_c_stream__(self, requested_schema=None):
         try:
-            it = self._chunks(0)        # from the ring's oldest row
+            lo = self._first_row() if self._first_row is not None else 0
+            it = self._chunks(lo)
         except Exception:
             it = ()
         started = None
@@ -161,6 +173,26 @@ class _MemoryProxy:
         return pa.RecordBatchReader.from_batches(
             self._schema, _Numbered(it, started)
         ).__arrow_c_stream__(requested_schema)
+
+
+class _LiveMemory:
+    """Per query: the ring's committed rows for a view of the ring alone
+    with no row ids, a chunk at a time, from the row live_first_row
+    answers. data: the stream's _StreamData."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self._data.chunked_reader(
+            lo=live_first_row(self._data)).__arrow_c_stream__(requested_schema)
+
+
+def live_first_row(data):
+    """The row a scan begins at for a view of the ring alone: the first
+    row above the oldest quarter of a full ring (the core:
+    sp_view_scan_start). data: the stream's _StreamData."""
+    return _core.view_scan_start(data.window())
 
 
 _RUN_TYPE = pa.timestamp("us", "UTC")
@@ -276,7 +308,8 @@ class ArchiveView:
                 if self._with_memory:
                     c.register(self._mem_name, _MemoryProxy(
                         source.memory, schema,
-                        run=source.run if row_ids else None))
+                        run=source.run if row_ids else None,
+                        first_row=self._ring_first_row))
         self._tmp = tempfile.mkdtemp(prefix="sp-view-")
         self._lock = threading.Lock()
         self._k = 0
@@ -355,6 +388,17 @@ class ArchiveView:
         for level, text in self._rules.messages():
             (_diag.error if level == _core.LOG_ERROR else
              _diag.warning if level == _core.LOG_WARNING else _diag.info)(text)
+
+    def _ring_first_row(self):
+        """The row a query's scan of the ring begins at: the row after
+        the seam of the view's text (src/core/sp.h: THE SCAN). The text
+        keeps the rows after the seam alone, and the seam was above the
+        ring's oldest quarter when the text was made. Read with no lock:
+        a query does not wait for a look at the archive. A query that
+        began before the seam moved and scans the ring after gets the
+        text's error and runs again."""
+        seam = self.seam
+        return seam + 1 if seam is not None and seam >= 0 else 0
 
     def _window(self):
         """The ring's (oldest row, newest row, capacity), or None."""

@@ -1879,6 +1879,20 @@ void sp_view_free(SpView *v) {
     free(v);
 }
 
+/* The first row above the oldest quarter of a full ring: the writer
+ * reuses row r once it has written row r + capacity. */
+static int64_t ring_above_margin(const int64_t *window) {
+    int64_t newest = window[1], capacity = window[2];
+    return newest + 1 - capacity
+        + (int64_t)((double)capacity * SP_VIEW_RING_MARGIN_SHARE);
+}
+
+int64_t sp_view_scan_start(const int64_t *window) {
+    if (!window) return 0;
+    int64_t oldest = window[0], above = ring_above_margin(window);
+    return above > oldest ? above : oldest;
+}
+
 int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
                      int *why) {
     int64_t archived = -1;
@@ -1890,10 +1904,7 @@ int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
         if (newest < oldest) {                    /* the ring holds no rows yet */
             ring = 1;
         } else {
-            /* the first row above the oldest quarter of a full ring: the
-             * writer reuses row r once it has written row r + capacity */
-            int64_t above = newest + 1 - capacity
-                + (int64_t)((double)capacity * SP_VIEW_RING_MARGIN_SHARE);
+            int64_t above = ring_above_margin(window);
             int found = 0;
             int64_t best = 0;
 #define SEAM_CANDIDATE(c) do { \
@@ -2211,17 +2222,19 @@ static char *view_sql(const SpView *v, const char *catalog, Report *report) {
         text_integer(&b, f->seam + 1);
         text_str(&b, " THEN error('");
         text_sql_quoted(&b, v->name);
-        text_str(&b, ": the ring does not hold row ");
+        text_str(&b, ": this query needs row ");
         text_integer(&b, f->seam + 1);
-        text_str(&b, "; it begins at row ' || _first || '. This query read "
-                     "the rows up to ");
+        text_str(&b, " from the ring, and its scan of the ring begins at row "
+                     "' || _first || '. This query read the rows up to ");
         text_integer(&b, f->seam);
         text_str(&b, " from the archive. Either it reached the ring after the "
                      "stream had written more rows than the ring keeps for "
-                     "a running query, or this reader connected a moment "
-                     "ago and the archive has not reached its first row yet. "
-                     "Run it again; for longer queries connect with a "
-                     "larger MemoryOptions(rows=...).') ELSE true END)");
+                     "a running query, or the view moved to a later seam "
+                     "between the start of the query and its scan of the "
+                     "ring, or this reader connected a moment ago and the "
+                     "archive has not reached its first row yet. Run it "
+                     "again; for longer queries connect with a larger "
+                     "MemoryOptions(rows=...).') ELSE true END)");
     }
     if (!pieces) {
         if (!v->empty) {

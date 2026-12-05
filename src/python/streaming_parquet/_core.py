@@ -151,6 +151,7 @@ typedef struct SpView SpView;
 typedef struct { int build; int catalog; int64_t seam; int use_ring; } SpViewPlan;
 int64_t sp_view_seam(const SpTicket *t, const int64_t *window, int *use_ring,
                      int *why);
+int64_t sp_view_scan_start(const int64_t *window);
 int sp_view_new(const char *view, const char *stream, const char *memory,
                 const char *empty, SpView **out, Report *report);
 void sp_view_free(SpView *v);
@@ -721,6 +722,14 @@ def view_seam(ticket, window):
     seam = lib.sp_view_seam(_from_dict(ticket) if ticket is not None
                             else ffi.NULL, _window(window), use, why)
     return seam, bool(use[0]), SEAM_WHY[why[0]]
+
+
+def view_scan_start(window):
+    """The first row a scan of the ring reads for a view of the ring
+    alone, for the ring's (oldest row, newest row, capacity) (or None:
+    0): above the oldest quarter of a full ring (src/core/sp.h: THE
+    SCAN)."""
+    return lib.sp_view_scan_start(_window(window))
 
 
 #: The two row id columns (src/core/sp.h: ROW IDS).

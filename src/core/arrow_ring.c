@@ -167,7 +167,8 @@ struct ArRing {
   atomic_llong pending, committed;
   atomic_llong read_floor;   /* seqs below this are unreadable: rows
                                 skipped by a gap-advance (never
-                                received locally) */
+                                received locally), and rows a batch
+                                is writing over (THE PIN RULE) */
   Pin *pins;
   pthread_mutex_t pin_mu;
   int64_t segment_bytes;
@@ -623,44 +624,80 @@ const char *ar_leaf_path(const ArRing *r, int32_t leaf) {
 
 /* ---- pins ------------------------------------------------------------------- */
 
-static Pin *pin_blocking(ArRing *r, int64_t victim, Pin *copy_out) {
-  pthread_mutex_lock(&r->pin_mu);
-  for (Pin *p = r->pins; p; p = p->next) {
-    if (p->lo <= victim && victim < p->hi) {
-      *copy_out = *p;
-      pthread_mutex_unlock(&r->pin_mu);
-      return copy_out;
-    }
+/* THE PIN RULE. A pin holds the SLOTS of its rows: while it is linked,
+ * the writer writes into none of them. Two steps make that true, and
+ * each is one hold of pin_mu:
+ *   - a pin reads the readable window, takes its rows from it and links
+ *     itself (pin_rows);
+ *   - the writer looks for a pin on the slots it needs and takes the
+ *     rows in those slots out of the readable window: `pending` for one
+ *     row (ar_row_begin), `read_floor` for a batch (append_at).
+ * So one of the two went first. The pin went first: the writer finds it
+ * and answers REPORT_BLOCKED. The writer went first: the pin does not
+ * include the rows the writer is about to write over.
+ * Before 2026-12-05 neither step was one hold. A pin chose the oldest
+ * row, the writer found no pin and used that row's slot, and then the
+ * pin was linked: a held record set showed a newer row's values. A
+ * batch moved `pending` only after its copy, so the rows it was writing
+ * over were still called readable. */
+
+/* The first row of [seq, seq + n) whose slot a pin holds, and that pin;
+ * NULL when no pin holds any of them. A pin on [lo, hi) holds the slot
+ * of a row when one of its own rows has that slot: (row - lo) modulo
+ * the capacity is below hi - lo. With no jump in the row numbers that
+ * pinned row is `row - capacity`. After a jump (ar_append_batch_at) it
+ * can be an older row, so the test is on the slot and not on the row a
+ * whole ring behind. The caller holds pin_mu. */
+static const Pin *pin_on_slots(const ArRing *r, int64_t seq, int64_t n,
+                               int64_t *at) {
+  const Pin *found = NULL;
+  for (const Pin *p = r->pins; p; p = p->next) {
+    int64_t d = (seq - p->lo) % r->capacity;  /* seq has the slot of lo + d */
+    if (d < 0) d += r->capacity;
+    int64_t i;                    /* the first of the n rows this pin holds */
+    if (d < p->hi - p->lo) i = 0;
+    else if (r->capacity - d < n) i = r->capacity - d;
+    else continue;
+    if (found == NULL || seq + i < *at) { found = p; *at = seq + i; }
   }
-  pthread_mutex_unlock(&r->pin_mu);
-  return NULL;
+  return found;
 }
 
-/* May the writer reuse the slot of row `seq`? REPORT_BLOCKED when a
- * pin holds the row a whole ring before it: the reason names the pin.
- * The core does not wait (report.h): the host waits and calls again. */
-static int recyclable(ArRing *r, int64_t seq, Report *report) {
-  int64_t victim = seq - r->capacity;
-  if (victim < 0) return REPORT_OK;
-  Pin copy;
-  if (pin_blocking(r, victim, &copy) == NULL) return REPORT_OK;
+/* REPORT_BLOCKED: the writer needs the slot of row `seq`, and `pin`
+ * (the caller's copy) holds it. The reason names the pin. The core does
+ * not wait (report.h): the host waits and calls again. */
+static int blocked(const ArRing *r, int64_t seq, const Pin *pin,
+                   Report *report) {
+  int64_t d = (seq - pin->lo) % r->capacity;
+  if (d < 0) d += r->capacity;
+  int64_t held = pin->lo + d;
   return err(report, REPORT_BLOCKED,
              "writer stalled at seq %lld: recycling seq %lld is blocked "
-             "by a pin on [%lld, %lld) held %.1fs, a whole ring behind "
-             "the writer", (long long)seq, (long long)victim,
-             (long long)copy.lo, (long long)copy.hi,
-             now_mono() - copy.t0_mono);
+             "by a pin on [%lld, %lld) held %.1fs, %s", (long long)seq,
+             (long long)held, (long long)pin->lo, (long long)pin->hi,
+             now_mono() - pin->t0_mono,
+             held == seq - r->capacity
+                 ? "a whole ring behind the writer"
+                 : "taken before a jump in the row numbers");
 }
 
 /* ---- write side ---------------------------------------------------------------- */
 
 int ar_row_begin(ArRing *r, int64_t *out_seq, Report *report) {
   BEGIN(report);
-  int64_t pending = atomic_load(&r->pending);
-  int st = recyclable(r, pending, report);
-  if (st != REPORT_OK) return st;
-  int64_t slot = pending % r->capacity;
+  /* THE PIN RULE: the look for a pin and the step of `pending` are one
+   * hold of pin_mu. */
+  pthread_mutex_lock(&r->pin_mu);
+  int64_t pending = atomic_load(&r->pending), at = 0;
+  const Pin *pin = pin_on_slots(r, pending, 1, &at);
+  if (pin) {
+    Pin copy = *pin;
+    pthread_mutex_unlock(&r->pin_mu);
+    return blocked(r, at, &copy, report);
+  }
   atomic_store(&r->pending, pending + 1);
+  pthread_mutex_unlock(&r->pin_mu);
+  int64_t slot = pending % r->capacity;
   for (int32_t i = 0; i < r->n_nullable; i++)
     bit_clear(r->leaves[r->nullable_leaves[i]].valid, slot);
   for (int32_t i = 0; i < r->n_var; i++) {
@@ -1055,44 +1092,26 @@ void ar_recordset_detach(ArRecordSet *rs) {
 int64_t ar_recordset_lo(const ArRecordSet *rs) { return rs->lo; }
 int64_t ar_recordset_hi(const ArRecordSet *rs) { return rs->hi; }
 
-/* The record set over [lo, hi), both already clamped to the readable
- * window: pinned when non-empty. */
-static int make_record_set(ArRing *r, int64_t lo, int64_t hi,
-                                ArRecordSet **out, Report *report) {
-  ArRecordSet *rs = calloc(1, sizeof(ArRecordSet));
-  if (!rs) return err(report, REPORT_NO_MEMORY, "record set");
-  atomic_init(&rs->refs, 1);
-  rs->ring = r;
-  ring_ref(r);
-  if (lo >= hi) {
-    rs->lo = rs->hi = lo;
-    *out = rs;
-    return REPORT_OK;
-  }
-  rs->lo = lo; rs->hi = hi;
-  Pin *pin = calloc(1, sizeof(Pin));
-  pin->lo = lo; pin->hi = hi;
-  pin->t0_mono = now_mono();
-  pin->var_lo = calloc((size_t)(r->n_var ? r->n_var : 1), sizeof(int64_t));
-  for (int32_t i = 0; i < r->n_var; i++) {
-    Leaf *lf = &r->leaves[r->var_leaves[i]];
-    pin->var_lo[i] = lf->starts[lo % r->capacity];
-  }
-  pthread_mutex_lock(&r->pin_mu);
-  pin->next = r->pins;
-  r->pins = pin;
-  pthread_mutex_unlock(&r->pin_mu);
-  rs->pin = pin;
-  *out = rs;
-  return REPORT_OK;
-}
-
+/* The record set over the rows of [lo, hi) that are readable now:
+ * pinned when there is one. THE PIN RULE: the pin reads the readable
+ * window, takes its rows from it and links itself in one hold of
+ * pin_mu. Everything is allocated before, so the hold is short. */
 static int pin_rows(ArRing *r, int64_t lo, int64_t hi, ArRecordSet **out,
                     Report *report) {
   *out = NULL;
   if (lo < 0 || hi < lo)
     return err(report, REPORT_INVALID, "ar_pin: bad range [%lld, %lld)",
                (long long)lo, (long long)hi);
+  ArRecordSet *rs = calloc(1, sizeof(ArRecordSet));
+  Pin *pin = calloc(1, sizeof(Pin));
+  int64_t *var_lo = calloc((size_t)(r->n_var ? r->n_var : 1), sizeof(int64_t));
+  if (!rs || !pin || !var_lo) {
+    free(rs); free(pin); free(var_lo);
+    return err(report, REPORT_NO_MEMORY, "record set");
+  }
+  pin->t0_mono = now_mono();
+  pin->var_lo = var_lo;
+  pthread_mutex_lock(&r->pin_mu);
   /* Clamp to the readable window: rows below the oldest are gone (the
    * caller sees rs->lo > lo), rows at or above committed do not exist
    * yet (rs->hi < hi). The pin holds exactly the rows asked for. */
@@ -1100,7 +1119,29 @@ static int pin_rows(ArRing *r, int64_t lo, int64_t hi, ArRecordSet **out,
   int64_t committed = atomic_load(&r->committed);
   if (lo < oldest) lo = oldest;
   if (hi > committed) hi = committed;
-  return make_record_set(r, lo, hi, out, report);
+  if (lo < hi) {
+    pin->lo = lo; pin->hi = hi;
+    for (int32_t i = 0; i < r->n_var; i++) {
+      Leaf *lf = &r->leaves[r->var_leaves[i]];
+      var_lo[i] = lf->starts[lo % r->capacity];
+    }
+    pin->next = r->pins;
+    r->pins = pin;
+  }
+  pthread_mutex_unlock(&r->pin_mu);
+  atomic_init(&rs->refs, 1);
+  rs->ring = r;
+  ring_ref(r);
+  if (lo < hi) {
+    rs->lo = lo; rs->hi = hi;
+    rs->pin = pin;
+  } else {                       /* an empty set pins nothing */
+    rs->lo = rs->hi = lo;
+    free(var_lo);
+    free(pin);
+  }
+  *out = rs;
+  return REPORT_OK;
 }
 
 int ar_pin(ArRing *r, int64_t lo, int64_t hi, ArRecordSet **out,
@@ -1627,9 +1668,13 @@ static int append_at(ArRing *r, struct ArrowArray *batch,
                     "never received)", (long long)next,
                     (long long)first_seq, (long long)(first_seq - next));
       }
+      /* one hold of pin_mu: a pin sees the window before the jump or
+       * after it, never a part of each */
+      pthread_mutex_lock(&r->pin_mu);
       atomic_store(&r->pending, first_seq);
       atomic_store(&r->committed, first_seq);
       atomic_store(&r->read_floor, first_seq);
+      pthread_mutex_unlock(&r->pin_mu);
     }
   }
   if (n > r->capacity) {
@@ -1638,12 +1683,24 @@ static int append_at(ArRing *r, struct ArrowArray *batch,
     goto done;
   }
   if (n > 0) {
-    int64_t pending = atomic_load(&r->pending);
-    /* Recycling check for the whole span (no blocking on ingest). */
-    for (int64_t seq = pending; seq < pending + n; seq++) {
-      st = recyclable(r, seq, report);
-      if (st != REPORT_OK) goto done;
+    int64_t pending = atomic_load(&r->pending), at = 0;
+    /* THE PIN RULE, for the whole batch: the look for a pin on its
+     * slots and the rise of the readable floor past the rows in those
+     * slots are one hold of pin_mu. The floor rises BEFORE the copy: a
+     * pin taken during the copy does not include a row the copy writes
+     * over. When the copy fails, those rows stay unreadable (they are
+     * partly written over) and no row of the batch is taken. */
+    pthread_mutex_lock(&r->pin_mu);
+    const Pin *pin = pin_on_slots(r, pending, n, &at);
+    if (pin) {
+      Pin copy = *pin;
+      pthread_mutex_unlock(&r->pin_mu);
+      st = blocked(r, at, &copy, report);
+      goto done;
     }
+    if (pending + n - r->capacity > atomic_load(&r->read_floor))
+      atomic_store(&r->read_floor, pending + n - r->capacity);
+    pthread_mutex_unlock(&r->pin_mu);
     int64_t done_rows = 0;
     while (done_rows < n) {
       int64_t dest_slot = (pending + done_rows) % r->capacity;
