@@ -399,7 +399,8 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *            (2 bytes; 0 for all), and each column's name. A text is a
  *            2-byte length and its bytes.
  *   HELLO    writer to reader, once. The header's row: the row the feed
- *            begins at. Body: the count of the feed's leaves (4 bytes);
+ *            begins at; a reader's new ring begins there too
+ *            (ar_feed_begin). Body: the count of the feed's leaves (4 bytes);
  *            for each leaf 12 bytes (kind, flags, class, 0, the item
  *            size and the width as 4 bytes each); the length of the
  *            schema (4 bytes) and the schema, as bytes the two hosts
@@ -539,6 +540,16 @@ int ar_feed_hello_read(const void *message, int64_t len,
  * has the leaves the HELLO lists. REPORT_REFUSED names the first leaf
  * that differs: such a ring cannot take the feed's rows. */
 int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
+                  Report *report);
+
+/* The reader's ring takes the feed of a HELLO: ar_feed_check, and then
+ * the ring's next row is the row the feed begins at, when that is above
+ * it. So a new ring begins where its writer is, before the first row
+ * arrives: ar_feed_first_row and a feed that another process opens on
+ * this ring (a reader with an output archive serves one) see the row
+ * numbers that the rows will have. The writer's thread of the reader's
+ * ring calls this: one thread. */
+int ar_feed_begin(ArRing *ring, const void *hello, int64_t len,
                   Report *report);
 
 /* Put the rows of a ROWS message into the reader's ring, at the row

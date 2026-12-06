@@ -2468,6 +2468,17 @@ int ar_feed_check(const ArRing *r, const void *hello, int64_t len,
   return REPORT_OK;
 }
 
+int ar_feed_begin(ArRing *r, const void *hello, int64_t len, Report *report) {
+  int st = ar_feed_check(r, hello, len, report);
+  if (st != REPORT_OK) return st;
+  ArFeedHeader h;
+  st = ar_feed_header(hello, &h, report);
+  if (st != REPORT_OK) return st;
+  if (h.row <= atomic_load(&r->pending)) return REPORT_OK;
+  int64_t pending = 0;
+  return append_begin(r, h.row, 0, &pending, report);   /* the jump alone */
+}
+
 /* The bytes of n rows in a ROWS body, without the elements of the
  * variable-width leaves. */
 static int64_t feed_fixed_bytes(const ArFeed *f, int64_t n) {

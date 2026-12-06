@@ -707,7 +707,7 @@ func (a *feed) receive(tk *Ticket) error {
 			return err
 		}
 	}
-	err = a.ring.CheckFeed(msg) // the ring in hand takes this feed's rows
+	err = a.ring.BeginFeed(msg) // the ring in hand takes this feed's rows
 	a.mu.Unlock()
 	if err != nil {
 		return err

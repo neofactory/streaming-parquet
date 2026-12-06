@@ -317,3 +317,61 @@ func TestAReaderThatConnectsAgainHasNoGap(t *testing.T) {
 		t.Fatalf("the reader's memory has a gap: %+v", st)
 	}
 }
+
+// The process with the output archive starts again while the first
+// writer runs and is quiet. Its new stream begins at the first writer's
+// next row, before a row arrives: the reader of its live feed, which
+// asks for the row after the rows it has, is served and not refused.
+func TestAnOutputArchiveThatStartsAgainKeepsItsReaders(t *testing.T) {
+	first, second, third := threeProcesses(t)
+	in, out := t.TempDir(), t.TempDir()
+	s, err := first.CreateStream("t/relay", testSchema(), StreamOptions{Archive: in,
+		Memory: &MemoryOptions{Rows: 400}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	writeRows(t, s, 0, 10)
+	a, err := second.Connect("t/relay", ConnectOptions{InputArchive: in, OutputArchive: out,
+		Memory: &MemoryOptions{Rows: 400}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.WaitConnected(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	b, err := third.Connect("t/relay", ConnectOptions{InputArchive: out, Memory: &MemoryOptions{Rows: 400}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.WaitConnected(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	writeRows(t, s, 10, 10)
+	waitUntil(t, "row 19 at the third process", func() bool { row, _ := newestN(b); return row == 19 })
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitLong(t, "the third process sees its writer go", func() bool {
+		return b.ConnectionState().State != "streaming"
+	})
+	a, err = second.Connect("t/relay", ConnectOptions{InputArchive: in, OutputArchive: out,
+		Memory: &MemoryOptions{Rows: 400}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	// no row is written meanwhile: the new stream has none, and begins at row 20
+	waitLong(t, "the third process is served again", func() bool {
+		return b.ConnectionState().State == "streaming"
+	})
+	if st := a.MemoryState(); st.Rows != 0 {
+		t.Fatalf("the new stream's memory before a row: %+v", st)
+	}
+	writeRows(t, s, 20, 5)
+	waitUntil(t, "row 24 at the third process", func() bool { row, n := newestN(b); return row == 24 && n == 24 })
+	if st := b.MemoryState(); st.Rows != 15 {
+		t.Fatalf("the third process, rows 10 to 24: %+v", st)
+	}
+}

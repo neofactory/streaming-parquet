@@ -164,6 +164,18 @@ func (r *Ring) CheckFeed(hello []byte) error {
 	return readErr(rep, C.ar_feed_check(r.c, bytesPtr(hello), C.int64_t(len(hello)), rep))
 }
 
+// BeginFeed is CheckFeed, and then the ring's next row is the row the
+// HELLO's feed begins at, when that is above it: a new ring begins
+// where its writer is. The ring's writer goroutine calls it.
+func (r *Ring) BeginFeed(hello []byte) error {
+	st := C.ar_feed_begin(r.c, bytesPtr(hello), C.int64_t(len(hello)), r.wr)
+	r.said() // a jump in the row numbers of a ring with rows makes a line
+	if st != C.REPORT_OK {
+		return r.werr()
+	}
+	return nil
+}
+
 // ApplyFeed puts the rows of a ROWS message into the ring, at the row
 // numbers the message gives, and commits them. The ring's writer
 // goroutine calls it. IsPinStalled when a pin holds a slot the rows
