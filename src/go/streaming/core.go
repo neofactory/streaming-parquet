@@ -124,16 +124,21 @@ func coreTicket(t *Ticket) (*C.SpTicket, error) {
 	number := func(field C.int, v float64) bool {
 		return v == 0 || C.sp_ticket_set_number(ct, field, C.double(v), &r.c) == 0
 	}
-	var port, revision *int64
+	var port, feedPort, revision *int64
 	if t.Port != 0 {
 		p := int64(t.Port)
 		port = &p
+	}
+	if t.FeedPort != 0 {
+		p := int64(t.FeedPort)
+		feedPort = &p
 	}
 	if t.Revision != 0 {
 		revision = &t.Revision
 	}
 	ok := text(C.SP_T_NAME, t.Name) && text(C.SP_T_HOST, t.Host) &&
-		integer(C.SP_T_PORT, port) && text(C.SP_T_RUN, t.Run) &&
+		integer(C.SP_T_PORT, port) && integer(C.SP_T_FEED_PORT, feedPort) &&
+		text(C.SP_T_RUN, t.Run) &&
 		number(C.SP_T_BEAT_SECONDS, t.BeatSeconds) &&
 		number(C.SP_T_STALE_AFTER, t.StaleAfter) &&
 		number(C.SP_T_CHECKPOINT_SECONDS, t.CheckpointSeconds) &&
@@ -227,6 +232,9 @@ func ticketFromText(b []byte) (*Ticket, error) {
 	}
 	if v := integer(C.SP_T_PORT); v != nil {
 		t.Port = int(*v)
+	}
+	if v := integer(C.SP_T_FEED_PORT); v != nil {
+		t.FeedPort = int(*v)
 	}
 	if v := integer(C.SP_T_REVISION); v != nil {
 		t.Revision = *v

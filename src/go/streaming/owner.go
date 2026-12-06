@@ -86,7 +86,7 @@ func (t *process) claim(who, dir, name, run, archive string, tickets ticketArchi
 	}
 	host := localIP()
 	f.Truncate(0)
-	f.WriteAt(lockRecord(os.Getpid(), host, t.flight.port, run), 0)
+	f.WriteAt(lockRecord(os.Getpid(), host, t.feeds.port, run), 0)
 	owned := &ownership{path: path, f: f}
 	if tickets == nil {
 		return owned, nil

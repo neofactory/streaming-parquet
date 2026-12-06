@@ -2,29 +2,25 @@ package streaming
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/flight"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/neofactory/streaming-parquet/src/go/pqc"
 	"github.com/neofactory/streaming-parquet/src/go/ring"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 // feed is the source of a connected stream's rows: what a Stream that
 // Connect made has in place of a writer. A stream of this process is
 // read in place, in its own ring. A stream of another process is found
 // by its ticket in the archive (or by a Ticket the caller gives) and its
-// rows are pulled over Flight into a ring of the feed's own. A feed
+// rows come by the writer's live feed into a ring of the feed's own. A feed
 // with parquet options also writes the rows it receives to files, in an
 // archive of its own.
 type feed struct {
@@ -579,49 +575,58 @@ func (a *feed) archiveLocation() string {
 	return strings.TrimSuffix(a.root, "/") + "/streams/" + a.Name
 }
 
+// receive connects to the ticket's writer and puts the rows it sends
+// into the feed's ring, until the connection is lost or the feed
+// closes (feedserver.go: the live feed). The error says why it ended.
 func (a *feed) receive(tk *Ticket) error {
-	addr := fmt.Sprintf("%s:%d", tk.Host, tk.Port)
-	client, err := flight.NewClientWithMiddleware(addr, nil, nil,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	addr := net.JoinHostPort(tk.Host, strconv.Itoa(tk.FeedPort))
+	dialer := net.Dialer{Timeout: ring.FeedLost}
+	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return err
 	}
-	defer client.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
+	defer conn.Close()
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() { // Close ends a read that waits
 		select {
 		case <-a.closed:
-			cancel()
-		case <-ctx.Done():
+			conn.Close()
+		case <-ended:
 		}
 	}()
-	info, err := client.GetFlightInfo(ctx, &flight.FlightDescriptor{
-		Type: flight.DescriptorPATH, Path: []string{a.Name}})
+
+	// The request: the writer's next row on (-1). A reader that connects
+	// again has a gap between the rows it has and the rows it gets.
+	req, err := ring.NewFeedRequest(a.Name, -1, a.columns)
 	if err != nil {
 		return err
 	}
-	schema, err := flight.DeserializeSchema(info.Schema,
-		memory.DefaultAllocator)
+	conn.SetWriteDeadline(time.Now().Add(ring.FeedSend))
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	var buf []byte
+	conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
+	msg, h, err := readFeedMessage(conn, &buf, 0)
+	if err != nil {
+		return fmt.Errorf("no answer to the request from the writer at %s: %w", addr, err)
+	}
+	if h.Kind == ring.FeedErrorKind {
+		text, err := ring.ReadFeedError(msg)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("the writer at %s refused the request: %s", addr, text)
+	}
+	schemaBytes, err := ring.ReadFeedHello(msg)
 	if err != nil {
 		return err
 	}
-	ticketStr := a.Name
-	if a.columns != nil {
-		fields := make([]arrow.Field, len(a.columns))
-		for i, c := range a.columns {
-			idx := schema.FieldIndices(c)
-			if len(idx) == 0 {
-				return fmt.Errorf("stream %s: no column %q", a.Name, c)
-			}
-			fields[i] = schema.Field(idx[0])
-		}
-		schema = arrow.NewSchema(fields, nil)
-		csv := a.columns[0]
-		for _, c := range a.columns[1:] {
-			csv += "," + c
-		}
-		ticketStr = a.Name + ":" + csv
+	schema, err := schemaFromBytes(schemaBytes)
+	if err != nil {
+		return fmt.Errorf("stream %s: the schema the writer at %s sent "+
+			"cannot be read: %w", a.Name, addr, err)
 	}
 	a.mu.Lock()
 	if a.ring == nil {
@@ -635,90 +640,89 @@ func (a *feed) receive(tk *Ticket) error {
 		a.ring, a.ownRing = r, true
 		a.run = tk.Run
 	}
+	err = a.ring.CheckFeed(msg) // the ring in hand takes this feed's rows
 	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
-	// The pull loop (flightserver.go says why a pull): ask for the rows
-	// from `from` on, append the answer, ask again from the seq reached.
-	// TotalRecords is the committed row count: start at the newest row.
-	name, colsCSV, hasCols := strings.Cut(ticketStr, ":")
-	from := info.TotalRecords
 	a.rules.connected()
 	a.state.Store("streaming")
-	for ctx.Err() == nil {
-		tk := fmt.Sprintf("%s@%d", name, from)
-		if hasCols {
-			tk += ":" + colsCSV
-		}
-		stream, err := client.DoGet(ctx, &flight.Ticket{Ticket: []byte(tk)})
+	for {
+		// The writer sends a message at least each ring.FeedQuiet: a
+		// connection with none for ring.FeedLost is lost.
+		conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
+		msg, h, err = readFeedMessage(conn, &buf, 0)
 		if err != nil {
 			return err
 		}
-		rdr, err := flight.NewRecordReader(stream)
-		if err != nil {
-			return err
+		if h.Kind != ring.FeedRowsKind {
+			return fmt.Errorf("stream %s: a message of kind %d from the "+
+				"writer at %s where rows belong", a.Name, h.Kind, addr)
 		}
-		for rdr.Next() {
-			rec := rdr.RecordBatch()
-			if rec.NumRows() == 0 {
-				// a quiet stream: nothing new yet; a checkpoint of this
-				// reader's files may be due by time
-				a.mu.Lock()
-				if a.pw != nil {
-					a.wroteFiles(a.pw.step())
-				}
-				a.mu.Unlock()
-				continue
-			}
-			firstSeq := int64(-1)
-			if meta := rdr.LatestAppMetadata(); len(meta) == 8 || len(meta) == 16 {
-				// publisher's origin seq: keep the local ring on the
-				// publisher's seq axis (a jump past `from` is a gap:
-				// rows recycled before this reader asked). A 16-byte
-				// side data carries the ticket revision after it,
-				// which this reader does not use.
-				firstSeq = int64(binary.LittleEndian.Uint64(meta[:8]))
-			} else if len(meta) > 0 {
-				rdr.Release()
-				return fmt.Errorf("stream %s: batch app_metadata is "+
-					"%d bytes (want 16: the LE origin seq and ticket "+
-					"revision; or 8: the seq) — malformed "+
-					"publisher", a.Name, len(meta))
-			}
+		if h.Rows == 0 {
+			// a quiet stream: nothing new yet; a checkpoint of this
+			// reader's files may be due by time
 			a.mu.Lock()
-			if a.armed.Load() && a.files != nil && !a.refused &&
-				(a.pw == nil || !a.pw.recording()) {
-				// the files are on: this batch's first row begins one
-				mark := firstSeq
-				if mark < 0 {
-					mark = from
-				}
-				if err := a.beginFile(mark); err != nil {
-					a.refused = true // said once; a StartParquet tries again
-					a.wroteFiles(err)
-				}
-			}
-			err := a.ring.AppendRecordAt(rec, firstSeq)
-			if err == nil && a.pw != nil {
+			if a.pw != nil {
 				a.wroteFiles(a.pw.step())
 			}
 			a.mu.Unlock()
-			if err != nil {
-				rdr.Release()
-				return err
-			}
-			if firstSeq >= 0 {
-				from = firstSeq + rec.NumRows()
-			} else {
-				from += rec.NumRows()
-			}
+			continue
 		}
-		err = rdr.Err()
-		rdr.Release()
-		if err != nil {
+		if err := a.take(msg, h); err != nil {
 			return err
 		}
 	}
-	return nil
+}
+
+// take puts a ROWS message's rows into the ring. A pin on the ring (a
+// query that reads it) can hold a slot the rows need: the rows wait for
+// it, a millisecond at a time and with a.mu free between, for at most
+// ring.FeedPin. While they wait this reader takes nothing from the
+// socket, so the writer's messages wait too. Until 2026-12 a refused
+// append ended the connection at once, and the ring started again at
+// the writer's newest row.
+func (a *feed) take(msg []byte, h ring.FeedHeader) error {
+	var since time.Time
+	said := false
+	for {
+		a.mu.Lock()
+		if a.armed.Load() && a.files != nil && !a.refused &&
+			(a.pw == nil || !a.pw.recording()) {
+			// the files are on: this message's first row begins one
+			if err := a.beginFile(h.Row); err != nil {
+				a.refused = true // said once; a StartParquet tries again
+				a.wroteFiles(err)
+			}
+		}
+		err := a.ring.ApplyFeed(msg)
+		if err == nil && a.pw != nil {
+			a.wroteFiles(a.pw.step())
+		}
+		a.mu.Unlock()
+		if err == nil || !ring.IsPinStalled(err) {
+			return err
+		}
+		now := time.Now()
+		if since.IsZero() {
+			since = now
+		}
+		if waited := now.Sub(since); waited >= ring.FeedPin {
+			return fmt.Errorf("rows %d to %d waited %.0f s for a pin on "+
+				"this reader's memory, and are given up: %w", h.Row,
+				h.Row+h.Rows-1, waited.Seconds(), err)
+		} else if waited >= time.Second && !said {
+			said = true
+			a.log.Warn(fmt.Sprintf("[%s] rows %d to %d wait for a pin on "+
+				"this reader's memory: %v", a.Name, h.Row, h.Row+h.Rows-1, err))
+		}
+		select {
+		case <-a.closed:
+			return err
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // close stops the feed, finishes its open file, and frees a ring of

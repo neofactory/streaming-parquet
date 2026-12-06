@@ -31,7 +31,7 @@ import (
 //	                        stream.
 //
 // A published stream (the default of CreateStream) has a ticket in the
-// archive, so other processes find it, and the Flight face serves it,
+// archive, so other processes find it, and the live feed serves it,
 // so they read it. An internal one has neither.
 type Stream struct {
 	Name string
@@ -88,8 +88,12 @@ type Stream struct {
 	// the ticket's goroutine to write it at once: the archive changed.
 	archive   *archiveRecord
 	ticketNow chan struct{}
-	// counts this run's writes of the ticket; every Flight answer carries it
+	// counts this run's writes of the ticket; every message of the live
+	// feed carries it
 	ticketRevision atomic.Int64
+	// the stream in the live feed's face while it is published; nil
+	// when it is not
+	live atomic.Pointer[liveFeed]
 	ticketBegun    atomic.Int64 // the revision of the newest write begun
 	ticketArchived atomic.Int64 // the revision of the newest write that worked
 
@@ -263,10 +267,18 @@ func (s *Stream) Commit() (int64, error) {
 	return n, err
 }
 
-// committed is what follows every commit: the waiting Flight readers
-// are told, and a write that is due is handed to the stream's goroutine.
+// notifyReaders wakes the connections of the stream's readers: no lock,
+// no allocation, and nothing at all for a stream with no reader.
+func (s *Stream) notifyReaders() {
+	if lf := s.live.Load(); lf != nil {
+		lf.notify()
+	}
+}
+
+// committed is what follows every commit: the readers' connections are
+// woken, and a write that is due is handed to the stream's goroutine.
 func (s *Stream) committed() {
-	s.proc.flight.notify(s.Name)
+	s.notifyReaders()
 	s.plan()
 	if s.ring.LinesHeld() { // the stream's goroutine logs them
 		select {
@@ -308,7 +320,7 @@ func (s *Stream) work() {
 			return
 		case <-s.wake:
 		case <-timer.C:
-			s.proc.flight.notify(s.Name)
+			s.notifyReaders()
 			s.plan()
 		}
 		s.ring.LogLines() // what the ring's core said on the writer's goroutine
@@ -324,12 +336,12 @@ func (s *Stream) work() {
 }
 
 // workWait is how long the goroutine sleeps with no commit: half the
-// shortest time-driven interval of the files, and at most the second a
-// waiting Flight reader waits (waitFor).
+// shortest time-driven interval of the files, and at most a second
+// (ring.FeedQuiet).
 func (s *Stream) workWait() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wait := waitFor
+	wait := ring.FeedQuiet
 	if s.pw != nil && s.pw.recording() {
 		for _, seconds := range []float64{s.pw.ckptSeconds, s.pw.rowGroupSeconds} {
 			if seconds > 0 {
@@ -598,7 +610,7 @@ func (s *Stream) Published() bool {
 }
 
 // Publish lets other processes find the stream (its ticket under the
-// root) and read it (the Flight face). It takes the stream's writer
+// root) and read it (the live feed). It takes the stream's writer
 // lock: the error names the holder when another writer has it.
 func (s *Stream) Publish() error {
 	if s.feed != nil {
@@ -612,8 +624,12 @@ func (s *Stream) Publish() error {
 	if err := s.own(); err != nil {
 		return err
 	}
+	lf, err := s.proc.feeds.register(s)
+	if err != nil {
+		return err
+	}
+	s.live.Store(lf)
 	s.published = true
-	s.proc.flight.register(s.Name, s.ring.Schema(), s)
 	if s.tickets != nil {
 		s.stopHB = make(chan struct{})
 		s.hbDone.Add(1)
@@ -627,7 +643,7 @@ func (s *Stream) Publish() error {
 }
 
 // Unpublish makes the stream internal: its ticket is deleted and the
-// Flight face stops serving it. A connected stream of another process
+// live feed stops serving it. A connected stream of another process
 // sees what it sees when a writer closes. An error on a connected
 // stream; nil on a stream this program writes.
 func (s *Stream) Unpublish() error {
@@ -654,7 +670,9 @@ func (s *Stream) unpublish() {
 				s.Name, err))
 		}
 	}
-	s.proc.flight.unregister(s.Name)
+	if lf := s.live.Swap(nil); lf != nil {
+		s.proc.feeds.unregister(lf)
+	}
 }
 
 // catalogFor answers the catalog of the files in folder, made the first
@@ -707,7 +725,7 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 		revision := s.ticketRevision.Load() + 1
 		s.ticketBegun.Store(revision)
 		t := Ticket{
-			Name: s.Name, Host: localIP(), Port: s.proc.flight.port,
+			Name: s.Name, Host: localIP(), FeedPort: s.proc.feeds.port,
 			Ts:          float64(time.Now().UnixNano()) / 1e9,
 			Run:         s.run,
 			BeatSeconds: heartbeatInterval.Seconds(),
@@ -871,7 +889,7 @@ func (s *Stream) cut(setLabel bool, label string) error {
 	if s.feed != nil {
 		return s.feed.cut(setLabel, label)
 	}
-	s.proc.flight.notify(s.Name)
+	s.notifyReaders()
 	s.mu.Lock()
 	owed := false
 	if s.pw != nil {
@@ -1022,7 +1040,7 @@ func (s *Stream) Close() error {
 	close(s.stopWork)
 	s.workDone.Wait()
 	s.ring.LogLines() // the goroutine that logs them has stopped
-	s.proc.flight.notify(s.Name)
+	s.notifyReaders()
 
 	s.io.Lock()
 	s.mu.Lock()

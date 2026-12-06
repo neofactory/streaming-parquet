@@ -65,7 +65,7 @@ func TestConnectFolderRule(t *testing.T) {
 }
 
 // A waiting reader finds a stream this process creates later and reads
-// its ring in place (an internal stream: no ticket, no Flight). When
+// its ring in place (an internal stream: no ticket, no live feed). When
 // the stream closes the reader waits again, and finds the next one.
 func TestConnectFindsLocalStream(t *testing.T) {
 	tel, err := newProcess(processConfig{Archive: t.TempDir()})

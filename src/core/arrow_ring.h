@@ -435,6 +435,26 @@ typedef enum {
 #define AR_FEED_BUFFER_BYTES (1 << 20)     /* a feed's buffer, to begin */
 #define AR_FEED_MOST_BODY_BYTES (1 << 30)
 
+/* The times of the two hosts, in seconds: the core does not wait
+ * (report.h), and the hosts wait the same.
+ *
+ *   QUIET   a writer that sent a reader nothing for this long sends it
+ *           a ROWS message with no rows
+ *   LOST    a reader that got no message for this long calls the
+ *           writer lost: it closes the connection and looks for the
+ *           writer again
+ *   SEND    a writer whose reader took no byte of a message for this
+ *           long closes that reader's connection
+ *   PIN     a reader whose rows a pin on its own ring refuses
+ *           (REPORT_BLOCKED from ar_feed_apply) calls again each
+ *           millisecond; after this long it says so in its log and
+ *           calls the connection lost
+ */
+#define AR_FEED_QUIET_SECONDS 1.0
+#define AR_FEED_LOST_SECONDS 10.0
+#define AR_FEED_SEND_SECONDS 30.0
+#define AR_FEED_PIN_SECONDS 30.0
+
 /* What a header says. */
 typedef struct {
   int32_t kind;             /* ArFeedKind */

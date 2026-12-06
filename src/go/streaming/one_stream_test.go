@@ -8,7 +8,7 @@ import (
 
 // connectedPair is a stream this process writes, with ten rows, and two
 // connected streams of it: one that reads its ring in place, and one fed
-// over Flight (a Ticket given directly).
+// by the live feed (a Ticket given directly).
 func connectedPair(t *testing.T, tel *process, name string) (s, local, fed *Stream) {
 	t.Helper()
 	s, err := tel.CreateStream(name, testSchema(),
@@ -22,7 +22,7 @@ func connectedPair(t *testing.T, tel *process, name string) (s, local, fed *Stre
 		t.Fatal(err)
 	}
 	fed, err = tel.Connect(name, ConnectOptions{
-		Ticket: &Ticket{Name: name, Host: "127.0.0.1", Port: tel.FlightPort()}})
+		Ticket: &Ticket{Name: name, Host: "127.0.0.1", FeedPort: tel.FeedPort()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func connectedPair(t *testing.T, tel *process, name string) (s, local, fed *Stre
 
 // CreateStream and Connect answer the one type, and the read calls are
 // the same on a stream this process writes, on a connected stream that
-// reads its ring in place, and on one fed over Flight.
+// reads its ring in place, and on one fed by the live feed.
 func TestOneType(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
@@ -48,7 +48,7 @@ func TestOneType(t *testing.T) {
 	s, local, fed := connectedPair(t, tel, "one/type")
 	cursors := []*Cursor{s.Cursor(), local.Cursor(), fed.Cursor()}
 	writeRows(t, s, 10, 3)
-	waitUntil(t, "the rows over Flight", func() bool { return fed.NewestRowNumber() == 12 })
+	waitUntil(t, "the rows by the live feed", func() bool { return fed.NewestRowNumber() == 12 })
 	for i, x := range []*Stream{s, local, fed} {
 		if x.Name != "one/type" || !x.Schema().Equal(testSchema()) {
 			t.Fatalf("stream %d: name %q, schema %v", i, x.Name, x.Schema())

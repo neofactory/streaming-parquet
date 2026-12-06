@@ -18,7 +18,7 @@ static SpTicket *full_ticket(void) {
     SpTicket *t = t_ticket_new();
     CHECK(t_ticket_set_text(t, SP_T_NAME, "plant/line-1/press", err, sizeof err) == 0);
     CHECK(t_ticket_set_text(t, SP_T_HOST, "10.0.0.5", err, sizeof err) == 0);
-    CHECK(t_ticket_set_integer(t, SP_T_PORT, 8815, err, sizeof err) == 0);
+    CHECK(t_ticket_set_integer(t, SP_T_FEED_PORT, 8815, err, sizeof err) == 0);
     CHECK(t_ticket_set_text(t, SP_T_RUN, "2026-11-12T20:31:12.123456Z", err, sizeof err) == 0);
     CHECK(t_ticket_set_number(t, SP_T_BEAT_SECONDS, 15, err, sizeof err) == 0);
     CHECK(t_ticket_set_number(t, SP_T_STALE_AFTER, 45, err, sizeof err) == 0);
@@ -89,6 +89,8 @@ int main(void) {
     SpTicket *back = t_ticket_read(text, len, err, sizeof err);
     CHECK(back != NULL);
     if (back) same(t, back);
+    /* a writer has no Flight server: port is null, feed_port follows it */
+    CHECK(strstr(text, "\"host\": \"10.0.0.5\", \"port\": null, \"feed_port\": 8815, \"run\": ") != NULL);
     char *again = back ? t_ticket_write(back, NULL) : NULL;
     CHECK(again && strcmp(text, again) == 0);
     sp_free(again);
@@ -251,7 +253,7 @@ int main(void) {
         CHECK(t_ownership("w", "n", "s", o, "10.0.0.9", ts, 30, msg, sizeof msg) == SP_TAKE_OVER);
         /* a ticket with no host is another writer's */
         sp_ticket_clear(o, SP_T_HOST);
-        sp_ticket_clear(o, SP_T_PORT);
+        sp_ticket_clear(o, SP_T_FEED_PORT);
         sp_ticket_clear(o, SP_T_RUN);
         CHECK(t_ownership("w", "n", "s", o, "10.0.0.9", ts, 30, msg, sizeof msg) == SP_TAKE_OVER);
         CHECK(strstr(msg, "from ?:?") && strstr(msg, "(run ?)"));
@@ -597,6 +599,37 @@ int main(void) {
         CHECK(strstr(msg, "ticket stale: the writer at 10.0.0.5:8815 last wrote it 45 s ago (stale after 45 s): waiting for a writer") != NULL);
         t_reader_poll(r, SP_FOUND_TICKET, k, NULL, T0 + 80, 435, 30, &st);
         CHECK(t_reader_message(r, msg, sizeof msg) == REPORT_WARNING);
+
+        /* a writer from before the live feed: its ticket has the Flight
+         * port and no feed_port. The reader waits, and says why. */
+        {
+            char e2[128];
+            SpTicket *old = full_ticket();
+            sp_ticket_clear(old, SP_T_FEED_PORT);
+            CHECK(t_ticket_set_integer(old, SP_T_PORT, 8815, e2, sizeof e2) == 0);
+            SpReader *ro = t_reader_new("connect('a/b/c')", "a/b/c", "/data", 0);
+            t_reader_poll(ro, SP_FOUND_TICKET, old, NULL, T0 + 1, 100, 30, &st);
+            CHECK(st.action == SP_DO_WAIT && st.state == SP_R_WAITING);
+            CHECK(strcmp(sp_reader_reason(ro), "the writer of a/b/c at 10.0.0.5 "
+                "serves no live feed: its ticket has no feed_port. A writer "
+                "from before 2026-12 serves Arrow Flight (port 8815), which "
+                "this reader does not read: update streaming-parquet where "
+                "the writer runs") == 0);
+            CHECK(t_reader_message(ro, msg, sizeof msg) == REPORT_INFO);
+            CHECK(strstr(msg, "serves no live feed") != NULL);
+            /* the writer is updated: its ticket has the feed's port */
+            CHECK(t_ticket_set_integer(old, SP_T_FEED_PORT, 9000, e2, sizeof e2) == 0);
+            t_reader_poll(ro, SP_FOUND_TICKET, old, NULL, T0 + 1, 101, 30, &st);
+            CHECK(st.action == SP_DO_CONNECT);
+            CHECK(strcmp(sp_reader_reason(ro), "connecting to 10.0.0.5:9000") == 0);
+            /* and the message about another server's writer names the
+             * Flight port when the ticket has no other */
+            sp_ticket_clear(old, SP_T_FEED_PORT);
+            CHECK(t_ownership("w", "n", "s", old, "10.0.0.9", T0 + 1, 30, msg, sizeof msg) == SP_REFUSED);
+            CHECK(strstr(msg, "the server at 10.0.0.5:8815 writes this stream") != NULL);
+            sp_reader_free(ro);
+            sp_ticket_free(old);
+        }
 
         /* the writer started again: a fresh ring, once */
         char err[128];
