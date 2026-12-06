@@ -98,6 +98,8 @@ def error(text):
 class Request:
     """A REQUEST message, read. close() it."""
 
+    _c = None                            # until __init__ has read it
+
     def __init__(self, message, length):
         out = ffi.new("ArFeedRequest **")
         r = _report()
@@ -122,6 +124,8 @@ class Feed:
     the next row to send, and the buffer its messages are made in. One
     for each connection, used by that connection's thread alone.
     close() it."""
+
+    _c = None                            # until __init__ has opened it
 
     def __init__(self, ring, request, buffer_bytes=0):
         out = ffi.new("ArFeed **")

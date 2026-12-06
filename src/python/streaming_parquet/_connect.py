@@ -552,22 +552,26 @@ class _Feeder:
                 if h.kind != _feed.ROWS:
                     raise RuntimeError(f"a message of kind {h.kind} where "
                                        f"rows belong")
+                if h.rows == 0:
+                    # a quiet stream: the revision only (the core checks
+                    # the message all the same)
+                    self.data.ring.apply_feed(self._buf, n)
+                    if self.copy is not None:
+                        self.copy.after_rows()   # a checkpoint due by time
+                else:
+                    messages += 1
+                    rows += h.rows
+                    if messages == 1:
+                        _diag.info(f"[{self.name}] RECV FIRST ROWS: "
+                                   f"{h.rows} rows from row {h.row}, "
+                                   f"{time.monotonic() - t_connect:.3f}s "
+                                   f"after connect")
+                    self._take(n, h)
+                # the message was whole (its CRC): its revision counts
                 if h.revision != self.ticket_revision:
                     with self._revision_cond:
                         self.ticket_revision = h.revision
                         self._revision_cond.notify_all()
-                if h.rows == 0:
-                    if self.copy is not None:
-                        self.copy.after_rows()   # a checkpoint due by time
-                    continue    # a quiet stream: the revision only
-                messages += 1
-                rows += h.rows
-                if messages == 1:
-                    _diag.info(f"[{self.name}] RECV FIRST ROWS: "
-                               f"{h.rows} rows from row {h.row}, "
-                               f"{time.monotonic() - t_connect:.3f}s "
-                               f"after connect")
-                self._take(n, h)
         except Exception as e:
             if not self._closed:
                 why = str(e) or type(e).__name__

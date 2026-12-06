@@ -2382,6 +2382,24 @@ def _():
         raise AssertionError("ten bytes were read as a header")
     except RuntimeError as e:
         assert "fewer bytes than a header" in str(e), e
+    # a message with no rows is checked as one with rows is
+    import arrow_ring
+    w = arrow_ring.Ring(pa.schema([("n", pa.int64())]), 8)
+    q = _feed.Request(_feed.request("v2test/x"), len(_feed.request("v2test/x")))
+    f = _feed.Feed(w, q)
+    quiet, rows = f.next(7)
+    assert rows == 0 and _feed.header(quiet).revision == 7
+    quiet = bytearray(quiet)
+    r = arrow_ring.Ring(pa.schema([("n", pa.int64())]), 8)
+    r.apply_feed(quiet, len(quiet))
+    quiet[24] ^= 1                              # its revision
+    try:
+        r.apply_feed(quiet, len(quiet))
+        raise AssertionError("a damaged message with no rows was taken")
+    except RuntimeError as e:
+        assert "CRC" in str(e), e
+    f.close()
+    q.close()
 
 
 @test("ticket revision: each ticket write raises it; a live reader learns of "

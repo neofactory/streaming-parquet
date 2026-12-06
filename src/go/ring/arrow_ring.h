@@ -417,7 +417,9 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *                     the elements of every row
  *
  * There is no padding. A message is at most AR_FEED_MOST_BODY_BYTES of
- * body.
+ * body. A header's row number is -1 or 0 to AR_FEED_MOST_ROW: a header
+ * with another is refused, so the sum of a row number and a count of
+ * rows is always a number an int64 holds.
  *
  * A row number that is above the reader's next row is a gap: the reader
  * was too far behind, and the writer did not send it the rows between
@@ -454,16 +456,18 @@ typedef enum {
 #define AR_FEED_HEADER_BYTES 40
 #define AR_FEED_BUFFER_BYTES (1 << 20)     /* a feed's buffer, to begin */
 #define AR_FEED_MOST_BODY_BYTES (1 << 30)
+#define AR_FEED_MOST_ROW ((int64_t)1 << 62)
 
 /* The times of the two hosts, in seconds: the core does not wait
  * (report.h), and the hosts wait the same.
  *
  *   QUIET   a writer that sent a reader nothing for this long sends it
  *           a ROWS message with no rows
- *   LOST    a reader that got no message for this long calls the
- *           writer lost: it closes the connection and looks for the
- *           writer again
- *   SEND    a writer whose reader took no byte of a message for this
+ *   LOST    a reader that got no byte for this long calls the writer
+ *           lost: it closes the connection and looks for the writer
+ *           again. The time is from byte to byte, not for a message: a
+ *           large message on a slow path is not a lost writer.
+ *   SEND    a writer whose reader did not take a whole message in this
  *           long closes that reader's connection
  *   PIN     a reader whose rows a pin on its own ring refuses
  *           (REPORT_BLOCKED from ar_feed_apply) calls again each

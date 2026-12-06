@@ -216,15 +216,34 @@ func (f *feedFace) accept() {
 	}
 }
 
+// readBytes fills p from the connection. The read is given up when no
+// byte comes for ring.FeedLost: the time is from byte to byte, so a
+// large message on a slow path is not a lost connection.
+func readBytes(conn net.Conn, p []byte) error {
+	for got := 0; got < len(p); {
+		conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
+		n, err := conn.Read(p[got:])
+		got += n
+		if err != nil && got < len(p) {
+			if err == io.EOF && got > 0 {
+				err = io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 // readFeedMessage reads one message from the connection into *buf,
 // which grows to hold it: its bytes and its header. most: the most
-// bytes of a body this caller takes, 0 for the core's limit.
+// bytes of a body this caller takes, 0 for the core's limit. A
+// connection that gives no byte for ring.FeedLost is an error.
 func readFeedMessage(conn net.Conn, buf *[]byte, most int64) ([]byte, ring.FeedHeader, error) {
 	if cap(*buf) < ring.FeedHeaderBytes {
 		*buf = make([]byte, 4096)
 	}
 	head := (*buf)[:ring.FeedHeaderBytes]
-	if _, err := io.ReadFull(conn, head); err != nil {
+	if err := readBytes(conn, head); err != nil {
 		return nil, ring.FeedHeader{}, err
 	}
 	h, err := ring.ReadFeedHeader(head)
@@ -242,7 +261,7 @@ func readFeedMessage(conn net.Conn, buf *[]byte, most int64) ([]byte, ring.FeedH
 		*buf = grown
 	}
 	msg := (*buf)[:n]
-	if _, err := io.ReadFull(conn, msg[ring.FeedHeaderBytes:]); err != nil {
+	if err := readBytes(conn, msg[ring.FeedHeaderBytes:]); err != nil {
 		return nil, h, err
 	}
 	return msg, h, nil
@@ -268,7 +287,6 @@ func (f *feedFace) serve(conn net.Conn) {
 	}
 
 	var buf []byte
-	conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
 	msg, _, err := readFeedMessage(conn, &buf, feedRequestMost)
 	if err != nil {
 		// not a reader of the live feed, or one that went at once

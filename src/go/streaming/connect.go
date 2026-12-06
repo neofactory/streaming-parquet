@@ -607,7 +607,6 @@ func (a *feed) receive(tk *Ticket) error {
 		return err
 	}
 	var buf []byte
-	conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
 	msg, h, err := readFeedMessage(conn, &buf, 0)
 	if err != nil {
 		return fmt.Errorf("no answer to the request from the writer at %s: %w", addr, err)
@@ -650,8 +649,7 @@ func (a *feed) receive(tk *Ticket) error {
 	a.state.Store("streaming")
 	for {
 		// The writer sends a message at least each ring.FeedQuiet: a
-		// connection with none for ring.FeedLost is lost.
-		conn.SetReadDeadline(time.Now().Add(ring.FeedLost))
+		// connection with no byte for ring.FeedLost is lost.
 		msg, h, err = readFeedMessage(conn, &buf, 0)
 		if err != nil {
 			return err
@@ -661,13 +659,18 @@ func (a *feed) receive(tk *Ticket) error {
 				"writer at %s where rows belong", a.Name, h.Kind, addr)
 		}
 		if h.Rows == 0 {
-			// a quiet stream: nothing new yet; a checkpoint of this
-			// reader's files may be due by time
+			// a quiet stream: nothing new yet (the core checks the
+			// message all the same); a checkpoint of this reader's
+			// files may be due by time
 			a.mu.Lock()
-			if a.pw != nil {
+			err := a.ring.ApplyFeed(msg)
+			if err == nil && a.pw != nil {
 				a.wroteFiles(a.pw.step())
 			}
 			a.mu.Unlock()
+			if err != nil {
+				return err
+			}
 			continue
 		}
 		if err := a.take(msg, h); err != nil {
@@ -680,11 +683,13 @@ func (a *feed) receive(tk *Ticket) error {
 // query that reads it) can hold a slot the rows need: the rows wait for
 // it, a millisecond at a time and with a.mu free between, for at most
 // ring.FeedPin. While they wait this reader takes nothing from the
-// socket, so the writer's messages wait too. Until 2026-12 a refused
-// append ended the connection at once, and the ring started again at
-// the writer's newest row.
+// socket, so the writer's messages wait too. The pin can be one of this
+// reader's own files, of a write that failed: each second of the wait
+// tries that write again. Until 2026-12 a refused append ended the
+// connection at once, and the ring started again at the writer's
+// newest row.
 func (a *feed) take(msg []byte, h ring.FeedHeader) error {
-	var since time.Time
+	var since, stepped time.Time
 	said := false
 	for {
 		a.mu.Lock()
@@ -697,14 +702,16 @@ func (a *feed) take(msg []byte, h ring.FeedHeader) error {
 			}
 		}
 		err := a.ring.ApplyFeed(msg)
-		if err == nil && a.pw != nil {
+		now := time.Now()
+		if a.pw != nil && (err == nil ||
+			(ring.IsPinStalled(err) && now.Sub(stepped) >= time.Second)) {
+			stepped = now
 			a.wroteFiles(a.pw.step())
 		}
 		a.mu.Unlock()
 		if err == nil || !ring.IsPinStalled(err) {
 			return err
 		}
-		now := time.Now()
 		if since.IsZero() {
 			since = now
 		}

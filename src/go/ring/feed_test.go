@@ -127,6 +127,19 @@ func TestFeedRoundTrip(t *testing.T) {
 	if err := rd.ApplyFeed(bad); err == nil || err.(*Error).Status != "refused" {
 		t.Fatalf("a damaged message: %v", err)
 	}
+	// a message with no rows is checked as one with rows is
+	msg, rows, err = f.Next(9)
+	if err != nil || rows != 0 {
+		t.Fatalf("a message with no rows: %d rows, %v", rows, err)
+	}
+	if err := rd.ApplyFeed(msg); err != nil {
+		t.Fatalf("a message with no rows: %v", err)
+	}
+	bad = append(bad[:0], msg...)
+	bad[24] ^= 1 // its revision
+	if err := rd.ApplyFeed(bad); err == nil || err.(*Error).Status != "refused" {
+		t.Fatalf("a damaged message with no rows: %v", err)
+	}
 }
 
 // A request's columns are the feed's, in the request's order; a column

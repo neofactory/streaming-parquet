@@ -23,7 +23,7 @@ type Ticket struct {
 	FeedPort int     // the port at Host where the writer's live feed listens
 	Port     int     // 0. A writer from before 2026-12: its Arrow Flight port, which this library does not read
 	Ts       float64 // when the ticket was written
-	Run  string  // the writer's start time, UTC to the microsecond;
+	Run      string  // the writer's start time, UTC to the microsecond;
 	//              every file it writes records it as sp_run
 
 	BeatSeconds       float64 // the longest gap between two writes of the ticket

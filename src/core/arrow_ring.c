@@ -324,6 +324,10 @@ static int flatten(const struct ArrowSchema *s, const char *prefix,
       lf0.width = strstr(f, ",256") ? 32 : 16;
     } else if (f[0] == 'w' && f[1] == ':') {
       lf0.kind = K_BYTES; lf0.width = atoll(f + 2);
+      if (lf0.width < 0)
+        return err(report, REPORT_INVALID, "field '%s': fixed_size_binary of "
+                   "width %lld; a width is 0 or more", path,
+                   (long long)lf0.width);
     } else if (strcmp(f, "u") == 0 || strcmp(f, "U") == 0 ||
                strcmp(f, "z") == 0 || strcmp(f, "Z") == 0) {
       lf0.kind = K_VAR; lf0.itemsize = 1;
@@ -2023,6 +2027,11 @@ static int header_get(const uint8_t *m, ArFeedHeader *h, Report *report) {
   h->row = get_i64(m + 16);
   h->revision = get_i64(m + 24);
   h->rows = get_u32(m + 32);
+  if (h->row < -1 || h->row > AR_FEED_MOST_ROW)
+    return err(report, REPORT_REFUSED, "live feed: a %s message whose row "
+               "number is %lld; a row number is -1 for none, or 0 to %lld",
+               feed_kind_name(h->kind), (long long)h->row,
+               (long long)AR_FEED_MOST_ROW);
   if (h->body_bytes > AR_FEED_MOST_BODY_BYTES)
     return err(report, REPORT_REFUSED, "live feed: a %s message with a body "
                "of %lld bytes; the most is %d", feed_kind_name(h->kind),
@@ -2097,10 +2106,10 @@ int ar_feed_request(const char *name, int64_t first_row,
   if (name == NULL || name[0] == 0 || strlen(name) > 0xFFFF)
     return err(report, REPORT_INVALID, "live feed: a request needs the "
                "stream's name, of 1 to 65535 bytes");
-  if (first_row < -1)
+  if (first_row < -1 || first_row > AR_FEED_MOST_ROW)
     return err(report, REPORT_INVALID, "live feed: a request for row %lld; "
-               "a row number is 0 or more, and -1 asks for the writer's next "
-               "row", (long long)first_row);
+               "a row number is 0 to %lld, and -1 asks for the writer's next "
+               "row", (long long)first_row, (long long)AR_FEED_MOST_ROW);
   if (n_columns < 0 || n_columns > 0xFFFF || (n_columns > 0 && columns == NULL))
     return err(report, REPORT_INVALID, "live feed: a request for %d columns",
                n_columns);
@@ -2518,7 +2527,7 @@ int ar_feed_next(ArFeed *f, int64_t revision, const void **msg, int64_t *len,
   if (lo < above) lo = above;
   if (lo < f->next) lo = f->next;
   int64_t hi = atomic_load(&r->committed);
-  if (hi > lo + most) hi = lo + most;
+  if (hi - lo > most) hi = lo + most;
   if (lo < hi) {
     f->pin.lo = lo;
     f->pin.hi = hi;

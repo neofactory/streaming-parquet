@@ -93,7 +93,7 @@ type Stream struct {
 	ticketRevision atomic.Int64
 	// the stream in the live feed's face while it is published; nil
 	// when it is not
-	live atomic.Pointer[liveFeed]
+	live           atomic.Pointer[liveFeed]
 	ticketBegun    atomic.Int64 // the revision of the newest write begun
 	ticketArchived atomic.Int64 // the revision of the newest write that worked
 

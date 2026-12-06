@@ -613,8 +613,69 @@ static void feed_tests(void) {
     ar_feed_close(lf);
     ar_ring_free(tiny);
   }
+
+  /* A row number that no ring has. A header with one is refused, and a
+   * request for one is not made. (2026-12-05: with a row near the
+   * largest int64, the sum of the row and the count of rows went past
+   * an int64 and the rows were put outside the ring.) */
+  {
+    mixed_row(w, next);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit");
+    ArFeed *of = open_feed(w, next, NULL, 0, 0, REPORT_OK);
+    next++;
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    OK(ar_feed_next(of, 1, &msg, &len, &rows, &R), NULL, "feed: next");
+    unsigned char *copy = malloc((size_t)len);
+    int64_t far[] = { INT64_MAX, INT64_MAX - 10, AR_FEED_MOST_ROW + 1, -2 };
+    int refused = 0;
+    for (int i = 0; i < 4; i++) {
+      memcpy(copy, msg, (size_t)len);
+      memcpy(copy + 16, &far[i], 8);
+      memset(copy + 12, 0, 4);
+      uint32_t crc = ar_test_crc32(copy, len);
+      memcpy(copy + 12, &crc, 4);
+      refused += ar_feed_apply(rd, copy, len, &R) == REPORT_REFUSED &&
+                 strstr(R.error, "row number") != NULL;
+    }
+    CHECK(refused == 4, "feed: a row number that no ring has is refused");
+    /* the largest row number there is: the ring jumps to it */
+    ArRing *top = mixed_ring(8, 0);
+    int64_t most = AR_FEED_MOST_ROW;
+    memcpy(copy, msg, (size_t)len);
+    memcpy(copy + 16, &most, 8);
+    memset(copy + 12, 0, 4);
+    uint32_t crc = ar_test_crc32(copy, len);
+    memcpy(copy + 12, &crc, 4);
+    CHECK(rows == 1 && ar_feed_apply(top, copy, len, &R) == REPORT_OK &&
+          ar_newest_seq(top) == AR_FEED_MOST_ROW,
+          "feed: the largest row number goes in");
+    ar_ring_free(top);
+    free(copy);
+    void *req = NULL;
+    int64_t req_len = 0;
+    CHECK(ar_feed_request("line/a", INT64_MAX, NULL, 0, &req, &req_len, &R) ==
+          REPORT_INVALID && req == NULL,
+          "feed: a request for a row that no ring has is not made");
+    ar_feed_close(of);
+  }
   ar_ring_free(w);
   ar_ring_free(rd);
+
+  /* A schema with fixed_size_binary(-1) makes no ring. A reader makes
+   * its ring from the schema that the writer's HELLO has. (2026-12-05:
+   * ar_ring_new took the schema, and the reader of a message's body
+   * then went backwards by the count of rows.) */
+  {
+    struct ArrowSchema a = mk("w:-1", "a", 0, 0, NULL);
+    struct ArrowSchema b = mk("w:8", "b", 0, 0, NULL);
+    struct ArrowSchema *kids[] = { &a, &b };
+    struct ArrowSchema top = mk("+s", "", 0, 2, kids);
+    ArRing *neg = NULL;
+    CHECK(ar_ring_new(&top, 1000, NULL, &neg, &R) == REPORT_INVALID &&
+          neg == NULL && strstr(R.error, "width -1") != NULL,
+          "a fixed_size_binary of width -1 makes no ring");
+  }
 
   /* two threads: one writes a ring of 256 rows, the other sends it to a
    * reader's ring through a feed. Every row the reader has is the row

@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -248,4 +249,56 @@ func TestCommitWakesReadersWithNoAllocation(t *testing.T) {
 	waitUntil(t, "the reader to see the writer go", func() bool {
 		return a.ConnectionState().State != "streaming"
 	})
+}
+
+// The lost time is from byte to byte: a message that comes slowly, a
+// part at a time, is read whole; a connection that gives no byte for
+// ring.FeedLost is an error.
+func TestFeedLostTimeIsFromByteToByte(t *testing.T) {
+	was := ring.FeedLost
+	ring.FeedLost = 300 * time.Millisecond
+	defer func() { ring.FeedLost = was }()
+	msg, err := ring.NewFeedRequest("feed/slow", -1, []string{"a", "b", "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := 0; i < len(msg); i += 10 { // 0.2 s between parts: 1 s and more in all
+			conn.Write(msg[i:min(i+10, len(msg))])
+			time.Sleep(200 * time.Millisecond)
+		}
+		time.Sleep(2 * time.Second) // and then no byte
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var buf []byte
+	began := time.Now()
+	got, _, err := readFeedMessage(conn, &buf, 0)
+	if err != nil || string(got) != string(msg) {
+		t.Fatalf("a message that came in %v, a part each 0.2 s: %v",
+			time.Since(began).Round(time.Millisecond), err)
+	}
+	if took := time.Since(began); took < 3*ring.FeedLost {
+		t.Fatalf("the message came in %v: the test wants one slower than "+
+			"three times the lost time", took)
+	}
+	began = time.Now()
+	_, _, err = readFeedMessage(conn, &buf, 0)
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("no byte for %v: %v", time.Since(began).Round(time.Millisecond), err)
+	}
 }
