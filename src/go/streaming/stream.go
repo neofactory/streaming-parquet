@@ -320,7 +320,6 @@ func (s *Stream) work() {
 			return
 		case <-s.wake:
 		case <-timer.C:
-			s.notifyReaders()
 			s.plan()
 		}
 		s.ring.LogLines() // what the ring's core said on the writer's goroutine
@@ -336,12 +335,11 @@ func (s *Stream) work() {
 }
 
 // workWait is how long the goroutine sleeps with no commit: half the
-// shortest time-driven interval of the files, and at most a second
-// (ring.FeedQuiet).
+// shortest time-driven interval of the files, and at most a second.
 func (s *Stream) workWait() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wait := ring.FeedQuiet
+	wait := time.Second
 	if s.pw != nil && s.pw.recording() {
 		for _, seconds := range []float64{s.pw.ckptSeconds, s.pw.rowGroupSeconds} {
 			if seconds > 0 {
@@ -890,7 +888,6 @@ func (s *Stream) cut(setLabel bool, label string) error {
 	if s.feed != nil {
 		return s.feed.cut(setLabel, label)
 	}
-	s.notifyReaders()
 	s.mu.Lock()
 	owed := false
 	if s.pw != nil {
@@ -1041,7 +1038,6 @@ func (s *Stream) Close() error {
 	close(s.stopWork)
 	s.workDone.Wait()
 	s.ring.LogLines() // the goroutine that logs them has stopped
-	s.notifyReaders()
 
 	s.io.Lock()
 	s.mu.Lock()
