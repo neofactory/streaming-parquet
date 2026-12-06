@@ -89,7 +89,7 @@ def _():
         while 'x/gopub' not in sp.list_streams(ROOT):
             assert time.monotonic() < deadline, "no ticket from the Go writer"
             time.sleep(0.05)
-        a = sp.connect('x/gopub', archive=ROOT)
+        a = sp.connect('x/gopub', input_archive=ROOT)
         deadline = time.time() + 20
         while time.time() < deadline:
             if a.connection_state().state == 'streaming' and a._newest_seq >= 0:
@@ -181,7 +181,7 @@ def _():
         [BIN, 'serve-rich', ROOT, 'x/rich-go', '1500', '5'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        a = sp.connect('x/rich-go', archive=ROOT)
+        a = sp.connect('x/rich-go', input_archive=ROOT)
         deadline = time.time() + 25
         while time.time() < deadline:
             if a.connection_state().state == 'streaming' and a._newest_seq >= 1499:
@@ -341,7 +341,7 @@ def _():
         f = t["files"][0]
         assert f["first_row"] == 0 and f["rows"] == t["archived_row"] + 1, t
         assert f["final_rows"] % 500 == 0 and os.path.exists(f["checkpoint"]), t
-        a = sp.connect('x/gopq', archive=ROOT)
+        a = sp.connect('x/gopq', input_archive=ROOT)
         while a.connection_state().state != 'streaming' and time.time() < deadline:
             time.sleep(0.05)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -390,7 +390,7 @@ def _():
     assert [os.path.basename(p[0]) for p in listed] == files, (listed, files)
     assert runs[0][1] == 0 and len({r[0] for r in runs}) == 1 and runs[0][0], runs
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    a = sp.connect('x/gocat', archive=ROOT)       # no writer: the archive alone
+    a = sp.connect('x/gocat', input_archive=ROOT)       # no writer: the archive alone
     rel = a.duckdb_archive(con)
     try:
         got = con.sql(f"SELECT count(*), count(DISTINCT n), min(n), max(n) "

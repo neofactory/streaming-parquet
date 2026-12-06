@@ -40,6 +40,13 @@ class Ownership:
         self.path = path
         self._fd = fd
 
+    def note(self, record):
+        """Write a new lock record: a reader with an output archive
+        takes the lock before it knows the run of the stream."""
+        if self._fd is not None:
+            os.ftruncate(self._fd, 0)
+            os.pwrite(self._fd, record, 0)
+
     def release(self):
         if self._fd is not None:
             os.close(self._fd)            # closing the descriptor drops the lock

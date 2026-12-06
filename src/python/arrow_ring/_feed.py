@@ -4,7 +4,7 @@ messages for a reader's ring.
 The core makes and reads every message; this module passes them. The
 streaming_parquet package moves them on a socket (_feed_server.py for
 a writer, _connect.py for a reader). The reader's two calls on its own
-ring are Ring.check_feed and Ring.apply_feed.
+ring are Ring.begin_feed (Ring.check_feed is its check) and Ring.apply_feed.
 """
 
 from ._binding import ffi, lib, _check, _report
@@ -54,10 +54,20 @@ def _take(out, n):
 
 # ---- the reader's side ----
 
+def first_row(ring):
+    """The row a reader asks for in its REQUEST: with the ring it has
+    from an earlier connection to this run of the writer, that ring's
+    next row; with no ring yet (None), -1, the writer's next row. The
+    rule is the core's (arrow_ring.h, THE LIVE FEED)."""
+    if ring is None:
+        return lib.ar_feed_first_row(ffi.NULL)
+    return ring.feed_first_row()
+
+
 def request(name, first_row=-1, columns=None):
     """The REQUEST message: the stream's name, the first row wanted
-    (-1: begin at the writer's next row) and the columns wanted, in the
-    order wanted (None: all)."""
+    (first_row() says which) and the columns wanted, in the order wanted
+    (None: all)."""
     keep = [ffi.new("char[]", c.encode("utf-8")) for c in columns or ()]
     out, n = ffi.new("void **"), ffi.new("int64_t *")
     r = _report()
