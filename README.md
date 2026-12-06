@@ -231,7 +231,7 @@ Three cores in C11 hold the rules, and each header is its specification:
 | The checkpoint format | `src/core/pqc.h` | The bytes of a checkpoint and of the objects of an open file; checkpoint versions; the copy of a file from a local dir to an archive; the assembly of a finished file from its checkpoint (which version, the checks, the order of the deletes); the parts of a multipart assembly in a bucket. |
 | The stream's rules | `src/core/sp.h` | The ticket, ownership, when a write is due, what the archive holds, a reader's and a view's rules, the catalog. |
 
-A core does no input and no output, calls no function of its host, and never waits. A call returns a status; the reason for a failure and the lines for the host's log come back in a `Report` the caller passed ([`src/core/report.h`](src/core/report.h)). The host (Python, Go, the DuckDB extension) does the files, the network, the waiting and the logging. A test reads the three headers and holds them to this rule (`tests/core/run_header_tests.py`).
+A core does no input and no output, calls no function of its host, and never waits. A call returns a status; the reason for a failure and the lines for the host's log come back in a `Report` the caller passed ([`src/core/report.h`](src/core/report.h)). The host (Python, Go, the C sender, the DuckDB extension) does the files, the network, the waiting and the logging. A test reads the three headers and holds them to this rule (`tests/core/run_header_tests.py`).
 
 ## Logging
 
@@ -261,6 +261,7 @@ Go: module `github.com/neofactory/streaming-parquet/src/go`, packages `ring`, `p
 - `src/core/` — the three C cores, `report.h`, their C tests and one Makefile
 - `src/python/` — the Python packages, each with its own README: [`arrow_ring`](src/python/arrow_ring/README.md), [`parquet_checkpoint`](src/python/parquet_checkpoint/README.md), [`streaming_parquet`](src/python/streaming_parquet/README.md)
 - `src/go/` — the Go module (`src/go/sync_core.py` copies the cores into it)
+- `src/c/` — the [C sender](src/c/README.md): a C program writes a stream and sends its rows, and a second process writes the files
 - `src/duckdb/` — the [DuckDB extension](src/duckdb/README.md) that reads unfinished files; `python3 -m streaming_parquet.install_extension` puts GitHub's build of it on a machine
 - `tests/` — the Python test scripts: unit, stress, and each language against the other
 - `docs/` — [what a checkpoint costs](docs/checkpoint-cost.md), [failure modes](docs/failure-modes.md)
