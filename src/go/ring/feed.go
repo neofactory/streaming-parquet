@@ -272,11 +272,12 @@ func (f *Feed) Close() {
 func (f *Feed) NextRow() int64 { return int64(C.ar_feed_next_row(f.c)) }
 
 // Hello is the HELLO message, in the feed's buffer: valid until the
-// feed's next call. schema: the bytes of the schema of the feed's
-// columns.
-func (f *Feed) Hello(revision int64, schema []byte) ([]byte, error) {
-	if C.ar_feed_hello(f.c, C.int64_t(revision), bytesPtr(schema),
-		C.int64_t(len(schema)), &f.out.msg, &f.out.len, f.rep) != C.REPORT_OK {
+// feed's next call. The core writes the schema of the feed's columns in
+// it (an Arrow IPC schema message), from the schema the ring was made
+// with.
+func (f *Feed) Hello(revision int64) ([]byte, error) {
+	if C.ar_feed_hello(f.c, C.int64_t(revision), &f.out.msg, &f.out.len,
+		f.rep) != C.REPORT_OK {
 		return nil, coreErr(f.rep)
 	}
 	return unsafe.Slice((*byte)(f.out.msg), int(f.out.len)), nil

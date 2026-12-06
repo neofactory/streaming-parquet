@@ -160,13 +160,13 @@ class Feed:
         """The row of the feed's next message."""
         return lib.ar_feed_next_row(self._c)
 
-    def hello(self, revision, schema):
+    def hello(self, revision):
         """The HELLO message, in the feed's buffer: valid until the
-        feed's next call. schema: the bytes of the schema of the feed's
-        columns."""
+        feed's next call. The core writes the schema of the feed's
+        columns in it (an Arrow IPC schema message), from the schema
+        the ring was made with."""
         r = self._report
-        _check(lib.ar_feed_hello(self._c, revision, ffi.from_buffer(schema),
-                                 len(schema), self._message, self._len, r), r)
+        _check(lib.ar_feed_hello(self._c, revision, self._message, self._len, r), r)
         return ffi.buffer(self._message[0], self._len[0])
 
     def next(self, revision):
