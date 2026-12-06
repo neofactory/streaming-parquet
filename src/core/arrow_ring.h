@@ -403,8 +403,11 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *            (ar_feed_begin). Body: the count of the feed's leaves (4 bytes);
  *            for each leaf 12 bytes (kind, flags, class, 0, the item
  *            size and the width as 4 bytes each); the length of the
- *            schema (4 bytes) and the schema, as bytes the two hosts
- *            read (an Arrow IPC schema message).
+ *            schema (4 bytes) and the schema: an Arrow IPC schema
+ *            message, which the core writes (ar_feed_hello) and the
+ *            reader's host reads with its Arrow library. It has the
+ *            fields of the feed with the metadata of each, and the
+ *            metadata of the schema when the feed has every field.
  *   ROWS     writer to reader, as rows are committed. The header's row
  *            and count: the rows [row, row + count). With count 0 the
  *            message carries the revision alone, and its row is -1: a
@@ -603,11 +606,10 @@ void ar_feed_close(ArFeed *feed);
 int64_t ar_feed_next_row(const ArFeed *feed);
 
 /* The HELLO message, made in the feed's buffer: *message is valid until
- * the feed's next call. schema: the host's bytes for the schema of the
- * feed's columns. */
-int ar_feed_hello(ArFeed *feed, int64_t revision, const void *schema,
-                  int64_t schema_len, const void **message, int64_t *len,
-                  Report *report);
+ * the feed's next call. The core writes the schema of the feed's
+ * columns in it, from the schema the ring was made with. */
+int ar_feed_hello(ArFeed *feed, int64_t revision, const void **message,
+                  int64_t *len, Report *report);
 
 /* The next ROWS message, made in the feed's buffer: the rows from the
  * feed's next row to the newest committed row, or as many of them as

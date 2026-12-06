@@ -45,6 +45,25 @@ static struct ArrowSchema mk(const char *format, const char *name,
 }
 
 
+/* 1 when the n bytes at p hold the text. */
+static int has_text(const void *p, int64_t n, const char *text) {
+  int64_t len = (int64_t)strlen(text);
+  for (int64_t i = 0; i + len <= n; i++)
+    if (memcmp((const char *)p + i, text, (size_t)len) == 0) return 1;
+  return 0;
+}
+
+/* 1 when the schema bytes of a HELLO are an encapsulated Arrow IPC
+ * message: the mark, the length of the rest, a multiple of 8 bytes. */
+static int is_ipc_message(const void *schema, int64_t n) {
+  const unsigned char *p = schema;
+  if (n < 16 || n % 8 != 0) return 0;
+  uint32_t len = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                 ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+  return p[0] == 0xFF && p[1] == 0xFF && p[2] == 0xFF && p[3] == 0xFF &&
+         (int64_t)len == n - 8;
+}
+
 /* Rows [lo, lo + n) of src, appended to dst at row number `at`. */
 static int feed(ArRing *src, ArRing *dst, int64_t lo, int64_t n, int64_t at) {
   ArChunkCursor *cur = NULL;
@@ -384,18 +403,20 @@ static void feed_tests(void) {
           "feed: a request for row -2 is refused");
   }
 
-  /* HELLO: the row the feed begins at, the leaves, the host's schema bytes */
+  /* HELLO: the row the feed begins at, the leaves, the schema bytes */
   {
     const void *msg = NULL, *schema = NULL;
     int64_t len = 0, schema_len = 0;
-    OK(ar_feed_hello(f, 5, "the schema", 10, &msg, &len, &R), NULL, "feed: hello");
+    OK(ar_feed_hello(f, 5, &msg, &len, &R), NULL, "feed: hello");
     ArFeedHeader h;
     OK(ar_feed_header(msg, &h, &R), NULL, "feed: hello header");
     CHECK(h.kind == AR_FEED_HELLO && h.row == 20 && h.revision == 5 &&
           h.body_bytes == len - AR_FEED_HEADER_BYTES, "feed: the HELLO header");
     OK(ar_feed_hello_read(msg, len, &schema, &schema_len, &R), NULL, "feed: hello_read");
-    CHECK(schema_len == 10 && memcmp(schema, "the schema", 10) == 0,
-          "feed: HELLO carries the schema bytes");
+    CHECK(is_ipc_message(schema, schema_len) &&
+          has_text(schema, schema_len, "tv") && has_text(schema, schema_len, "servo") &&
+          has_text(schema, schema_len, "samples") && has_text(schema, schema_len, "big"),
+          "feed: HELLO carries the schema of every column");
     OK(ar_feed_check(rd, msg, len, &R), rd, "feed: the reader's ring has the leaves");
     ArRing *other = mixed_ring(8, 1);
     CHECK(ar_feed_check(other, msg, len, &R) == REPORT_REFUSED &&
@@ -569,7 +590,13 @@ static void feed_tests(void) {
     ArFeed *pf = open_feed(w, -1, cols, 2, 0, REPORT_OK);
     const void *msg = NULL;
     int64_t len = 0;
-    OK(ar_feed_hello(pf, 1, NULL, 0, &msg, &len, &R), NULL, "feed: hello, two columns");
+    OK(ar_feed_hello(pf, 1, &msg, &len, &R), NULL, "feed: hello, two columns");
+    const void *two = NULL;
+    int64_t two_len = 0;
+    OK(ar_feed_hello_read(msg, len, &two, &two_len, &R), NULL, "feed: hello_read, two columns");
+    CHECK(is_ipc_message(two, two_len) && has_text(two, two_len, "label") &&
+          has_text(two, two_len, "servo") && !has_text(two, two_len, "samples"),
+          "feed: HELLO carries the schema of the two columns");
     OK(ar_feed_check(part, msg, len, &R), part, "feed: the ring of two columns");
     CHECK(ar_feed_check(rd, msg, len, &R) == REPORT_REFUSED,
           "feed: the ring of all columns is not the feed's");
@@ -654,7 +681,7 @@ static void feed_tests(void) {
     ArFeed *hf = open_feed(w, -1, NULL, 0, 0, REPORT_OK);
     const void *hello = NULL;
     int64_t hello_len = 0;
-    OK(ar_feed_hello(hf, 1, "schema", 6, &hello, &hello_len, &R), NULL, "feed: hello");
+    OK(ar_feed_hello(hf, 1, &hello, &hello_len, &R), NULL, "feed: hello");
     void *kept = malloc((size_t)hello_len);   /* the feed's buffer is reused */
     memcpy(kept, hello, (size_t)hello_len);
     hello = kept;

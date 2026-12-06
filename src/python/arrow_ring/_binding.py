@@ -171,9 +171,8 @@ int ar_feed_open(ArRing *ring, const ArFeedRequest *request,
                  int64_t buffer_bytes, ArFeed **out, Report *report);
 void ar_feed_close(ArFeed *feed);
 int64_t ar_feed_next_row(const ArFeed *feed);
-int ar_feed_hello(ArFeed *feed, int64_t revision, const void *schema,
-                  int64_t schema_len, const void **message, int64_t *len,
-                  Report *report);
+int ar_feed_hello(ArFeed *feed, int64_t revision, const void **message,
+                  int64_t *len, Report *report);
 int ar_feed_next(ArFeed *feed, int64_t revision, const void **message,
                  int64_t *len, int64_t *rows, Report *report);
 """
