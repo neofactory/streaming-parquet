@@ -127,7 +127,9 @@ typedef struct ArRingOptions {
 /* Create a ring for `schema` (a struct-typed ArrowSchema whose children
  * are the columns). capacity = rows; it is the total loss-free budget
  * for every consumer — size it 2x the working need. The schema is
- * deep-copied; the caller's ArrowSchema is released per C-interface
+ * deep-copied, with its metadata and each field's (the schema of a
+ * live feed's HELLO has them; the schema of the rows a consumer gets
+ * has none); the caller's ArrowSchema is released per C-interface
  * rules. opts may be NULL for defaults.
  *
  * Type surface (REPORT_UNSUPPORTED otherwise, naming the field):
