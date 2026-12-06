@@ -3,7 +3,7 @@
 Run:  python3 packages/streaming_parquet/run_go_streaming_compat.py
 
 Full-stack, hermetic: a scratch file root carries the tickets
-(<root>/streams/<name>.json); real Flight carries the batches; both
+(<root>/streams/<name>.json); the real live feed carries the rows; both
 directions cross the
 language boundary:
 
@@ -255,7 +255,8 @@ def _():
             time.sleep(0.05)
         text = open(path).read()
         t = _core.ticket_from_text(text)
-        assert t["name"] == 'x/goticket' and t["port"] > 0 and t["run"], t
+        assert t["name"] == 'x/goticket' and t["feed_port"] > 0 and t["run"], t
+        assert t["port"] is None and '"port": null, "feed_port": ' in text, text
         assert t["beat_seconds"] == 60 and t["stale_after"] == 180, t
         assert t["revision"] == 1, t
         assert t["files"] == [] and t["unfinished"] == [], t

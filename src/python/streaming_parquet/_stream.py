@@ -6,7 +6,7 @@ A stream gets its rows from one source:
 
   this program's writes   create_stream() made it. It has a ticket
                           heartbeat in the archive, serves its rows to
-                          other programs (Flight), and writes the
+                          other programs (the live feed), and writes the
                           parquet files.
   the writer, elsewhere   connect() made it. A feed (_connect._Feeder)
                           pulls the writer's rows into a ring of its
@@ -26,13 +26,14 @@ threads inside the library to forward the data, write the files, and
 do everything slow; cut() triggers them too. A reader, in any thread,
 calls one of the read calls, and it all just works.
 
-How commit triggers the work (_publish): compare the committed count
-with three cursors and submit at most one task per kind to the worker
-pool -- the Flight push, the parquet write or tail checkpoint, the
-archive pass. The push task sends everything from the Flight cursor to
-the committed count at the moment it runs, and commit submits it only
-when none is waiting, so a slow sink gets fewer, larger batches and a
-fast sink gets a row per push, with nothing configured. The time-driven
+How commit triggers the work (_publish): wake the connections of the
+stream's readers (the live feed: _feed_server.py), then compare the
+committed count with the files' cursors and submit at most one task per
+kind to the worker pool -- the parquet write or tail checkpoint, the
+archive pass. A reader's connection sends everything from its next row
+to the committed count at the moment it runs, so a slow reader gets
+fewer, larger messages and a fast one gets a message per commit, with
+nothing configured. The time-driven
 work on a quiet stream (the tail checkpoint, the next archive pass, the
 ticket beat) runs on the stream's heartbeat thread, which wakes on the
 shortest of its intervals. Slow operations never run on a caller's
@@ -83,7 +84,7 @@ class Stream:
     #: time-due checks, whatever the intervals say
     HEARTBEAT_MAX_WAIT_S = 60.0
 
-    def __init__(self, name, schema, flight_server, port, run,
+    def __init__(self, name, schema, feed_server, port, run,
                  memory=None, parquet=None, archive=None, local_dir=None,
                  writer=None,
                  owner=None, make_writer=None, nowhere=None, publish=True,
@@ -99,7 +100,7 @@ class Stream:
         that writes no parquet, and `claim()` takes it when the stream
         is published or starts a file. `publish`: other processes can
         find and read the stream; create_stream has registered it with
-        the Flight server."""
+        the live feed's server (`feed_server`, at `port`)."""
         memory = memory or MemoryOptions()
         self.name = name
         # the source of the rows: this program's writes
@@ -121,8 +122,8 @@ class Stream:
         # must do no output: the ring keeps the lines its core makes
         # for the log, and the heartbeat thread logs them.
         self._ring.hold_lines = True
-        self._flight_server = flight_server
-        self._port = port
+        self._feed_server = feed_server
+        self._port = port                # the live feed's
         self._ticket_root = archive
         # The run: this writer's start time, one per publisher
         # incarnation. A subscriber that sees it change knows the seq
@@ -186,8 +187,9 @@ class Stream:
                        f"the stream is local + direct-ticket only")
         # The ticket: written by _write_ticket only, under its own lock,
         # right after each archive pass and catalog write and at least every
-        # beat. `revision` counts this run's ticket writes; every Flight
-        # batch carries it, so a live reader knows at once to re-read.
+        # beat. `revision` counts this run's ticket writes; every message
+        # of the live feed carries it, so a live reader knows at once to
+        # re-read.
         self._ticket_lock = threading.Lock()
         self._revision_cond = threading.Condition()
         self._ticket_revision = 0
@@ -479,8 +481,8 @@ class Stream:
             _diag.info(f"[{self.name}] first ticket published: "
                        f"{self._ticket_root}/tickets/{self.name} -> "
                        f"{ticket}")
-        # A waiting reader answers at once with the new revision.
-        self._flight_server.notify(self.name)
+        # The readers are told of the new revision at once.
+        self._feed_server.notify(self.name)
         return True
 
     def _ticket_state(self):
@@ -500,7 +502,7 @@ class Stream:
         # before `files` knows
         unfinished = [f["checkpoint"] for f in files]
         return {"name": self.name, "host": _get_local_ip(),
-                "port": self._port, "run": self._run,
+                "feed_port": self._port, "run": self._run,
                 "beat_seconds": self._beat_seconds,
                 "stale_after": self._stale_after,
                 "checkpoint_seconds": self._checkpoint_seconds,
@@ -530,7 +532,7 @@ class Stream:
 
     def publish(self):
         """Let other processes find the stream (its ticket in the archive)
-        and read it (the Flight server). Takes the stream's writer lock;
+        and read it (the live feed). Takes the stream's writer lock;
         raises, naming the holder, when another writer has it."""
         if self._connected:
             self._refuse_write("publish")
@@ -540,15 +542,15 @@ class Stream:
         with self._ticket_lock:
             if self._published:
                 return
-            self._flight_server.register_stream(self.name, self.schema, self)
+            self._feed_server.register_stream(self.name, self.schema, self)
             self._published = True
             self._ticket_last_state = None      # the next write goes to the archive
         _diag.info(f"[{self.name}] published")
         self._write_ticket()
 
     def unpublish(self):
-        """Make the stream internal: its ticket is deleted and the Flight
-        server stops serving it. A connected reader sees what it sees
+        """Make the stream internal: its ticket is deleted and the live
+        feed stops serving it. A connected reader sees what it sees
         when a writer closes. Code in this process still reads it."""
         if self._connected:
             self._refuse_write("unpublish")
@@ -562,7 +564,7 @@ class Stream:
                 except Exception as e:
                     _diag.error(f"[{self.name}] ticket delete failed on "
                                 f"unpublish: {e}")
-        self._flight_server.unregister_stream(self.name)
+        self._feed_server.unregister_stream(self.name)
         _diag.info(f"[{self.name}] unpublished")
 
     # --- writing: the fast path -----------------------------------------------
@@ -578,9 +580,10 @@ class Stream:
 
     def commit(self):
         """Freeze allocated rows: visible to readers at once. Then the
-        publish step (memory writes and queue puts): the Flight push, the
-        parquet write when due, the archive pass when due are submitted to
-        the worker pool. Nothing slow runs here."""
+        publish step (memory writes and queue puts): the readers'
+        connections are woken, and the parquet write when due and the
+        archive pass when due are submitted to the worker pool. Nothing
+        slow runs here."""
         if self._connected:
             self._refuse_write("commit")
         count = self._ring.commit()
@@ -636,13 +639,13 @@ class Stream:
     def _publish(self):
         """Compare counts; submit at most one task per kind. Pointer work
         and queue puts, microseconds. Called by commit, append, cut, and
-        the heartbeat thread for the time-due part. Flight readers pull
-        (see _flight_server): a commit only wakes the ones waiting."""
+        the heartbeat thread for the time-due part. A commit only wakes
+        the readers' connections (see _feed_server)."""
         committed = self._ring.newest_seq + 1
         if self._ring.lines_held:
             self._heartbeat_wake.set()   # the heartbeat thread logs them
-        if self._flight_server is not None:
-            self._flight_server.notify(self.name)
+        if self._feed_server is not None:
+            self._feed_server.notify(self.name)
         with self._lock:
             write = self._files.committed(committed)
             archive_pass = self._archive_pass_due()
@@ -1178,10 +1181,10 @@ class Stream:
             self._heartbeat.join(timeout=2.0)
         step("heartbeat", t0)
 
-        if self._flight_server is not None:
+        if self._feed_server is not None:
             t0 = time.monotonic()
             try:
-                self._flight_server.unregister_stream(self.name)
+                self._feed_server.unregister_stream(self.name)
             except Exception:
                 pass
             step("unregister", t0)

@@ -1,11 +1,11 @@
 """Pipeline tests for arrow_ring: parquet files, the DuckDB
 archive+memory union view (the watermark seam, under a live writer), and
-a real Arrow Flight loopback over gRPC.
+the live feed's messages over a real socket.
 
 Run:  python3 packages/arrow_ring/run_pipeline_tests.py
 
 These prove the platform end-to-end before streaming_parquet builds on it:
-ring -> record set -> parquet row groups -> DuckDB, ring -> Flight ->
+ring -> record set -> parquet row groups -> DuckDB, ring -> live feed ->
 ring, and the single-view invariant (every seq exactly once across the
 flush seam, no duplicates, no gaps).
 """
@@ -20,7 +20,6 @@ import traceback
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.flight as fl
 import pyarrow.parquet as pq
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -222,36 +221,78 @@ def test_dynamic_relation_standing_view():
             assert con.sql("SELECT max(seq) FROM live").fetchall()[0][0] == i
 
 
-# ---- Flight loopback: the real wire -----------------------------------------
+# ---- the live feed on loopback: the real wire -------------------------------
 
-def test_flight_loopback_ring_to_ring():
-    """Ring A served over real gRPC Flight; ring B ingests the stream.
-    This is telemetry's remote-subscriber path minus ticket discovery."""
+def test_live_feed_loopback_ring_to_ring():
+    """Ring A's rows go to ring B as the live feed's messages, over a
+    real TCP socket, while A's writer commits. This is the remote
+    reader's path of streaming_parquet minus ticket discovery."""
+    import socket
+    from arrow_ring import _feed
     a = Ring(SCHEMA, capacity=256)
     fill(a, 150)
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
 
-    class Server(fl.FlightServerBase):
-        def __init__(self):
-            super().__init__('grpc://127.0.0.1:0')
+    def read(sock, n):
+        got = bytearray()
+        while len(got) < n:
+            part = sock.recv(n - len(got))
+            assert part, "the connection closed"
+            got += part
+        return got
 
-        def do_get(self, context, ticket):
-            rel = all_rows(a)
-            table = rel.table       # zero-copy of pinned ring memory
-            rel.release()           # table's refcounts keep memory alive
-            return fl.RecordBatchStream(table)
+    def read_message(sock):
+        head = read(sock, _feed.HEADER_BYTES)
+        h = _feed.header(head)
+        return head + read(sock, h.body_bytes), h
 
-    server = Server()
+    done = threading.Event()
+
+    def serve():
+        sock, _ = listener.accept()
+        with sock:
+            message, _ = read_message(sock)
+            request = _feed.Request(message, len(message))
+            feed = _feed.Feed(a, request, 4096)   # a small buffer: several messages
+            sock.sendall(feed.hello(1, SCHEMA.serialize().to_pybytes()))
+            while not done.is_set() or feed.next_row <= a.newest_seq:
+                message, rows = feed.next(1)
+                if rows:
+                    sock.sendall(message)
+                else:
+                    time.sleep(0.001)
+            feed.close()
+            request.close()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
     try:
-        client = fl.connect(f'grpc://127.0.0.1:{server.port}')
-        got = client.do_get(fl.Ticket(b'hot')).read_all()
-        b = Ring(SCHEMA, capacity=256)
-        b.append_table(got)
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(_feed.request("hot", 0))
+            hello, h = read_message(sock)
+            assert h.kind == _feed.HELLO and h.row == 0
+            schema = pa.ipc.read_schema(pa.py_buffer(_feed.hello_schema(hello, len(hello))))
+            assert schema.equals(SCHEMA)
+            b = Ring(schema, capacity=256)
+            b.check_feed(hello, len(hello))
+            fill(a, 50, start=150)                # the writer goes on
+            done.set()
+            messages = 0
+            while b.newest_seq < 199:
+                message, h = read_message(sock)
+                assert h.kind == _feed.ROWS and h.row == b.newest_seq + 1
+                b.apply_feed(message, len(message))
+                messages += 1
+            assert messages > 1
         with all_rows(b) as rs_b:
             with all_rows(a) as rs_a:
                 assert rs_b.table.to_pylist() == rs_a.table.to_pylist()
         assert b.read_row(149).label == 'v149'
     finally:
-        server.shutdown()
+        done.set()
+        server.join(timeout=5.0)
+        listener.close()
 
 
 def main():

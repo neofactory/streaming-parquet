@@ -9,7 +9,7 @@
  * ArrowSchema; batches come in as ArrowArray; record sets go out as
  * ArrowArrayStream. No types are invented at this boundary, which is
  * what lets Python/Go/Rust/C++ bindings stay thin and lets DuckDB,
- * Flight, IPC, and parquet writers consume the ring directly.
+ * IPC and parquet writers consume the ring directly.
  *
  * Threading contract: ONE writer thread per ring (ar_row_*, ar_set_*,
  * ar_commit, ar_append_*). Any number of reader threads (ar_get_*,
@@ -196,8 +196,8 @@ int ar_commit(ArRing *ring, int64_t *out_committed_count, Report *report);
  * otherwise). This is the memcpy path: per fixed-width leaf one or two
  * memcpys (ring wrap), per var-width leaf one data memcpy plus an O(n)
  * offset rebase, bitmaps memcpy when the landing slot is 8-aligned and
- * shift-copied when not. Auto-commits. THIS is how a received Flight/
- * IPC stream enters the ring. A row whose slot a pin holds: REPORT_BLOCKED,
+ * shift-copied when not. Auto-commits. THIS is how a received IPC
+ * stream enters the ring. A row whose slot a pin holds: REPORT_BLOCKED,
  * and no row of the batch is taken. The rows whose slots the batch
  * uses leave the readable window (ar_oldest_seq) before the copy
  * begins, in one step with the look for a pin; the new rows are
@@ -315,7 +315,7 @@ int64_t ar_recordset_hi (const ArRecordSet *rs);  /* one past the last  */
 /* Export the set as an ArrowArrayStream of zero-copy record batches.
  * Chunk boundaries: the physical ring wrap plus var-width segment
  * boundaries / rewrite discontinuities. THIS is the universal egress:
- * hand the stream to DuckDB's C API, a Flight DoGet writer, an IPC
+ * hand the stream to DuckDB's C API, an IPC
  * file writer, a parquet writer, or import it into pyarrow/arrow-go/
  * arrow-rs. The stream (and each batch it yields) holds the pin's
  * references; releasing the stream after the record set is safe.
@@ -332,8 +332,8 @@ void ar_recordset_release(ArRecordSet *rs);
 
 /* Hand off: drop the CALLER's reference without dropping the pin. The
  * pin then lives exactly as long as the exported stream/batches do and
- * releases itself when the last consumer releases (e.g. when a Flight
- * push or parquet write task finishes with the batch). For fire-and-
+ * releases itself when the last consumer releases (e.g. when a
+ * parquet write task finishes with the batch). For fire-and-
  * forget publish paths. Call exactly one of release/detach. */
 void ar_recordset_detach(ArRecordSet *rs);
 
@@ -454,6 +454,14 @@ typedef enum {
 #define AR_FEED_LOST_SECONDS 10.0
 #define AR_FEED_SEND_SECONDS 30.0
 #define AR_FEED_PIN_SECONDS 30.0
+
+/* The numbers above, for a host that does not compile this header (the
+ * Python package). */
+typedef struct {
+  int32_t header_bytes;
+  double quiet_seconds, lost_seconds, send_seconds, pin_seconds;
+} ArFeedNumbers;
+void ar_feed_numbers(ArFeedNumbers *out);
 
 /* What a header says. */
 typedef struct {

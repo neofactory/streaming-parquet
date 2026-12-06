@@ -127,6 +127,52 @@ int ar_from_wire(ArRing *ring, const ArWireMap *map,
 int ar_to_wire(const ArRing *ring, const ArWireMap *map, int64_t seq,
                void *frame, int64_t frame_len, Report *report);
 void ar_test_set_clock(int fixed, double wall, double mono);
+typedef struct {
+  int32_t header_bytes;
+  double quiet_seconds, lost_seconds, send_seconds, pin_seconds;
+} ArFeedNumbers;
+void ar_feed_numbers(ArFeedNumbers *out);
+typedef struct {
+  int32_t kind;
+  int64_t body_bytes;
+  int64_t row;
+  int64_t revision;
+  int64_t rows;
+} ArFeedHeader;
+int ar_feed_header(const void *header, ArFeedHeader *out, Report *report);
+void ar_feed_free(void *message);
+int ar_feed_request(const char *name, int64_t first_row,
+                    const char *const *columns, int32_t n_columns,
+                    void **out, int64_t *out_len, Report *report);
+int ar_feed_hello_read(const void *message, int64_t len,
+                       const void **schema, int64_t *schema_len,
+                       Report *report);
+int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
+                  Report *report);
+int ar_feed_apply(ArRing *ring, const void *message, int64_t len,
+                  Report *report);
+int ar_feed_error_read(const void *message, int64_t len, const char **text,
+                       int64_t *text_len, Report *report);
+typedef struct ArFeedRequest ArFeedRequest;
+int ar_feed_request_read(const void *message, int64_t len,
+                         ArFeedRequest **out, Report *report);
+void ar_feed_request_free(ArFeedRequest *request);
+const char *ar_feed_request_name(const ArFeedRequest *request);
+int64_t ar_feed_request_first_row(const ArFeedRequest *request);
+int32_t ar_feed_request_column_count(const ArFeedRequest *request);
+const char *ar_feed_request_column(const ArFeedRequest *request, int32_t i);
+int ar_feed_error(const char *text, void **out, int64_t *out_len,
+                  Report *report);
+typedef struct ArFeed ArFeed;
+int ar_feed_open(ArRing *ring, const ArFeedRequest *request,
+                 int64_t buffer_bytes, ArFeed **out, Report *report);
+void ar_feed_close(ArFeed *feed);
+int64_t ar_feed_next_row(const ArFeed *feed);
+int ar_feed_hello(ArFeed *feed, int64_t revision, const void *schema,
+                  int64_t schema_len, const void **message, int64_t *len,
+                  Report *report);
+int ar_feed_next(ArFeed *feed, int64_t revision, const void **message,
+                 int64_t *len, int64_t *rows, Report *report);
 """
 ffi.cdef(_CDEF)
 
@@ -567,6 +613,28 @@ class Ring:
     def append_table(self, table):
         for batch in table.to_batches():
             self.append_batch(batch)
+
+    # ---- the live feed (arrow_ring.h: THE LIVE FEED; _feed.py) -----------------
+
+    def check_feed(self, hello, length):
+        """Raises unless this ring, which a reader made from a HELLO
+        message's schema, has the leaves the HELLO (the first `length`
+        bytes of the buffer `hello`) lists."""
+        r = _report()
+        _check(lib.ar_feed_check(self._c, ffi.from_buffer(hello), length, r), r)
+
+    def apply_feed(self, message, length):
+        """Put the rows of a ROWS message (the first `length` bytes of
+        the buffer `message`) into the ring, at the row numbers the
+        message gives, and commit them. The ring's writer thread calls
+        it. PinStalledError when a pin holds a slot the rows need: the
+        ring is as it was, and the caller waits and calls again with
+        the same message."""
+        wr = self._wr
+        st = lib.ar_feed_apply(self._c, ffi.from_buffer(message), length, wr)
+        if wr.lines or wr.dropped:
+            self._lines.take(wr)         # a jump in the row numbers makes a line
+        _check(st, wr)
 
     # ---- wire frames (packed PLC/probe packets) ----------------------------------
 

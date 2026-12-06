@@ -167,22 +167,27 @@ each time: O(n^2)); assemble once.
 - Each ring keeps a monotonic seq per row. It never wraps; the ring's
   rows only set how far back is readable. Rings of different sizes share
   the same seq axis.
-- Readers pull. A Flight DoGet with the ticket `<name>@<from_seq>` (or
-  `<name>@<from_seq>:col1,col2`) answers once: the committed rows from
-  that seq to the newest as one batch, or, after a second with no new
-  row, an empty batch. The reader appends and asks again from the seq
-  it reached; the next request is the acknowledgment. GetFlightInfo's
-  TotalRecords is the committed row count, where a new reader starts.
-  The publisher keeps no state per reader, so a reader that stops
-  asking leaves nothing behind, and no reader can hold the writer
-  (`_flight_server.py` says why a pull and not a pushed stream).
-- Each wire batch carries two numbers in its Flight app_metadata, 16
-  bytes LE: the origin seq of its first row (-1 for an empty batch), then
-  the ticket revision. An answer carries the revision current when it
-  was made, and a waiting request answers at once when the ticket
-  changes, so a live reader knows within a round trip to re-read the
-  ticket. Readers also accept the older 8-byte form (seq
-  only). connect()
+- The live feed. A writer's process listens on one TCP port, which
+  the ticket names (`feed_port`). A reader connects and sends a REQUEST
+  message: the stream's name, the first row it wants (a new reader: the
+  writer's next row) and, if it wants a subset, the columns. The writer
+  answers with a HELLO message (the schema, and the row the feed begins
+  at) and then sends a ROWS message for each commit. While a message is
+  being written to a slow reader, later commits collect and go in the
+  next message. After a second with no row the writer sends a ROWS
+  message with no rows; a reader that gets no message for ten seconds
+  calls the writer lost and connects again. The ring's C core makes and
+  reads every message (`src/core/arrow_ring.h`: THE LIVE FEED says the
+  bytes); the hosts move them. Each reader has one buffer at the writer
+  and no queue. A pin is held for the copy into that buffer alone, never
+  during a write to the socket, so no reader can hold the writer
+  (`_feed_server.py`). Until 2026-12 the rows went by Arrow Flight; a
+  reader now waits, and says so, when a ticket has no `feed_port`.
+- Each message's header carries the row number of its first row and
+  the ticket revision. A message carries the revision current when it
+  was made, and a new revision is sent at once, with no rows if there
+  are none, so a live reader knows at once to re-read the ticket.
+  connect()
   starts the subscriber's ring at that number and stays on the
   PUBLISHER's seq axis. On reconnect or drop, a batch number past the
   local head is a gap: jump forward, loudly (the ring's readable
@@ -270,7 +275,7 @@ and says so; it never answers with rows missing. With the default ring
 of two row groups the ring always holds the unfinished row group, so
 the view reads finished row groups from the archive, each once, and never
 the rows a checkpoint adds. This is the same for a remote reader, whose
-ring is fed over Flight, and for the process that writes the stream.
+ring is fed by the writer's live feed, and for the process that writes the stream.
 
 **The scan of the ring.** A query reads the ring a chunk at a time and
 holds the rows of the chunk it reads. The writer cannot reuse a row that
@@ -378,7 +383,7 @@ chain applies; the public bucket needs none.
 
 | reader | needs | sees |
 |---|---|---|
-| `connect()` + `duckdb_all` on the publisher's network | the archive + Flight | the catalog, the unfinished files, memory: every row, the live edge in its own ring |
+| `connect()` + `duckdb_all` on the publisher's network | the archive + the live feed | the catalog, the unfinished files, memory: every row, the live edge in its own ring |
 | `connect()` + `duckdb_archive` anywhere | the archive, read-only credentials | every row the archive holds, current within a beat |
 | plain DuckDB | the archive | finished files, through `ATTACH 'ducklake:sqlite:<archive>/streams/<name>/catalog.sqlite'` |
 | `live_table()` on the writer's machine | local disk | everything up to the local checkpoint |
@@ -628,7 +633,7 @@ s.start_parquet("O0019"); s.stop_parquet()   # parquet on and off, stream live
 
 r = sp.connect(name, archive=...)    # a Stream too. In the writer's program:
                                      # the writer's ring, zero copies.
-                                     # Elsewhere: a ring fed by Flight.
+                                     # Elsewhere: a ring the writer's live feed fills.
 r.newest_row().tv                    # one row, attribute per column
 for row in r.cursor(): ...           # the rows this reader has not seen
 t = r.arrow_table(rows=1000)         # the newest 1000 rows, zero copy;
@@ -656,7 +661,7 @@ three `duckdb_*` views), the sequence calls and `ring` on a reader, the
 `archive` field in the ticket.
 
 **Published or internal.** A published stream (the default) has a
-ticket in the archive, so other processes find it, and the Flight server
+ticket in the archive, so other processes find it, and the live feed
 serves it, so they read it. An internal stream (`publish=False`) has
 neither: only code in its own process reads it, with `connect(name)` or
 the `Stream` object. It can still write parquet, and its own views read
@@ -743,7 +748,7 @@ and the catalog are the same code. What it does not have yet is in the
 repository README ("Not yet the same").
 
 It works with this module: the same tickets in the archive, the same
-Flight requests, the same files. There is no server role, only the two
+live feed, the same files. There is no server role, only the two
 calls, as here.
 
 ```go
@@ -798,7 +803,7 @@ st := r.ConnectionState()             // st.State, st.Reason; nil on s
 streaming.Close()                     // every stream of the process
 ```
 
-`streaming.SetLogger(logger)` and `streaming.SetFlightAddress(":8815")`
+`streaming.SetLogger(logger)` and `streaming.SetFeedAddress(":8815")`
 are set before the first stream or reader.
 
 It is built on the other two Go packages, `ring` and `pqc` (pqarrow

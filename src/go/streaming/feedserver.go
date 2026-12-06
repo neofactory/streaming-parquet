@@ -326,13 +326,14 @@ func (f *feedFace) serve(conn net.Conn) {
 	defer feed.Close()
 	defer lf.remove(c)
 
-	hello, err := feed.Hello(s.ticketRevision.Load(), schema)
+	revision := s.ticketRevision.Load()
+	hello, err := feed.Hello(revision, schema)
 	if err == nil {
 		conn.SetWriteDeadline(time.Now().Add(ring.FeedSend))
 		_, err = conn.Write(hello)
 	}
 	if err == nil {
-		err = lf.rows(c, feed)
+		err = lf.rows(c, feed, revision)
 	}
 	select {
 	case <-c.stop: // the stream closed: nothing to say
@@ -345,26 +346,29 @@ func (f *feedFace) serve(conn net.Conn) {
 }
 
 // rows sends the reader its rows until the connection fails or the
-// stream closes. In the loop: no lock, no allocation.
-func (lf *liveFeed) rows(c *feedConn, feed *ring.Feed) error {
+// stream closes. told: the ticket revision the reader has. In the loop:
+// no lock, no allocation.
+func (lf *liveFeed) rows(c *feedConn, feed *ring.Feed, told int64) error {
 	s := lf.stream
 	timer := time.NewTimer(ring.FeedQuiet)
 	defer timer.Stop()
 	sent := time.Now()
 	for {
-		msg, rows, err := feed.Next(s.ticketRevision.Load())
+		revision := s.ticketRevision.Load()
+		msg, rows, err := feed.Next(revision)
 		if err != nil {
 			return err
 		}
 		now := time.Now()
-		if rows > 0 || now.Sub(sent) >= ring.FeedQuiet {
-			// no row for FeedQuiet: the message has the revision alone,
-			// and tells the reader that the writer is there
+		if rows > 0 || revision != told || now.Sub(sent) >= ring.FeedQuiet {
+			// With no row the message has the revision alone: the ticket
+			// changed, or nothing was sent for FeedQuiet and the reader
+			// is told that the writer is there.
 			c.conn.SetWriteDeadline(now.Add(ring.FeedSend))
 			if _, err := c.conn.Write(msg); err != nil {
 				return err
 			}
-			sent = now
+			sent, told = now, revision
 			if rows > 0 {
 				continue // rows committed during the write go now
 			}

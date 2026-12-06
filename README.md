@@ -19,7 +19,7 @@ Write live streams directly into big, query-ready Parquet row groups while local
 
 - **Parquet checkpointing (`parquet_checkpoint`):** Periodically write a small checkpoint footer alongside the in-progress Parquet file. Read them together before the file is complete, or recover into a standard Parquet file.
 - **Arrow ring buffer (`arrow_ring`):** Write into a zero-copy, recycling column-major buffer in memory. Committed rows are immutable while pinned.
-- **Arrow Flight streaming:** Pull live batches into a local ring from any remote reader, using the archive for discovery with no broker.
+- **The live feed:** A remote reader connects to the writer and is sent each commit's rows into a local ring, using the archive for discovery with no broker.
 - **DuckDB integration:** Query live data plus the archive in one SQL view. Each query sees the latest data when it starts. During queries, DuckDB pins ring spans for under a millisecond.
 
 `streaming_parquet` ties these pieces together over shared C cores with thin bindings in Python and Go, plus a DuckDB extension. `arrow_ring` and `parquet_checkpoint` also stand on their own.
@@ -62,7 +62,7 @@ con.sql(f"SELECT avg(volts) FROM {view.name}").fetchall()    # archive + open fi
 ## Architecture at a glance
 
 ```text
-  Writer ──► arrow_ring (hot memory) ──► Arrow Flight (pull) ──► Remote readers
+  Writer ──► arrow_ring (hot memory) ──► the live feed (a socket) ──► Remote readers
                   │
                   ▼ (async, off the write thread)
         parquet_checkpoint (open file: immutable chunks + versioned .ckpt footer)
@@ -102,8 +102,8 @@ A `cut()` ends the open file and archives it at once: it does not wait for the i
 | **Stream** | A named, Arrow-schema sequence of rows with one writer and any number of readers. Also the one object of the API (`Stream`): a program writes a stream (`create_stream`) or reads it (`connect`), and both calls return the same class with the same read calls. |
 | **Archive** | A whole S3 bucket or a directory, where readers find a stream: it holds the tickets, the open checkpoints, the finished `.parquet` files, and the catalogs. No broker needed. "To archive" is to copy rows there. |
 | **Local dir** | A directory on the writer's own disk (`local_dir=`). When a stream has one, its files are written there first and copied to the archive every `archive_seconds`. |
-| **Ticket** | Small JSON file in `<archive>/tickets/<name>.json` advertising the live writer, its Flight endpoint, open checkpoints, and catalog version. Its members are listed in `src/core/sp.h`. A reader also takes the names three members had before 2026-12 (`stored_row`, `stored_at`, `upload_seconds`), so it reads the ticket of an older writer; those names are read until 2027-12-04. |
-| **Published / internal** | A published stream has a ticket and is served over Flight, so other processes find and read it. An internal stream has neither: only its own process reads it. |
+| **Ticket** | Small JSON file in `<archive>/tickets/<name>.json` advertising the live writer, the port of its live feed, open checkpoints, and catalog version. Its members are listed in `src/core/sp.h`. Until 2026-12 a writer sent its live rows by Arrow Flight and its ticket had `port`; a writer now has `feed_port`, and `port` is null. A reader and a writer on two sides of that change exchange no live rows (the reader's connection state says why); the files and the archive views are the same for both. A reader also takes the names three members had before 2026-12 (`stored_row`, `stored_at`, `upload_seconds`), so it reads the ticket of an older writer; those names are read until 2027-12-04. |
+| **Published / internal** | A published stream has a ticket and is served by the live feed, so other processes find and read it. An internal stream has neither: only its own process reads it. |
 | **Run** | One life of a stream's writer, named by its start time. A row is identified by its run and its row number in that run. |
 | **Ring** | Fixed-size, recycling column-major buffer (`arrow_ring`) holding recent rows in memory for zero-copy Arrow reads. |
 | **Span / Pin** | A contiguous range of committed rows in the ring. Readers pin a span to keep those rows immutable until released. |
@@ -119,19 +119,19 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 
 **Module**
 - `create_stream(name, schema, archive, local_dir, memory, parquet, publish)` — create and own a stream (one writer per stream). Returns a `Stream`. `parquet=None` writes no files until a `start_parquet`; `publish=False` makes an internal stream.
-- `connect(name, archive, memory, columns, own_archive, parquet)` — connect to a stream for reading. Returns a `Stream` too: the same read calls, and its write calls are an error. In the program that writes the stream it reads the writer's ring in place, with no copy; else the rows come over Arrow Flight. A stream connected before its writer starts waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of its own, a connected stream can write the rows it receives to files.
+- `connect(name, archive, memory, columns, own_archive, parquet)` — connect to a stream for reading. Returns a `Stream` too: the same read calls, and its write calls are an error. In the program that writes the stream it reads the writer's ring in place, with no copy; else the writer's live feed sends the rows. A stream connected before its writer starts waits for it; a path whose folder does not exist is an error at once. With `own_archive`, an archive of its own, a connected stream can write the rows it receives to files.
 - `list_streams(archive)` — list stream names with a ticket in the archive.
 - `create_playback_stream(name, parquet_path, ...)` — replay a recorded `.parquet` file as a live stream.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll, start, or pause the writing of files across all local streams.
 - `log_to_file(path)` — write the library's log lines to a file (see [Logging](#logging)).
-- `close()` — flush, finish open files, and shut down Flight cleanly.
+- `close()` — flush, finish open files, and stop serving the live feed.
 
 **Options**
 - `MemoryOptions(rows)` — how many rows the ring holds. Default: two row groups.
 - `ParquetOptions(checkpoint_seconds, row_group_rows, row_group_seconds, archive_seconds, compression, catalog_copy_seconds)` — how the files are written. Where they go is the archive and, when given, the local dir.
 
 **Writing (a `Stream` from `create_stream`; an error on a connected stream)**
-- `get_mutable_row(block_s)` / `commit()` — fill one row directly in ring memory and publish it; slow work (Flight, the files, S3) runs asynchronously.
+- `get_mutable_row(block_s)` / `commit()` — fill one row directly in ring memory and publish it; slow work (the live feed, the files, S3) runs asynchronously.
 - `append(rows)` — bulk-ingest a PyArrow `RecordBatch`, `Table`, or `dict`.
 - `wire_map(entries)` / `from_wire(wmap, frame)` — scatter packed binary frames directly into ring columns in one C call.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll to a new file (with optional filename label), or turn the writing of files on and off while keeping the stream live. A cut archives the file it ends at once. `start_parquet` is a mark in the stream: the new file holds the rows committed after it.
@@ -214,7 +214,7 @@ Not yet the same (each of these is a difference in words or in reach, not in the
 - **A row's number**: Go's rows have `RowNumber()`; Python's rows do not show it.
 - **Rows from a value on**: Python's `cursor` and `arrow_table` take `since=(column, value)`; Go's do not.
 - **One flat row from a dict**: Python's `append` takes one; Go has no such form.
-- **The Flight address**: Go has `streaming.SetFlightAddress`; Python always takes a free port.
+- **The live feed's address**: Go has `streaming.SetFeedAddress`; Python always takes a free port.
 
 ## The C cores
 

@@ -2030,6 +2030,14 @@ static int header_get(const uint8_t *m, ArFeedHeader *h, Report *report) {
   return REPORT_OK;
 }
 
+void ar_feed_numbers(ArFeedNumbers *out) {
+  out->header_bytes = AR_FEED_HEADER_BYTES;
+  out->quiet_seconds = AR_FEED_QUIET_SECONDS;
+  out->lost_seconds = AR_FEED_LOST_SECONDS;
+  out->send_seconds = AR_FEED_SEND_SECONDS;
+  out->pin_seconds = AR_FEED_PIN_SECONDS;
+}
+
 int ar_feed_header(const void *header, ArFeedHeader *out, Report *report) {
   BEGIN(report);
   if (header == NULL || out == NULL)

@@ -1,14 +1,12 @@
 """Process-wide worker pool for telemetry streams.
 
-Workers are interchangeable threads that execute Flight push tasks
-(small, frequent, latency-sensitive), Parquet write tasks (large,
-infrequent, throughput-bound), or archive passes (the copy of a local dir
-to its archive: bounded by network timeouts, never by the local disk).
-Per-stream serialization
-keeps Flight batches in order, prevents concurrent parquet writes to the
-same file, and keeps one archive pass at a time, while still allowing the
-three kinds for the same stream to run in parallel on different worker
-threads.
+Workers are interchangeable threads that execute Parquet write tasks
+(large, infrequent, throughput-bound) or archive passes (the copy of a
+local dir to its archive: bounded by network timeouts, never by the
+local disk). Per-stream serialization prevents concurrent parquet writes
+to the same file, and keeps one archive pass at a time, while still
+allowing the kinds for the same stream to run in parallel on different
+worker threads.
 """
 
 import logging
@@ -20,7 +18,7 @@ _diag = logging.getLogger("streaming_parquet")
 
 class _StreamSlots:
     """Per-stream serialization state: the set of task kinds in flight
-    ('flight', 'parquet', 'archive'). At most one task of each kind may be
+    ('parquet', 'archive'). At most one task of each kind may be
     in flight for a given stream at a time. Held under the pool's lock."""
 
     __slots__ = ("busy",)
@@ -33,7 +31,7 @@ class Task:
     __slots__ = ("kind", "stream_name", "fn", "args", "on_done")
 
     def __init__(self, kind, stream_name, fn, args, on_done):
-        self.kind = kind                 # "flight" | "parquet" | "archive"
+        self.kind = kind                 # "parquet" | "archive"
         self.stream_name = stream_name
         self.fn = fn                     # callable doing the work
         self.args = args                 # tuple of args for fn
@@ -59,7 +57,7 @@ class WorkerPool:
 
     Submission is non-blocking: tasks for streams whose slot is busy are
     parked on a per-stream pending queue and dispatched when the slot
-    becomes free. This keeps Flight batches in FIFO order per stream
+    becomes free. This keeps a stream's tasks of one kind in FIFO order
     while allowing parallel work across streams (and across task types
     within one stream).
     """
@@ -85,7 +83,7 @@ class WorkerPool:
 
     def submit_task(self, task):
         """Submit a prebuilt task: a stream that has at most one task of
-        a kind outstanding (the Flight push) builds it once and resubmits
+        a kind outstanding builds it once and resubmits
         the same object, so a commit allocates nothing."""
         kind, stream_name = task.kind, task.stream_name
         with self._cond:

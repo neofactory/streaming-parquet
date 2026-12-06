@@ -31,7 +31,7 @@ its files the same way; the earlier one is left as it is.
 
 A first pass over a full bucket reads one footer per file, so each pass
 runs on a thread of its own, never on the worker pool that carries
-Flight pushes and parquet writes. A stream has at most one pass queued
+parquet writes. A stream has at most one pass queued
 or running; different streams' passes run at the same time (one thread
 for all of them made the streams' passes wait on each other: 4 s of
 one publisher's exit on 2026-11-02). A pass with many files reports its

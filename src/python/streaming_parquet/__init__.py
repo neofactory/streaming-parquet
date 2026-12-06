@@ -84,7 +84,7 @@ from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F4
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
 from ._connect import Cursor, _Feeder, _Copy  # noqa: F401
 from ._files import _ring_sizes
-from ._flight_server import start_flight_server
+from ._feed_server import start_feed_server
 
 from arrow_ring import StaleReadError, PinStalledError  # noqa: F401 -- public
 
@@ -92,8 +92,8 @@ _diag = logging.getLogger("streaming_parquet")
 
 # Module-level state
 _lock = threading.Lock()
-_flight_server = None
-_flight_port = None
+_feed_server = None
+_feed_port = None
 _streams = {}        # name -> Stream: the streams this process writes
 _connections = {}    # id -> Stream: the connected streams
 _feeders = {}        # id -> _Feeder: one for each fed stream
@@ -108,12 +108,13 @@ def list_streams(archive=None):
                                  else _tickets.resolve_archive())
 
 
-def _ensure_flight_server():
-    """Start the Flight server on first call. Returns (server, port)."""
-    global _flight_server, _flight_port
-    if _flight_server is None:
-        _flight_server, _flight_port = start_flight_server()
-    return _flight_server, _flight_port
+def _ensure_feed_server():
+    """Start the live feed's server on first call. Returns (server,
+    port)."""
+    global _feed_server, _feed_port
+    if _feed_server is None:
+        _feed_server, _feed_port = start_feed_server()
+    return _feed_server, _feed_port
 
 
 def create_stream(name, schema, archive=None, local_dir=None,
@@ -123,7 +124,7 @@ def create_stream(name, schema, archive=None, local_dir=None,
     name:    the stream's whole path under the archive
              ("plant/line-1/press/fieldbus"): its files
              at <archive>/streams/<name>/, its ticket at
-             <archive>/tickets/<name>.json, its Flight descriptor.
+             <archive>/tickets/<name>.json, its name in the live feed.
     schema:  pyarrow.Schema (nested structs, strings, lists -- the
              arrow_ring README has the type surface).
     archive: where readers find the stream and its files: a whole
@@ -145,7 +146,7 @@ def create_stream(name, schema, archive=None, local_dir=None,
              catalog_copy_seconds): the tuning. None = no files until
              a start_parquet.
     publish: True = other processes can find the stream (its ticket in
-             the archive) and read it (the Flight server). False = an
+             the archive) and read it (the live feed). False = an
              internal stream: no ticket, not served; code in this
              process reads it with connect(name). Stream.publish() and
              Stream.unpublish() change it later.
@@ -177,7 +178,7 @@ def create_stream(name, schema, archive=None, local_dir=None,
     with _lock:
         if name in _streams:
             raise ValueError(f"Stream '{name}' already exists")
-        server, port = _ensure_flight_server()
+        server, port = _ensure_feed_server()
     # Own the stream before the writer exists: the writer's recovery at start
     # finishes every leftover checkpoint, which is safe only for the owner.
     kind = None if archive is None else _tickets.parse_archive(archive)[0]
@@ -225,7 +226,7 @@ def create_stream(name, schema, archive=None, local_dir=None,
                             owner=owner, make_writer=make_writer,
                             nowhere=nowhere, publish=publish, claim=claim)
             if publish:
-                server.register_stream(name, schema, stream)  # readers pull from it
+                server.register_stream(name, schema, stream)  # readers connect to it
             _streams[name] = stream
     except BaseException:
         if owner is not None:
@@ -324,12 +325,13 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
     Where its rows come from:
       - If `name` is a stream this process writes (and `archive` names no
         other archive), the connected stream reads that stream's own
-        ring in place. Zero copies, no Flight loopback, no threads.
+        ring in place. Zero copies, no connection, no threads.
         `memory` is accepted and has no effect: it is the writer's
         ring, as the writer sized it (so the same call works whether
         the stream is written here or elsewhere). Closing the connected
         stream does not close the writer's.
-      - Otherwise a Flight feeder fills a ring of its own: `memory.rows`
+      - Otherwise a feeder connects to the writer's live feed and
+        fills a ring of its own: `memory.rows`
         sizes it (default two DuckDB row groups, 245,760 rows), `columns`
         may request a top-level field subset. The feeder polls the
         ticket at <archive>/tickets/<name> (archive: the argument, else
@@ -529,12 +531,13 @@ def stop_parquet():
 
 
 def close():
-    """Close all streams and connections, shut down Flight.
+    """Close all streams and connections, and stop the live feed's
+    server.
 
-    Streams do a final cut on close, then subscribers get up to 2s to
-    consume pending batches before the Flight server shuts down.
+    Streams do a final cut on close. A reader gets the rows its
+    connection was sent before the stream closed.
     """
-    global _flight_server, _flight_port
+    global _feed_server, _feed_port
     import threading
     import time as _time
 
@@ -549,9 +552,8 @@ def close():
         except Exception:
             pass
 
-    # Close remote feeders (stops Flight receive threads). Parallel,
-    # but JOINED: an unclosed Flight client leaves a gRPC finalizer
-    # that blocks interpreter shutdown forever.
+    # Close remote feeders (stops their receive threads). Parallel, and
+    # joined.
     closers = []
     for feeder in feeder_list:
         t = threading.Thread(target=feeder.close, daemon=True)
@@ -561,8 +563,7 @@ def close():
     for t in closers:
         t.join(timeout=max(0.1, deadline - _time.monotonic()))
         if t.is_alive():
-            _diag.error("close: a feeder did not close within 3s "
-                        "(its Flight client may pin shutdown)")
+            _diag.error("close: a feeder did not close within 3s")
 
     # Close local streams concurrently (each: final cut, the closing
     # archive pass -- a second of S3 round trips per stream -- the ticket
@@ -588,21 +589,21 @@ def close():
         _connections.clear()
         _feeders.clear()
 
-        server = _flight_server
+        server = _feed_server
 
-    # Readers pull, so there is nothing to drain: shut down -- joined
-    # for the same reason as the feeders above.
+    # The streams are closed and their readers' connections with them:
+    # the server's socket goes.
     if server is not None:
         t = threading.Thread(target=server.shutdown, daemon=True)
         t.start()
         t.join(timeout=3.0)
         if t.is_alive():
-            _diag.error("close: Flight server did not shut down "
-                        "within 3s")
+            _diag.error("close: the live feed's server did not shut "
+                        "down within 3s")
 
     with _lock:
-        _flight_server = None
-        _flight_port = None
+        _feed_server = None
+        _feed_port = None
 
     # Shut down the shared worker pool last (after streams have queued
     # any final close tasks).
@@ -613,13 +614,11 @@ def close():
         pass
 
 
-# An unclean exit (sys.exit with streams open) must still tear down:
-# pyarrow/gRPC register weakref finalizers that block interpreter
-# shutdown forever while a Flight server/client lives. Plain atexit is
-# TOO LATE -- daemon threads can no longer run by then, so the gRPC
-# teardown they must service deadlocks anyway (measured: explicit
-# close exits in 2s, atexit close still hangs). threading's earlier
-# exit hook (what concurrent.futures uses) runs before thread
-# shutdown, while everything can still make progress.
+# An unclean exit (sys.exit with streams open) must still close them:
+# the open files are finished and the tickets deleted. Plain atexit is
+# TOO LATE -- daemon threads can no longer run by then, and the close
+# needs the worker threads. threading's earlier exit hook (what
+# concurrent.futures uses) runs before thread shutdown, while
+# everything can still make progress.
 import threading as _threading
 _threading._register_atexit(close)

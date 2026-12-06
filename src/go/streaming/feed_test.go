@@ -164,6 +164,16 @@ func TestFeedQuietMessageAndRefusal(t *testing.T) {
 	if _, h, err = readFeedMessage(conn, &buf, 0); err != nil || h.Rows != 3 || h.Row != 5 {
 		t.Fatalf("the rows of a commit: %+v, %v", h, err)
 	}
+	// a ticket revision is told at once, with no row
+	s.ticketRevision.Add(1)
+	s.notifyReaders()
+	began = time.Now()
+	_, h, err = readFeedMessage(conn, &buf, 0)
+	if err != nil || h.Rows != 0 || h.Revision != s.ticketRevision.Load() ||
+		time.Since(began) > ring.FeedQuiet/2 {
+		t.Fatalf("the message of a new ticket revision: %+v, %v, after %v", h, err,
+			time.Since(began))
+	}
 
 	conn2, msg, h := ask("feed/none")
 	defer conn2.Close()

@@ -48,13 +48,13 @@ def enqueue_payload(pool, table, capture, observations, fail):
             raise RuntimeError("intentional task/callback failure")
 
     if capture == "args":
-        pool.submit("flight", "pinned", consume, table)
+        pool.submit("parquet", "pinned", consume, table)
     elif capture == "default":
-        pool.submit("flight", "pinned", lambda payload=table: consume(payload))
+        pool.submit("parquet", "pinned", lambda payload=table: consume(payload))
     elif capture == "closure":
-        pool.submit("flight", "pinned", lambda: consume(table))
+        pool.submit("parquet", "pinned", lambda: consume(table))
     elif capture == "on_done":
-        pool.submit("flight", "pinned", lambda: None,
+        pool.submit("parquet", "pinned", lambda: None,
                     on_done=lambda payload=table: consume(payload))
     else:
         raise AssertionError(capture)
@@ -90,7 +90,7 @@ def promoted_task_releases_pin(module, workers, capture, fail=False):
         barrier.wait()
 
     try:
-        pool.submit("flight", "pinned", blocker)
+        pool.submit("parquet", "pinned", blocker)
         assert started.wait(3.0), "first task did not start"
         # The slot is busy until release, so this task MUST be promoted.
         enqueue_payload(pool, table, capture, observations, fail)
@@ -113,7 +113,7 @@ def promoted_task_releases_pin(module, workers, capture, fail=False):
         # Such work must not be needed to release a completed task, and it
         # does not overwrite the old next_task local in the broken version.
         for index in range(workers):
-            pool.submit("flight", f"ordinary-{index}", ordinary)
+            pool.submit("parquet", f"ordinary-{index}", ordinary)
         barrier.wait()
         drain(pool)
         assert len(set(ordinary_workers)) == workers, ordinary_workers

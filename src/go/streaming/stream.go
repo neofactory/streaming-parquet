@@ -757,6 +757,7 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 		}
 		// after the write: a reader told of a revision finds it in the archive
 		s.ticketRevision.Store(revision)
+		s.notifyReaders() // the readers are told of it now
 	}
 	pub()
 	for {
