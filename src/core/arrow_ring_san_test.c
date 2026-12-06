@@ -449,23 +449,47 @@ static void feed_tests(void) {
   for (int64_t i = 0; i < 200; i++) mixed_row(w, next + i);
   OK(ar_commit(w, NULL, &R), w, "feed: commit, reader behind");
   next += 200;
-  /* the reader was a whole ring behind: the rows recycled are not sent,
-   * the reader's ring jumps and says so */
+  /* The reader was more than a ring behind. THE MARGIN: it is sent the
+   * rows above the oldest quarter of the writer's ring (64 rows: the
+   * newest 48), its ring jumps and says so. The feed's pin was never
+   * on the slot the writer needs next. */
   {
     const void *msg = NULL;
     int64_t len = 0, rows = 0;
     OK(ar_feed_next(f, 1, &msg, &len, &rows, &R), NULL, "feed: next after the lap");
     ArFeedHeader h;
     OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
-    CHECK(h.row == next - 64 && rows == 64, "feed: the rows the ring still has");
+    CHECK(h.row == next - 48 && rows == 48,
+          "feed: a reader a ring behind is sent the newest three quarters");
     int st = ar_feed_apply(rd, msg, len, &R), said = 0;
     for (int i = 0; i < R.lines; i++)     /* a big label makes a line too */
       if (strstr(R.line[i].text, "GAP") != NULL) said = 1;
     CHECK(st == REPORT_OK && said, "feed: the reader's ring jumps and says so");
-    /* 64 rows into a ring of 48: its newest 48 */
     CHECK(ar_newest_seq(rd) == next - 1 && ar_oldest_seq(rd) == next - 48,
-          "feed: more rows than the ring holds leave its newest");
+          "feed: the reader's ring after the jump");
     CHECK(rows_differ(w, rd, next - 48, next) == 0, "feed: the rows after the jump");
+  }
+  /* A feed at the edge of the margin. Its row is the first above the
+   * oldest quarter: it is sent. The writer begins one more row: the
+   * feed's row is in the oldest quarter now, and is not sent. */
+  {
+    ArFeed *edge = open_feed(w, next - 48, NULL, 0, 512, REPORT_OK);
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    ArFeedHeader h;
+    OK(ar_feed_next(edge, 1, &msg, &len, &rows, &R), NULL, "feed: next at the edge");
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(h.row == next - 48 && rows >= 1, "feed: the first row above the margin is sent");
+    int64_t at = h.row + rows;
+    for (int64_t i = 0; i < 40; i++) mixed_row(w, next + i);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit of 40");
+    next += 40;
+    OK(ar_feed_next(edge, 1, &msg, &len, &rows, &R), NULL, "feed: next in the margin");
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(at < next - 48 && h.row == next - 48,
+          "feed: a message begins above the oldest quarter");
+    ar_feed_close(edge);
+    drain(f, rd, 1, NULL);                /* the reader of the tests below */
   }
 
   /* a message whose bytes changed, or are not all there, takes no row */
@@ -579,6 +603,15 @@ static void feed_tests(void) {
           rows_differ(w, late, next - 10, next) == 0, "feed: from an earlier row");
     ar_feed_close(lf);
     ar_ring_free(late);
+    /* the same ten rows into a ring of 8: its newest 8 */
+    ArRing *tiny = mixed_ring(8, 0);
+    lf = open_feed(w, next - 10, NULL, 0, 0, REPORT_OK);
+    CHECK(drain(lf, tiny, 1, NULL) == 1 && ar_oldest_seq(tiny) == next - 8 &&
+          ar_newest_seq(tiny) == next - 1 &&
+          rows_differ(w, tiny, next - 8, next) == 0,
+          "feed: more rows than the reader's ring holds leave its newest");
+    ar_feed_close(lf);
+    ar_ring_free(tiny);
   }
   ar_ring_free(w);
   ar_ring_free(rd);

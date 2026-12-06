@@ -13,9 +13,12 @@ rows since its last message and writes the buffer to the socket. While
 a write is in progress, later commits collect, and go in the next
 message. So a reader that keeps up gets a message for each commit, and
 a reader on a slow path gets fewer and larger ones. A feed holds a pin
-on the ring for the copy alone, never during a write: the writer never
-waits for a reader. A reader that takes nothing for SEND_SECONDS is
-closed; it connects again through the ticket.
+on the ring for the copy alone, never during a write, and it copies no
+row of the oldest quarter of a full ring, which the writer reuses next
+(arrow_ring.h: THE MARGIN): a reader does not hold the writer. A reader
+more than three quarters of the ring behind is sent the rows from there
+on. A reader that takes nothing for SEND_SECONDS is closed; it connects
+again through the ticket.
 
 Until 2026-12 this was an Arrow Flight server (gRPC), where a reader
 asked for each answer. The Go host (src/go/streaming/feedserver.go)

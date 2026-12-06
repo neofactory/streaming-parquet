@@ -2509,10 +2509,14 @@ int ar_feed_next(ArFeed *f, int64_t revision, const void **msg, int64_t *len,
   }
   double t0 = now_mono();
   /* THE PIN RULE: the rows come from the readable window and the pin is
-   * linked in one hold of pin_mu. */
+   * linked in one hold of pin_mu. THE MARGIN (arrow_ring.h): they begin
+   * above the oldest quarter of a full ring. */
   pthread_mutex_lock(&r->pin_mu);
-  int64_t oldest = ar_oldest_seq(r);
-  int64_t lo = f->next < oldest ? oldest : f->next;
+  int64_t lo = ar_oldest_seq(r);
+  int64_t above = atomic_load(&r->pending) - r->capacity
+                  + (int64_t)((double)r->capacity * AR_RING_MARGIN_SHARE);
+  if (lo < above) lo = above;
+  if (lo < f->next) lo = f->next;
   int64_t hi = atomic_load(&r->committed);
   if (hi > lo + most) hi = lo + most;
   if (lo < hi) {

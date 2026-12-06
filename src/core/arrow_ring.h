@@ -419,10 +419,30 @@ void ar_chunks_free(ArChunkCursor *cursor);
  * There is no padding. A message is at most AR_FEED_MOST_BODY_BYTES of
  * body.
  *
- * A row number that is above the reader's next row is a gap: the writer
- * recycled the rows between before it sent them. The reader's ring
- * jumps, as ar_append_batch_at does.
+ * A row number that is above the reader's next row is a gap: the reader
+ * was too far behind, and the writer did not send it the rows between
+ * (THE MARGIN). The reader's ring jumps, as ar_append_batch_at does.
+ *
+ * THE MARGIN
+ *
+ * The writer reuses the slot of row r when it begins row r + capacity,
+ * and a pin on that slot makes its ar_row_begin answer REPORT_BLOCKED
+ * (THE PIN RULE, arrow_ring.c). A feed pins the rows of a message while
+ * it copies them into its buffer. A feed that began a message at the
+ * ring's oldest row would pin the slot the writer needs next, and a
+ * reader a whole ring behind would stop its writer.
+ *
+ * So a feed begins no message in the oldest quarter of a full ring
+ * (AR_RING_MARGIN_SHARE): the writer must begin a quarter of the ring's
+ * rows during one copy to reach the feed's pin. A reader that is more
+ * than three quarters of the ring behind is sent the rows from there
+ * on; the rows before are a gap in its row numbers. The stream core's
+ * views begin no scan in the same quarter, for the same reason (sp.h:
+ * SP_VIEW_RING_MARGIN_SHARE; a test of the stream package holds the
+ * two rows equal).
  */
+#define AR_RING_MARGIN_SHARE 0.25
+
 typedef enum {
   AR_FEED_REQUEST = 1,
   AR_FEED_HELLO = 2,

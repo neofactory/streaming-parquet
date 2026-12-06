@@ -229,7 +229,7 @@ def test_live_feed_loopback_ring_to_ring():
     reader's path of streaming_parquet minus ticket discovery."""
     import socket
     from arrow_ring import _feed
-    a = Ring(SCHEMA, capacity=256)
+    a = Ring(SCHEMA, capacity=1024)       # the reader stays in its newest quarter
     fill(a, 150)
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]

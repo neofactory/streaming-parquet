@@ -180,8 +180,11 @@ each time: O(n^2)); assemble once.
   reads every message (`src/core/arrow_ring.h`: THE LIVE FEED says the
   bytes); the hosts move them. Each reader has one buffer at the writer
   and no queue. A pin is held for the copy into that buffer alone, never
-  during a write to the socket, so no reader can hold the writer
-  (`_feed_server.py`). Until 2026-12 the rows went by Arrow Flight; a
+  during a write to the socket, and a message begins above the oldest
+  quarter of a full ring, as a view's scan does: the writer reuses those
+  rows next. So a reader does not hold the writer. A reader more than
+  three quarters of the ring behind is sent the rows from there on, and
+  the rows before are a gap in its row numbers (`_feed_server.py`). Until 2026-12 the rows went by Arrow Flight; a
   reader now waits, and says so, when a ticket has no `feed_port`.
 - Each message's header carries the row number of its first row and
   the ticket revision. A message carries the revision current when it

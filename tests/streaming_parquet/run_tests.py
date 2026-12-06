@@ -1246,6 +1246,23 @@ def _():
     sock.close()
 
 
+@test("a reader more than three quarters of the ring behind is sent the rows above the oldest quarter, where a view's scan begins: its copy is not on the rows the writer reuses next")
+def _():
+    from streaming_parquet import _core
+    s = sp.create_stream("v2test/margin", SCHEMA, memory=MemoryOptions(rows=400))
+    fill(s, 1000)
+    window = tuple(s._data.window())
+    assert window == (600, 999, 400), window
+    sock, read = feed_client(s._ticket["feed_port"], "v2test/margin", first_row=0)
+    read()                                  # the HELLO
+    _, h = read()
+    # the ring core's share (AR_RING_MARGIN_SHARE) and the stream core's
+    # (SP_VIEW_RING_MARGIN_SHARE) are one rule: the two rows are equal
+    assert h.row == _core.view_scan_start(window) == 700, (h, _core.view_scan_start(window))
+    assert h.row + h.rows == 1000, h
+    sock.close()
+
+
 @test("rows that a pin on the reader's memory refuses wait for the pin and then arrive, every one: the connection is not started again")
 def _():
     s = sp.create_stream("v2test/rpin", SCHEMA, memory=MemoryOptions(rows=4_000))
