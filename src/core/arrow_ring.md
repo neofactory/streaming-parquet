@@ -30,15 +30,18 @@ language gets its own idiomatic version, the core never knows.
 
 - Schema in: `ArrowSchema` (C Data Interface). No invented type system.
 - Batches in: `ArrowArray` -> `ar_append_batch` (the memcpy ingest).
-- Record sets out: `ArrowArrayStream` -> DuckDB C API, Flight writers,
-  IPC writers, pyarrow/arrow-go/arrow-rs importers, parquet.
+- Record sets out: `ArrowArrayStream` -> DuckDB C API, IPC writers,
+  pyarrow/arrow-go/arrow-rs importers, parquet.
+- Rows to another process: the live feed's messages (arrow_ring.h: THE
+  LIVE FEED), made from the ring and put into the reader's ring by the
+  core; a host moves the bytes on a socket.
 
 This is what makes the core language-neutral without a wire format:
 the C Data Interface IS the ABI the whole ecosystem already speaks.
 
 ## How streaming works (the part that must be native)
 
-**Receive** (`ar_append_batch` / `ar_append_stream`): an IPC/Flight
+**Receive** (`ar_append_batch` / `ar_append_stream`): an IPC
 batch is already columnar; "decode" is pointer arithmetic. Ingest per
 fixed-width leaf = one memcpy (two on ring wrap); per var-width leaf =
 one data memcpy into the segment pool + an O(n) offset rebase; bitmaps
@@ -103,7 +106,7 @@ field.
 ## Future (explicitly out of scope for v1)
 
 - Shared-memory control plane (atomic cursors + pin table in a mapped
-  header) so multiple PROCESSES share one ring without Flight. The
+  header) so multiple PROCESSES share one ring without a connection. The
   ABI version field in the header exists so this can arrive without
   breaking single-process users.
 - Arrow C Device Interface (GPU) — not our problem.

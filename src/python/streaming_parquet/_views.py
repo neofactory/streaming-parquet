@@ -29,7 +29,7 @@ of a full ring (_MemoryProxy says why; the core: THE SCAN). With the default rin
 groups the ring always holds the unfinished row group, so the seam is
 the end of a finished row group: the view reads finished row groups
 from the archive, each once, and never the rows a checkpoint adds. This
-holds for a remote reader, whose ring is fed over Flight, and for the
+holds for a remote reader, whose ring the writer's live feed fills, and for the
 process that writes the stream, whose ring is the source. A view with
 no ring (duckdb_archive, or a reader not connected) has its seam at the
 ticket's archived_row.

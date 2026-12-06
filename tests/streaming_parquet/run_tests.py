@@ -5,8 +5,8 @@ Run:  python3 tests/streaming_parquet/run_tests.py
 Streams on the arrow_ring core, the Arrow-schema API, connect()
 local/remote, the reader verbs (newest_row, cursor, arrow_table, the
 three DuckDB views), commit-driven publishing, the archive (cut,
-start/stop, checkpoints, the S3 upload), playback clocks, and a real
-Flight loopback. Each test tears the module down (sp.close()) so
+start/stop, checkpoints, the S3 upload), playback clocks, and the real
+live feed on loopback. Each test tears the module down (sp.close()) so
 state is fresh.
 """
 
@@ -175,7 +175,7 @@ def _():
     assert not hasattr(sp, "Connection")
     wait_for(lambda: fed.connection_state().state == "streaming", what="the feed")
     fill(s, 10, start=10)
-    wait_for(lambda: fed.get_newest_row_number() == 19, what="rows over Flight")
+    wait_for(lambda: fed.get_newest_row_number() == 19, what="rows by the live feed")
     for x in (s, local, fed):
         assert x.name == "v2test/one" and x.schema == SCHEMA, x.schema
         assert x.newest_row().tv == 19.0
@@ -329,7 +329,7 @@ def _():
     live = a.duckdb_live(con)
     assert con.sql(f"SELECT max(tv) FROM {live.name}").fetchall()[0][0] == 19.0
     fill(s, 20, start=20)
-    wait_for(lambda: a._newest_seq == 39, what="rows over Flight")
+    wait_for(lambda: a._newest_seq == 39, what="rows by the live feed")
     assert con.sql(f"SELECT max(tv) FROM {live.name}").fetchall()[0][0] == 39.0
     live.close()
 
@@ -523,7 +523,7 @@ def _():
         assert t.column('tv').to_pylist()[0] == 25.0
 
 
-@test("hostile schema end to end: Flight -> ring -> archive -> relation")
+@test("hostile schema end to end: live feed -> ring -> archive -> relation")
 def _():
     from hostile import hostile_table, assert_hostile_equal, HOSTILE_SCHEMA
     with tempfile.TemporaryDirectory() as tmp:
@@ -535,7 +535,7 @@ def _():
             s.append(hostile_table(k * 500, 500).to_batches()[0])
             time.sleep(0.25)
         time.sleep(0.5)
-        wait_for(lambda: a._newest_seq == N - 1, what="hostile rows over Flight")
+        wait_for(lambda: a._newest_seq == N - 1, what="hostile rows by the live feed")
         # the reader's ring carried nulls/NaN/unicode/lists intact
         with all_rows(a._require().ring) as rs:
             assert_hostile_equal(rs.table, 0, N)
@@ -934,48 +934,85 @@ def _():
     a.close()
 
 
-@test("the pull wire: one answer per request carries everything since the seq asked; a quiet stream answers empty with the revision")
+def feed_client(port, name, first_row=-1, columns=None):
+    """A reader's connection to a live feed, with the request sent:
+    (the socket, read() -> (the message's bytes, its header))."""
+    import socket
+    from arrow_ring import _feed
+    from streaming_parquet._feed_server import read_message
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    sock.sendall(_feed.request(name, first_row, columns))
+    state = {"buf": bytearray(4096)}
+
+    def read():
+        state["buf"], n, h = read_message(sock, state["buf"])
+        return bytes(state["buf"][:n]), h
+    return sock, read
+
+
+@test("the live feed's messages: a HELLO with the schema and the row the feed begins at; the rows since the row asked; a message for a commit at once; a quiet stream sends the revision alone each second; a stream not written here is refused in words")
 def _():
-    import struct as _s
-    import pyarrow.flight as flight
+    import arrow_ring
+    from arrow_ring import _feed
+    from streaming_parquet._feed_server import schema_from_bytes
     s = sp.create_stream("v2test/pull", SCHEMA, memory=MemoryOptions(rows=500))
     for i in range(100):                 # one hundred commits
         fill(s, 1, start=i)
-    t = s._ticket
-    client = flight.FlightClient(f"grpc://{t['host']}:{t['port']}")
-    info = client.get_flight_info(flight.FlightDescriptor.for_path("v2test/pull"))
-    assert info.total_records == 100     # a new reader starts here
-    # one request from 0: one answer with all 100 rows, side data (seq, revision)
-    chunks = list(client.do_get(flight.Ticket(b"v2test/pull@0")))
-    assert len(chunks) == 1 and chunks[0].data.num_rows == 100
-    seq, rev = _s.unpack('<qq', chunks[0].app_metadata)
-    assert seq == 0 and rev == s._ticket_revision
-    # a column subset
-    chunks = list(client.do_get(flight.Ticket(b"v2test/pull@90:tv,label")))
-    assert chunks[0].data.column_names == ['tv', 'label'] and chunks[0].data.num_rows == 10
-    # nothing new: the answer waits up to a second, then comes back empty with the revision
+    port = s._ticket["feed_port"]
+    assert "port" not in s._ticket or s._ticket["port"] is None, s._ticket
+    # a new reader (-1) begins at the writer's next row
+    sock, read = feed_client(port, "v2test/pull")
+    message, h = read()
+    assert h.kind == _feed.HELLO and h.row == 100 and h.revision == s._ticket_revision, h
+    assert schema_from_bytes(_feed.hello_schema(message, len(message))).equals(SCHEMA)
+    sock.close()
+    # a request from row 0: one message with all 100 rows
+    sock, read = feed_client(port, "v2test/pull", first_row=0)
+    hello, h = read()
+    assert h.kind == _feed.HELLO and h.row == 0, h
+    message, h = read()
+    assert (h.kind, h.row, h.rows, h.revision) == (_feed.ROWS, 0, 100, s._ticket_revision), h
+    mine = arrow_ring.Ring(SCHEMA, 128)
+    mine.check_feed(hello, len(hello))
+    mine.apply_feed(message, len(message))
+    with all_rows(mine) as rs:
+        assert rs.table.equals(all_rows(s._ring).table)
+    # nothing new: after a second, a message with no rows and the revision
     t0 = time.monotonic()
-    chunks = list(client.do_get(flight.Ticket(b"v2test/pull@100")))
+    message, h = read()
     assert 0.8 < time.monotonic() - t0 < 2.0
-    assert len(chunks) == 1 and chunks[0].data.num_rows == 0
-    assert _s.unpack('<qq', chunks[0].app_metadata) == (-1, s._ticket_revision)
-    # a row committed while a request waits answers it at once
+    assert (h.kind, h.row, h.rows, h.revision, h.body_bytes) == (_feed.ROWS, -1, 0, s._ticket_revision, 0), h
+    # a row committed while the connection is quiet is sent at once
     def later():
         time.sleep(0.2)
         fill(s, 1, start=100)
     import threading as _th
     _th.Thread(target=later).start()
     t0 = time.monotonic()
-    chunks = list(client.do_get(flight.Ticket(b"v2test/pull@100")))
-    assert time.monotonic() - t0 < 0.8 and chunks[0].data.num_rows == 1
-    # the old ticket form is refused
-    try:
-        list(client.do_get(flight.Ticket(b"v2test/pull")))
-        assert False, "a ticket without @seq must be refused"
-    except flight.FlightError:
-        pass
-    client.close()
-    # the feeder on the same wire: at rest, one row commits and arrives within a round trip
+    message, h = read()
+    assert time.monotonic() - t0 < 0.8 and (h.row, h.rows) == (100, 1), h
+    sock.close()
+    # a column subset, in the order asked
+    sock, read = feed_client(port, "v2test/pull", first_row=91, columns=["label", "tv"])
+    hello, h = read()
+    sub = schema_from_bytes(_feed.hello_schema(hello, len(hello)))
+    assert sub.names == ["label", "tv"], sub
+    message, h = read()
+    assert (h.row, h.rows) == (91, 10), h
+    mine = arrow_ring.Ring(sub, 64)
+    mine.check_feed(hello, len(hello))
+    mine.apply_feed(message, len(message))
+    assert mine.read_row(100).label == "r100" and mine.read_row(91).tv == 91.0
+    sock.close()
+    # a stream this process does not write, and a column the stream has not
+    for name, columns, want in (("v2test/none", None, "writes no published stream named v2test/none"),
+                                ("v2test/pull", ["nope"], "nope")):
+        sock, read = feed_client(port, name, columns=columns)
+        message, h = read()
+        assert h.kind == _feed.ERROR and want in _feed.error_text(message, len(message)), \
+            _feed.error_text(message, len(message))
+        sock.close()
+    # the feeder on the same messages: at rest, one row commits and arrives at once
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
     wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     t0 = time.monotonic()
@@ -984,7 +1021,8 @@ def _():
     assert time.monotonic() - t0 < 0.5
     a.close()
 
-print("\n--- flight loopback (remote connect) ---")
+
+print("\n--- the live feed on loopback (remote connect) ---")
 
 @test("archive discovery: create -> ticket in the archive, list, connect by name, close deletes")
 def _():
@@ -1002,7 +1040,7 @@ def _():
                  what="feeder connect via archive discovery")
         assert a.connection_state().reason is None, a.connection_state().reason
         fill(s, 25)
-        wait_for(lambda: a._newest_seq == 24, what="rows over Flight")
+        wait_for(lambda: a._newest_seq == 24, what="rows by the live feed")
         assert a._read_row(24).tv == 24.0
         a.close()
         s.close()
@@ -1040,7 +1078,7 @@ def _():
         tpath = os.path.join(root, "tickets", "v2test", "dead.json")
         os.makedirs(os.path.dirname(tpath), exist_ok=True)
         with open(tpath, "w") as f:
-            _json.dump({"name": "v2test/dead", "host": "127.0.0.1", "port": 1,
+            _json.dump({"name": "v2test/dead", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 3600, "run": "x"}, f)
         a = sp.connect("v2test/dead", archive=root, memory=MemoryOptions(rows=500))
         wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
@@ -1064,7 +1102,7 @@ def _():
         _os.makedirs(_os.path.dirname(path))
         with open(path, "w") as f:
             _json.dump({"name": "v2test/stale", "host": "127.0.0.1",
-                        "port": 1, "ts": time.time() - 3600}, f)
+                        "feed_port": 1, "ts": time.time() - 3600}, f)
         a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
         a.close()
@@ -1146,13 +1184,13 @@ def _():
                         100: (run2, 0), 110: (run2, 10)}, seen
 
 
-@test("remote connect by ticket: publish -> Flight -> local ring")
+@test("remote connect by ticket: publish -> live feed -> local ring")
 def _():
-    s = sp.create_stream("v2test/flight", SCHEMA, memory=MemoryOptions(rows=500))
+    s = sp.create_stream("v2test/feed", SCHEMA, memory=MemoryOptions(rows=500))
     a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=500))
     wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
     fill(s, 30)
-    wait_for(lambda: a._newest_seq == 29, what="rows over Flight")
+    wait_for(lambda: a._newest_seq == 29, what="rows by the live feed")
     r = a._read_row(29)
     assert r.tv == 29.0 and r.label == 'r29' and r.servo.pos == 290
     assert a._read_row(3).mark is None or a._read_row(2).mark == 2
@@ -1163,30 +1201,93 @@ def _():
         assert rs.table.num_rows == 60
 
 
-@test("a reader that stops asking holds nothing: the writer laps the ring twice; the reader's next request starts at the oldest row left (2026-11-07)")
+@test("a reader that stops reading holds nothing: the writer laps the ring twice and never waits; the reader's later messages jump to the oldest row left (2026-11-07)")
 def _():
-    # Readers pull. A reader that stops, or whose network path died,
-    # leaves nothing at the publisher: no queue, no sender, no pin.
-    # (The push protocol this replaced held a pin per batch in transit;
-    # one stuck 2.6 s stopped the writer and ended brother-connector.)
-    import pyarrow.flight as flight
-    s = sp.create_stream("v2test/stuck", SCHEMA, memory=MemoryOptions(rows=2_000))
-    fill(s, 100)
-    t = s._ticket
-    client = flight.FlightClient(f"grpc://{t['host']}:{t['port']}")
-    first = list(client.do_get(flight.Ticket(b"v2test/stuck@0")))[0].data
-    assert first.num_rows == 100
-    del first                               # the reader is now "stuck": it asks for nothing more
-    fill(s, 4_000, start=100)               # two whole rings; the writer never waits
-    assert s.memory_state().rows == 2_000 and s.newest_row().tv == 4_099.0
-    # when it asks again from where it was, it gets the oldest row left and sees the gap
-    chunks = list(client.do_get(flight.Ticket(b"v2test/stuck@100")))
-    import struct as _s
-    seq, _rev = _s.unpack('<qq', chunks[0].app_metadata)
-    assert seq == 4_100 - 2_000, seq        # the oldest row left: seq 2100
-    # one answer; two Arrow batches, because the ring wrap cuts the run
-    assert sum(c.data.num_rows for c in chunks) == 2_000
-    client.close()
+    # A feed holds a pin for the copy into its buffer alone, never
+    # during a write to the socket. A reader that stops, or whose
+    # network path died, holds no row at the writer. (The push protocol
+    # of 2026-11 held a pin per batch in transit; one stuck 2.6 s
+    # stopped the writer and ended brother-connector.)
+    from arrow_ring import _feed
+    big = pa.schema([("n", pa.int64()), ("blob", pa.binary())])
+    s = sp.create_stream("v2test/stuck", big, memory=MemoryOptions(rows=2_000))
+    blob = bytes(20_000)                    # 2,000 rows are 40 MB: more than a socket holds
+
+    def write(count, start):
+        for i in range(start, start + count):
+            row = s.get_mutable_row()       # no wait: a pin in the way would raise
+            row.n = i
+            row.blob = blob
+            s.commit()
+    write(100, 0)
+    sock, read = feed_client(s._ticket["feed_port"], "v2test/stuck", first_row=0)
+    _, h = read()
+    assert h.kind == _feed.HELLO and h.row == 0, h
+    _, h = read()
+    assert h.row == 0 and h.rows > 0, h
+    got = h.rows                            # the reader is now "stuck": it reads nothing more
+    t0 = time.monotonic()
+    write(4_000, 100)                       # two whole rings; the writer never waits
+    assert time.monotonic() - t0 < 20.0
+    assert s.memory_state().rows == 2_000 and s.newest_row().n == 4_099
+    # when it reads again: the messages already made, then a jump to the oldest row left
+    sock.settimeout(10.0)
+    expect, jumps = got, []
+    while expect < 4_100:
+        _, h = read()
+        if h.rows == 0:
+            continue
+        assert h.row >= expect, (h, expect)
+        if h.row > expect:
+            jumps.append((expect, h.row))
+        expect = h.row + h.rows
+    assert expect == 4_100 and len(jumps) >= 1, jumps
+    assert jumps[-1][1] >= 4_100 - 2_000 - 1, jumps   # no older than the ring held
+    sock.close()
+
+
+@test("a reader more than three quarters of the ring behind is sent the rows above the oldest quarter, where a view's scan begins: its copy is not on the rows the writer reuses next")
+def _():
+    from streaming_parquet import _core
+    s = sp.create_stream("v2test/margin", SCHEMA, memory=MemoryOptions(rows=400))
+    fill(s, 1000)
+    window = tuple(s._data.window())
+    assert window == (600, 999, 400), window
+    sock, read = feed_client(s._ticket["feed_port"], "v2test/margin", first_row=0)
+    read()                                  # the HELLO
+    _, h = read()
+    # the ring core's share (AR_RING_MARGIN_SHARE) and the stream core's
+    # (SP_VIEW_RING_MARGIN_SHARE) are one rule: the two rows are equal
+    assert h.row == _core.view_scan_start(window) == 700, (h, _core.view_scan_start(window))
+    assert h.row + h.rows == 1000, h
+    sock.close()
+
+
+@test("rows that a pin on the reader's memory refuses wait for the pin and then arrive, every one: the connection is not started again")
+def _():
+    s = sp.create_stream("v2test/rpin", SCHEMA, memory=MemoryOptions(rows=4_000))
+    a = sp.connect(ticket=s._ticket, memory=MemoryOptions(rows=64))
+    wait_for(lambda: a.connection_state().state == "streaming", what="feeder connect")
+    ring = a._require().ring
+    assert ring.capacity == 64, ring.capacity
+    fill(s, 64)
+    wait_for(lambda: a._newest_seq == 63, what="the first rows")
+    with _LogLines() as lines:
+        pin = ring.pin(0, 64)                # a query holds every row the reader has
+        for k in range(6):                   # rows 64..99, in six commits
+            fill(s, 6, start=64 + 6 * k)
+            time.sleep(0.01)
+        time.sleep(1.3)
+        assert a._newest_seq == 63, a._newest_seq          # no row went into a pinned slot
+        assert a.connection_state().state == "streaming", a.connection_state()
+        assert any(level == "WARNING" and "wait for a pin on this reader's memory" in text
+                   for level, text in lines), lines
+        pin.release()
+        wait_for(lambda: a._newest_seq == 99, what="the rows that waited")
+    for i in range(64, 100):
+        assert a._require().ring.read_row(i).tv == float(i)
+    assert not any("RECV DONE" in text or "RECV ERROR" in text for _, text in lines), lines
+    a.close()
 
 
 @test("wire seq alignment: mid-stream connect lands on publisher's axis")
@@ -1557,7 +1658,7 @@ def _():
         def ticket(age_s):
             with open(tpath, "w") as f:
                 _json.dump({"name": "v2test/other", "host": "10.9.9.9",
-                            "port": 4242, "ts": time.time() - age_s,
+                            "feed_port": 4242, "ts": time.time() - age_s,
                             "run": "2026-10-26T00:00:00.000000Z"}, f)
         ticket(5)
         try:
@@ -1728,21 +1829,21 @@ def _():
         path = os.path.join(root, "tickets", "v2test", "st.json")
         os.makedirs(os.path.dirname(path))
         with open(path, "w") as f:
-            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
+            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 3, "stale_after": 1.0}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.connection_state().state == "waiting", what="stale by its own stale_after")
         assert "stale after 1 s" in a.connection_state().reason, a.connection_state().reason
         a.close()
         with open(path, "w") as f:
-            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
+            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 20}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.connection_state().state in ("connecting", "reconnecting"),
                  what="a 20 s old ticket without stale_after is live")
         a.close()
         with open(path, "w") as f:
-            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "port": 1,
+            _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 40}, f)
         a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
         wait_for(lambda: a.connection_state().state == "waiting",
@@ -2256,24 +2357,53 @@ def _():
             s.close()
 
 
-@test("batch side data: 16 bytes (first row, ticket revision), 8 (first "
-      "row only), or refused")
+@test("a message of the live feed: a damaged one, a shortened one and one "
+      "of another version are refused, in words")
 def _():
-    import struct as _s
-    from streaming_parquet._connect import _side_data
-    assert _side_data(pa.py_buffer(_s.pack('<qq', 41, 7))) == (41, 7)
-    assert _side_data(pa.py_buffer(_s.pack('<qq', -1, 8))) == (None, 8)
-    assert _side_data(pa.py_buffer(_s.pack('<q', 41))) == (41, None)
-    assert _side_data(None) == (None, None)
+    from arrow_ring import _feed
+    message = bytearray(_feed.request("v2test/x", 5, ["a", "b"]))
+    h = _feed.header(message)
+    assert (h.kind, h.row, h.body_bytes) == (_feed.REQUEST, 5, len(message) - _feed.HEADER_BYTES), h
+    q = _feed.Request(message, len(message))
+    assert (q.name, q.first_row, q.columns) == ("v2test/x", 5, ["a", "b"])
+    q.close()
+    for change, want in ((lambda m: m.__setitem__(len(m) - 1, m[-1] ^ 1), "CRC"),
+                         (lambda m: m.__setitem__(0, 0x58), "live feed"),
+                         (lambda m: m.__setitem__(4, 9), "version")):
+        bad = bytearray(message)
+        change(bad)
+        try:
+            _feed.Request(bad, len(bad))
+            raise AssertionError(f"a message that should say {want!r} was read")
+        except RuntimeError as e:
+            assert want in str(e), e
     try:
-        _side_data(pa.py_buffer(b"12345"))
-        raise AssertionError("a 5-byte side data was accepted")
-    except ValueError as e:
-        assert "want 16" in str(e), e
+        _feed.header(bytes(message[:10]))
+        raise AssertionError("ten bytes were read as a header")
+    except RuntimeError as e:
+        assert "fewer bytes than a header" in str(e), e
+    # a message with no rows is checked as one with rows is
+    import arrow_ring
+    w = arrow_ring.Ring(pa.schema([("n", pa.int64())]), 8)
+    q = _feed.Request(_feed.request("v2test/x"), len(_feed.request("v2test/x")))
+    f = _feed.Feed(w, q)
+    quiet, rows = f.next(7)
+    assert rows == 0 and _feed.header(quiet).revision == 7
+    quiet = bytearray(quiet)
+    r = arrow_ring.Ring(pa.schema([("n", pa.int64())]), 8)
+    r.apply_feed(quiet, len(quiet))
+    quiet[24] ^= 1                              # its revision
+    try:
+        r.apply_feed(quiet, len(quiet))
+        raise AssertionError("a damaged message with no rows was taken")
+    except RuntimeError as e:
+        assert "CRC" in str(e), e
+    f.close()
+    q.close()
 
 
 @test("ticket revision: each ticket write raises it; a live reader learns of "
-      "a new ticket at once, even with no new rows (an empty batch)")
+      "a new ticket at once, even with no new rows (a message with none)")
 def _():
     import json as _json
     flat = pa.schema([("n", pa.int64())])
@@ -3301,7 +3431,7 @@ def _():
         a = sp.connect("v2test/int")
         assert a.connection_state().state == "streaming" and a._newest_seq == 9
         # another process, even one that knows the host and port, does not
-        direct = {"name": "v2test/int", "host": "127.0.0.1", "port": s._port,
+        direct = {"name": "v2test/int", "host": "127.0.0.1", "feed_port": s._port,
                   "run": s._run}
         b = sp.connect(ticket=direct, memory=MemoryOptions(rows=500))
         time.sleep(1.0)
@@ -3322,9 +3452,9 @@ def _():
         b = sp.connect(ticket=sp._tickets.get_ticket(tmp, "v2test/pub"),
                        memory=MemoryOptions(rows=500))
         wait_for(lambda: b.connection_state().state == "streaming",
-                 what="a reader over Flight after publish()")
+                 what="a reader on the live feed after publish()")
         fill(s, 5, start=10)
-        wait_for(lambda: b._newest_seq == 14, what="rows over Flight")
+        wait_for(lambda: b._newest_seq == 14, what="rows by the live feed")
         s.unpublish()
         assert not s.published
         assert sp._tickets.get_ticket(tmp, "v2test/pub") is None
@@ -3682,6 +3812,7 @@ def _():
 def _():
     from streaming_parquet import _core
     for text, reason in (('{"port": "8815"}', "port is not a number"),
+                         ('{"feed_port": "8815"}', "feed_port is not a number"),
                          ('{"name": 5}', "name is not text"),
                          ('[1]', "not a JSON object"),
                          ('{"files": [{"rows": 1}]}', "no checkpoint")):
@@ -3727,6 +3858,23 @@ def _():
 
 
 print("\n--- the reader's rules (src/core/sp.h: THE READER) ---")
+
+
+@test("a ticket of a writer from before the live feed (a Flight port, no feed_port): the reader waits and says to update the writer")
+def _():
+    import json as _json
+    with tempfile.TemporaryDirectory() as root:
+        path = os.path.join(root, "tickets", "v2test", "oldwriter.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            _json.dump({"name": "v2test/oldwriter", "host": "127.0.0.1", "port": 8815,
+                        "ts": time.time(), "run": "2026-11-30T00:00:00.000000Z"}, f)
+        a = sp.connect("v2test/oldwriter", memory=MemoryOptions(rows=500), archive=root)
+        st = a.connection_state()
+        assert st.state == "waiting", st
+        assert "serves no live feed" in st.reason and "Arrow Flight (port 8815)" in st.reason \
+            and "update streaming-parquet where the writer runs" in st.reason, st.reason
+        a.close()
 
 
 class _Lines:
@@ -3799,7 +3947,7 @@ def _():
         other = sp.create_stream("rd/late/other", flat, publish=False)    # the folder exists in this process alone
         a = sp.connect("rd/late/s", archive=tmp)
         assert a.connection_state().state == "no-ticket", a.connection_state().state
-        s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False) # internal: no ticket, no Flight
+        s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False) # internal: no ticket, no live feed
         s.append(pa.record_batch([pa.array(range(10))], schema=flat))
         s.commit()
         wait_for(lambda: a.connection_state().state == "streaming", what="the reader finds the local stream")

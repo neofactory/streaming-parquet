@@ -517,7 +517,7 @@ func (r *Ring) Commit() (int64, error) {
 }
 
 // AppendRecord bulk-ingests an arrow record with the ring's schema —
-// the memcpy path, auto-committing. THIS is how a received Flight/IPC
+// the memcpy path, auto-committing. THIS is how a received IPC
 // stream enters the ring.
 func (r *Ring) AppendRecord(rec arrow.RecordBatch) error {
 	return r.AppendRecordAt(rec, -1)

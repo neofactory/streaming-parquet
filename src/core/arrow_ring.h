@@ -9,7 +9,7 @@
  * ArrowSchema; batches come in as ArrowArray; record sets go out as
  * ArrowArrayStream. No types are invented at this boundary, which is
  * what lets Python/Go/Rust/C++ bindings stay thin and lets DuckDB,
- * Flight, IPC, and parquet writers consume the ring directly.
+ * IPC and parquet writers consume the ring directly.
  *
  * Threading contract: ONE writer thread per ring (ar_row_*, ar_set_*,
  * ar_commit, ar_append_*). Any number of reader threads (ar_get_*,
@@ -196,8 +196,8 @@ int ar_commit(ArRing *ring, int64_t *out_committed_count, Report *report);
  * otherwise). This is the memcpy path: per fixed-width leaf one or two
  * memcpys (ring wrap), per var-width leaf one data memcpy plus an O(n)
  * offset rebase, bitmaps memcpy when the landing slot is 8-aligned and
- * shift-copied when not. Auto-commits. THIS is how a received Flight/
- * IPC stream enters the ring. A row whose slot a pin holds: REPORT_BLOCKED,
+ * shift-copied when not. Auto-commits. THIS is how a received IPC
+ * stream enters the ring. A row whose slot a pin holds: REPORT_BLOCKED,
  * and no row of the batch is taken. The rows whose slots the batch
  * uses leave the readable window (ar_oldest_seq) before the copy
  * begins, in one step with the look for a pin; the new rows are
@@ -315,7 +315,7 @@ int64_t ar_recordset_hi (const ArRecordSet *rs);  /* one past the last  */
 /* Export the set as an ArrowArrayStream of zero-copy record batches.
  * Chunk boundaries: the physical ring wrap plus var-width segment
  * boundaries / rewrite discontinuities. THIS is the universal egress:
- * hand the stream to DuckDB's C API, a Flight DoGet writer, an IPC
+ * hand the stream to DuckDB's C API, an IPC
  * file writer, a parquet writer, or import it into pyarrow/arrow-go/
  * arrow-rs. The stream (and each batch it yields) holds the pin's
  * references; releasing the stream after the record set is safe.
@@ -332,8 +332,8 @@ void ar_recordset_release(ArRecordSet *rs);
 
 /* Hand off: drop the CALLER's reference without dropping the pin. The
  * pin then lives exactly as long as the exported stream/batches do and
- * releases itself when the last consumer releases (e.g. when a Flight
- * push or parquet write task finishes with the batch). For fire-and-
+ * releases itself when the last consumer releases (e.g. when a
+ * parquet write task finishes with the batch). For fire-and-
  * forget publish paths. Call exactly one of release/detach. */
 void ar_recordset_detach(ArRecordSet *rs);
 
@@ -359,6 +359,246 @@ int  ar_chunks_next(ArChunkCursor *cursor, struct ArrowArray *out,
                     int64_t *first_seq, Report *report);
 void ar_chunks_free(ArChunkCursor *cursor);
 
+/* ---- the live feed: a ring's rows as messages for a reader's ring -------
+ *
+ * THE LIVE FEED
+ *
+ * A reader in another process keeps a ring with the writer's newest
+ * rows. The writer's process makes messages from its ring, the reader's
+ * process puts them into its ring, and the two hosts move the bytes
+ * between them on a connection they own (a TCP socket). The core makes
+ * and reads every message. A host reads no byte of one: it asks
+ * ar_feed_header how long the message is, and moves it.
+ *
+ * A message is a header of AR_FEED_HEADER_BYTES and a body. Every
+ * number is little-endian.
+ *
+ *   bytes  0..3   "SPLF"
+ *          4      the version, AR_FEED_VERSION
+ *          5      the kind (ArFeedKind)
+ *          6..7   0
+ *          8..11  the length of the body in bytes
+ *          12..15 the CRC-32 (zlib's) of the header with these four
+ *                 bytes 0, and the body
+ *          16..23 a row number (below, by kind); -1 for none
+ *          24..31 the writer's ticket revision
+ *          32..35 the count of rows
+ *          36..39 0
+ *
+ * The kinds, in the order of a connection:
+ *
+ *   REQUEST  reader to writer, once. The header's row: the first row
+ *            the reader wants; -1 for "begin at the writer's next row".
+ *            Body: the stream's name, the count of columns wanted
+ *            (2 bytes; 0 for all), and each column's name. A text is a
+ *            2-byte length and its bytes.
+ *   HELLO    writer to reader, once. The header's row: the row the feed
+ *            begins at. Body: the count of the feed's leaves (4 bytes);
+ *            for each leaf 12 bytes (kind, flags, class, 0, the item
+ *            size and the width as 4 bytes each); the length of the
+ *            schema (4 bytes) and the schema, as bytes the two hosts
+ *            read (an Arrow IPC schema message).
+ *   ROWS     writer to reader, as rows are committed. The header's row
+ *            and count: the rows [row, row + count). With count 0 the
+ *            message carries the revision alone, and its row is -1: a
+ *            host sends it when a second passed with no row, so the
+ *            reader knows the writer is there.
+ *   ERROR    writer to reader, in place of HELLO, and then the writer
+ *            closes: why it refused the request, as text.
+ *
+ * The body of ROWS has, for each leaf of the feed in order:
+ *
+ *   a nullable leaf   first its validity bits, one for each row, bit 0
+ *                     of the first byte for the first row
+ *   then by its kind
+ *     fixed width     count * width bytes
+ *     boolean         one bit for each row, as the validity bits
+ *     variable width  count lengths of 4 bytes, in elements, and then
+ *                     the elements of every row
+ *
+ * There is no padding. A message is at most AR_FEED_MOST_BODY_BYTES of
+ * body. A header's row number is -1 or 0 to AR_FEED_MOST_ROW: a header
+ * with another is refused, so the sum of a row number and a count of
+ * rows is always a number an int64 holds.
+ *
+ * A row number that is above the reader's next row is a gap: the reader
+ * was too far behind, and the writer did not send it the rows between
+ * (THE MARGIN). The reader's ring jumps, as ar_append_batch_at does.
+ *
+ * THE MARGIN
+ *
+ * The writer reuses the slot of row r when it begins row r + capacity,
+ * and a pin on that slot makes its ar_row_begin answer REPORT_BLOCKED
+ * (THE PIN RULE, arrow_ring.c). A feed pins the rows of a message while
+ * it copies them into its buffer. A feed that began a message at the
+ * ring's oldest row would pin the slot the writer needs next, and a
+ * reader a whole ring behind would stop its writer.
+ *
+ * So a feed begins no message in the oldest quarter of a full ring
+ * (AR_RING_MARGIN_SHARE): the writer must begin a quarter of the ring's
+ * rows during one copy to reach the feed's pin. A reader that is more
+ * than three quarters of the ring behind is sent the rows from there
+ * on; the rows before are a gap in its row numbers.
+ *
+ * What the margin does not cover: a batch of more than a quarter of the
+ * ring's rows (ar_append_batch) begins that many rows in one call. The
+ * feed of a reader three quarters of the ring behind can refuse such a
+ * batch (REPORT_BLOCKED), as a view's scan can. The stream core's
+ * views begin no scan in the same quarter, for the same reason (sp.h:
+ * SP_VIEW_RING_MARGIN_SHARE; a test of the stream package holds the
+ * two rows equal).
+ */
+#define AR_RING_MARGIN_SHARE 0.25
+
+typedef enum {
+  AR_FEED_REQUEST = 1,
+  AR_FEED_HELLO = 2,
+  AR_FEED_ROWS = 3,
+  AR_FEED_ERROR = 4
+} ArFeedKind;
+
+#define AR_FEED_VERSION 1
+#define AR_FEED_HEADER_BYTES 40
+#define AR_FEED_BUFFER_BYTES (1 << 20)     /* a feed's buffer, to begin */
+#define AR_FEED_MOST_BODY_BYTES (1 << 30)
+#define AR_FEED_MOST_ROW ((int64_t)1 << 62)
+
+/* The times of the two hosts, in seconds: the core does not wait
+ * (report.h), and the hosts wait the same.
+ *
+ *   QUIET   a writer that sent a reader nothing for this long sends it
+ *           a ROWS message with no rows
+ *   LOST    a reader that got no byte for this long calls the writer
+ *           lost: it closes the connection and looks for the writer
+ *           again. The time is from byte to byte, not for a message: a
+ *           large message on a slow path is not a lost writer.
+ *   SEND    a writer whose reader did not take a whole message in this
+ *           long closes that reader's connection
+ *   PIN     a reader whose rows a pin on its own ring refuses
+ *           (REPORT_BLOCKED from ar_feed_apply) calls again each
+ *           millisecond; after this long it says so in its log and
+ *           calls the connection lost
+ */
+#define AR_FEED_QUIET_SECONDS 1.0
+#define AR_FEED_LOST_SECONDS 10.0
+#define AR_FEED_SEND_SECONDS 30.0
+#define AR_FEED_PIN_SECONDS 30.0
+
+/* The numbers above, for a host that does not compile this header (the
+ * Python package). */
+typedef struct {
+  int32_t header_bytes;
+  double quiet_seconds, lost_seconds, send_seconds, pin_seconds;
+} ArFeedNumbers;
+void ar_feed_numbers(ArFeedNumbers *out);
+
+/* What a header says. */
+typedef struct {
+  int32_t kind;             /* ArFeedKind */
+  int64_t body_bytes;       /* the bytes that follow the header */
+  int64_t row;
+  int64_t revision;
+  int64_t rows;
+} ArFeedHeader;
+
+/* Read a header: AR_FEED_HEADER_BYTES at `header`. REPORT_REFUSED when
+ * the bytes are not a header of the live feed, REPORT_UNSUPPORTED for a
+ * version this library does not read. The CRC is checked by the
+ * function that reads the whole message. */
+int ar_feed_header(const void *header, ArFeedHeader *out, Report *report);
+
+/* Free a message one of the functions below made in *out. */
+void ar_feed_free(void *message);
+
+/* -- the reader's side -- */
+
+/* The REQUEST message in *out (ar_feed_free it). columns: the top-level
+ * columns wanted, in the order wanted; n_columns 0 for all of them. */
+int ar_feed_request(const char *name, int64_t first_row,
+                    const char *const *columns, int32_t n_columns,
+                    void **out, int64_t *out_len, Report *report);
+
+/* The schema bytes of a HELLO message: *schema points into the message.
+ * The header (ar_feed_header) has the row the feed begins at. */
+int ar_feed_hello_read(const void *message, int64_t len,
+                       const void **schema, int64_t *schema_len,
+                       Report *report);
+
+/* REPORT_OK when `ring`, which the reader made from the HELLO's schema,
+ * has the leaves the HELLO lists. REPORT_REFUSED names the first leaf
+ * that differs: such a ring cannot take the feed's rows. */
+int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
+                  Report *report);
+
+/* Put the rows of a ROWS message into the reader's ring, at the row
+ * numbers the message gives, and commit them. A message with no rows
+ * changes nothing. A message with more rows than the ring holds leaves
+ * its newest rows in the ring. REPORT_BLOCKED when a pin holds a slot
+ * the rows need: the ring is as it was, apart from a jump the message's
+ * row number made; the host waits and calls again with the same
+ * message. REPORT_REFUSED for bytes that are not a whole ROWS message
+ * of this ring's leaves (the CRC, the lengths). The writer's thread of
+ * the reader's ring calls this: one thread. */
+int ar_feed_apply(ArRing *ring, const void *message, int64_t len,
+                  Report *report);
+
+/* The text of an ERROR message: *text points into the message, and has
+ * no final 0. */
+int ar_feed_error_read(const void *message, int64_t len, const char **text,
+                       int64_t *text_len, Report *report);
+
+/* -- the writer's side -- */
+
+/* A REQUEST message, read. */
+typedef struct ArFeedRequest ArFeedRequest;
+int ar_feed_request_read(const void *message, int64_t len,
+                         ArFeedRequest **out, Report *report);
+void ar_feed_request_free(ArFeedRequest *request);
+const char *ar_feed_request_name(const ArFeedRequest *request);
+int64_t ar_feed_request_first_row(const ArFeedRequest *request);
+int32_t ar_feed_request_column_count(const ArFeedRequest *request);
+const char *ar_feed_request_column(const ArFeedRequest *request, int32_t i);
+
+/* The ERROR message in *out (ar_feed_free it): the host sends it and
+ * closes the connection. */
+int ar_feed_error(const char *text, void **out, int64_t *out_len,
+                  Report *report);
+
+/* What one reader is sent: the leaves of the columns it asked for, the
+ * next row to send, and the buffer its messages are made in. One for
+ * each connection, used by that connection's thread alone; any number
+ * of feeds read one ring. buffer_bytes: the buffer's size, 0 for
+ * AR_FEED_BUFFER_BYTES; it grows when one row is larger. REPORT_REFUSED
+ * for a column the ring does not have, or one named twice. The feed
+ * keeps the ring alive until ar_feed_close. */
+typedef struct ArFeed ArFeed;
+int ar_feed_open(ArRing *ring, const ArFeedRequest *request,
+                 int64_t buffer_bytes, ArFeed **out, Report *report);
+void ar_feed_close(ArFeed *feed);
+
+/* The row of the feed's next message. */
+int64_t ar_feed_next_row(const ArFeed *feed);
+
+/* The HELLO message, made in the feed's buffer: *message is valid until
+ * the feed's next call. schema: the host's bytes for the schema of the
+ * feed's columns. */
+int ar_feed_hello(ArFeed *feed, int64_t revision, const void *schema,
+                  int64_t schema_len, const void **message, int64_t *len,
+                  Report *report);
+
+/* The next ROWS message, made in the feed's buffer: the rows from the
+ * feed's next row to the newest committed row, or as many of them as
+ * the buffer holds; *rows is their count. *message is valid until the
+ * feed's next call. With no row to send, the message has no rows and
+ * carries the revision: the host sends it when a second passed with no
+ * row, and not otherwise. Rows the ring recycled before the feed
+ * reached them are not sent: the message's row number is above the one
+ * before, and the reader sees the gap. The feed pins its rows for the
+ * copy alone, and makes no allocation unless one row is larger than
+ * the buffer. */
+int ar_feed_next(ArFeed *feed, int64_t revision, const void **message,
+                 int64_t *len, int64_t *rows, Report *report);
+
 /* ---- for tests only (report.h: TIME) ------------------------------------ */
 
 /* fixed 1: from now on the core's wall clock is `wall` and its
@@ -371,6 +611,9 @@ void ar_test_set_clock(int fixed, double wall, double mono);
  * them fail (REPORT_NO_MEMORY); under 0: all work again. For the test
  * that every such failure is loud and leaks nothing. */
 void ar_test_set_alloc_budget(int64_t allow);
+
+/* The CRC-32 the live feed's messages carry, of n bytes. */
+uint32_t ar_test_crc32(const void *data, int64_t n);
 
 #ifdef __cplusplus
 }  /* extern "C" */

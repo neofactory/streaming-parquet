@@ -6,11 +6,12 @@ connected stream that source is one of two:
 
   the writer's own ring -- the named stream is written in this process:
             the connected stream reads that stream's _StreamData in
-            place. Zero copies, no Flight loopback, no threads.
-  a feed -- a _Feeder owns a Flight receive thread that fills a
-            _StreamData ring of the connected stream's own via
-            append_batch (the C memcpy ingest). One feeder for each
-            connected stream; closing the stream stops it.
+            place. Zero copies, no connection, no threads.
+  a feed -- a _Feeder owns a thread that connects to the writer's
+            live feed (_feed_server.py) and puts the rows it is sent
+            into a _StreamData ring of the connected stream's own. One
+            feeder for each connected stream; closing the stream stops
+            it.
 
 A feeder's rules (where the writer is, when to wait, when to start
 again on a fresh ring, what to log) are the stream core's: src/core/sp.h,
@@ -21,7 +22,7 @@ The states of a feed (ConnectionState.state):
     "archive-unreachable" -- the archive can't be read
     "no-ticket"    -- archive readable, no ticket there
     "waiting"      -- have a stale ticket, the writer appears dead
-    "connecting"   -- attempting the Flight connection
+    "connecting"   -- connecting to the writer's live feed
     "streaming"    -- rows flow (always, for a ring read in place)
     "reconnecting" -- lost the connection, retrying with backoff
     "closed"       -- closed (or the stream read in place closed)
@@ -29,13 +30,15 @@ The states of a feed (ConnectionState.state):
 
 import os
 import re
+import socket
 import threading
 import time
 
 import pyarrow as pa
-import pyarrow.flight as flight
 
-from arrow_ring import StaleReadError
+from arrow_ring import StaleReadError, PinStalledError, _feed
+
+from ._feed_server import read_message, schema_from_bytes, end
 
 from ._diag import _diag
 from ._options import ParquetOptions
@@ -131,27 +134,6 @@ class Cursor:
         t = rs.detach()
         self._next = rs.hi
         return t.select(cols) if cols else t
-
-
-def _side_data(meta):
-    """(first row's seq or None, ticket revision or None) from a Flight
-    batch's app_metadata: 16 bytes LE (seq, revision), or 8 (seq only,
-    from a publisher without revisions). Any other size is malformed:
-    appending without the axis would silently misalign, so it refuses."""
-    import struct as _s
-    if meta is None or len(meta) == 0:
-        return None, None
-    raw = meta.to_pybytes()
-    if len(raw) == 16:
-        seq, revision = _s.unpack('<qq', raw)
-    elif len(raw) == 8:
-        seq, revision = _s.unpack('<q', raw)[0], None
-    else:
-        raise ValueError(
-            f"batch app_metadata is {len(raw)} bytes (want 16: the LE "
-            f"origin seq and ticket revision; or 8: the seq) -- malformed "
-            f"publisher; dropping the connection")
-    return (seq if seq >= 0 else None), revision
 
 
 class _Copy:
@@ -312,15 +294,17 @@ class _Copy:
 
 
 class _Feeder:
-    """Owns a _StreamData and the Flight receive thread that fills it.
+    """Owns a _StreamData and the thread that fills it from the
+    writer's live feed.
 
     One per remote connection. Lifecycle: poll the discovery root for a
-    live ticket (<root>/tickets/<name>.json), connect, discover the
-    schema (get_flight_info), build the ring, do_get, append every
-    received batch into the ring; reconnect with exponential backoff
-    on loss. A publisher restart drops the connection, and the
-    reconnect re-reads the ticket -- that is how endpoint changes are
-    picked up. A direct `ticket` skips discovery entirely (no root).
+    live ticket (<root>/tickets/<name>.json), connect, send the
+    request, learn the schema from the HELLO message, build the ring,
+    put the rows of every message into the ring; reconnect with
+    exponential backoff on loss. A publisher restart drops the
+    connection, and the reconnect re-reads the ticket -- that is how
+    endpoint changes are picked up. A direct `ticket` skips discovery
+    entirely (no root).
     """
 
     def __init__(self, name, ticket=None, archive=None, capacity=5000,
@@ -349,10 +333,10 @@ class _Feeder:
         self.data = None                 # _StreamData, built on first connect
         self.copy = copy                 # _Copy: this reader's own files, or None
         self._closed = False
-        self._client = None
-        self._reader = None
+        self._sock = None                # the connection to the writer
+        self._buf = bytearray(1 << 16)   # the message in hand; it grows
         self._lock = threading.Lock()
-        # the publisher's ticket revision, from each batch's side data:
+        # the publisher's ticket revision, from each message's header:
         # a change means the ticket changed, so a reader re-reads it
         self.ticket_revision = None
         self._revision_cond = threading.Condition()
@@ -402,18 +386,9 @@ class _Feeder:
             self._closed = True
             self._state = "closed"
             self._stop_event.set()
-            reader = self._reader
-            client = self._client
-        if reader is not None:
-            try:
-                reader.cancel()
-            except Exception:
-                pass
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
+            sock = self._sock
+        if sock is not None:
+            end(sock)                    # ends a read that waits
         if threading.current_thread() is not self._lifecycle:
             self._lifecycle.join(timeout=1.0)
         if self.copy is not None:
@@ -511,20 +486,30 @@ class _Feeder:
             # them to the old ring is the livelock (the ring rightly
             # refuses a row number that goes back).
             ticket = self._ticket
-            why = None
+            where = f"{ticket.get('host')}:{ticket.get('feed_port')}"
+            sock = None
             try:
-                self._client = flight.connect(
-                    f"grpc://{ticket['host']}:{ticket['port']}")
-                descriptor = flight.FlightDescriptor.for_path(self.name)
-                info = self._client.get_flight_info(descriptor)
-                schema = info.schema
-                if self._columns is not None:
-                    schema = pa.schema(
-                        [schema.field(c) for c in self._columns])
-                    ticket_str = f"{self.name}:{','.join(self._columns)}"
-                else:
-                    ticket_str = self.name
-
+                sock = socket.create_connection(
+                    (ticket["host"], ticket["feed_port"]),
+                    timeout=_feed.LOST_SECONDS)
+                with self._lock:
+                    if self._closed:
+                        break
+                    self._sock = sock
+                # The request: the writer's next row on (-1). A reader
+                # that connects again has a gap between the rows it has
+                # and the rows it gets.
+                sock.settimeout(_feed.SEND_SECONDS)
+                sock.sendall(_feed.request(self.name, -1, self._columns))
+                # the writer sends a message at least each QUIET_SECONDS:
+                # a connection with none for LOST_SECONDS is lost
+                sock.settimeout(_feed.LOST_SECONDS)
+                self._buf, n, h = read_message(sock, self._buf)
+                if h.kind == _feed.ERROR:
+                    raise RuntimeError(
+                        f"the writer refused the request: "
+                        f"{_feed.error_text(self._buf, n)}")
+                schema = schema_from_bytes(_feed.hello_schema(self._buf, n))
                 if self.data is None:
                     self.data = _StreamData(
                         self.name, schema, capacity=self._capacity,
@@ -532,17 +517,19 @@ class _Feeder:
                     if self.copy is not None:
                         self.copy.ring_made(
                             self.data, self._core.run or ticket.get("run"))
+                # the ring in hand takes this feed's rows
+                self.data.ring.check_feed(self._buf, n)
 
                 self._core.connected()
                 self._state, self._reason = "streaming", None
-                # TotalRecords is the committed row count: the first
-                # request starts at the newest row
-                self._receive(self._client, ticket_str, info.total_records)
+                why = self._receive(sock, h.row)
             except Exception as e:
-                if self._closed:
-                    break
-                why = (f"connect to {ticket.get('host')}:"
-                       f"{ticket.get('port')} failed: {e}")
+                why = f"connect to {where} failed: {e}"
+            finally:
+                with self._lock:
+                    self._sock = None
+                if sock is not None:
+                    sock.close()
             if self._closed:
                 break
             step = self._took(self._core.lost(why))
@@ -550,66 +537,83 @@ class _Feeder:
         self._core.close()
         self._state = "closed"
 
-    def _receive(self, client, ticket_str, from_seq):
-        """The pull loop (the publisher's _flight_server says why a pull):
-        ask for the rows from from_seq on, append the answer, ask again
-        from the seq reached. One answer in flight; the next request is
-        the acknowledgment. A quiet stream answers empty after a second,
-        carrying the ticket revision. Returns on close or on the first
-        error; the lifecycle loop reconnects."""
+    def _receive(self, sock, from_row):
+        """Put the rows of every message into the ring, until the feeder
+        closes or the connection fails. Returns why it ended, in words
+        (None: the feeder closed); the lifecycle loop connects again."""
         t_connect = time.monotonic()
-        _diag.info(f"[{self.name}] RECV START: pulling from seq {from_seq}")
-        name, _, cols = ticket_str.partition(":")
-        answers = 0
+        _diag.info(f"[{self.name}] RECV START: from row {from_row}")
+        messages = 0
         rows = 0
-        reader = None
+        why = None
         try:
             while not self._closed:
-                ticket = f"{name}@{from_seq}" + (f":{cols}" if cols else "")
-                reader = client.do_get(flight.Ticket(ticket.encode("utf-8")))
-                with self._lock:
-                    if self._closed:
-                        try:
-                            reader.cancel()
-                        except Exception:
-                            pass
-                        return
-                    self._reader = reader
-                for chunk in reader:
-                    at_seq, revision = _side_data(chunk.app_metadata)
-                    if revision is not None and revision != self.ticket_revision:
-                        with self._revision_cond:
-                            self.ticket_revision = revision
-                            self._revision_cond.notify_all()
-                    batch = chunk.data
-                    if batch.num_rows == 0:
-                        if self.copy is not None:
-                            self.copy.after_rows()   # a checkpoint due by time
-                        continue    # a quiet stream: the revision only
-                    answers += 1
-                    rows += batch.num_rows
-                    if answers == 1:
-                        _diag.info(f"[{self.name}] RECV FIRST BATCH: "
-                                   f"{batch.num_rows} rows from seq {at_seq}, "
+                self._buf, n, h = read_message(sock, self._buf)
+                if h.kind != _feed.ROWS:
+                    raise RuntimeError(f"a message of kind {h.kind} where "
+                                       f"rows belong")
+                if h.rows == 0:
+                    # a quiet stream: the revision only (the core checks
+                    # the message all the same)
+                    self.data.ring.apply_feed(self._buf, n)
+                    if self.copy is not None:
+                        self.copy.after_rows()   # a checkpoint due by time
+                else:
+                    messages += 1
+                    rows += h.rows
+                    if messages == 1:
+                        _diag.info(f"[{self.name}] RECV FIRST ROWS: "
+                                   f"{h.rows} rows from row {h.row}, "
                                    f"{time.monotonic() - t_connect:.3f}s "
                                    f"after connect")
-                    # publisher's origin seq: keep the local ring on the
-                    # publisher's seq axis (a jump past from_seq is a
-                    # gap: rows recycled before this reader asked)
-                    if self.copy is not None:
-                        self.copy.before_rows(
-                            at_seq if at_seq is not None else from_seq)
-                    self.data.ring.append_batch(batch, at_seq=at_seq)
-                    if self.copy is not None:
-                        self.copy.after_rows()
-                    from_seq = (at_seq if at_seq is not None else from_seq) + batch.num_rows
+                    self._take(n, h)
+                # the message was whole (its CRC): its revision counts
+                if h.revision != self.ticket_revision:
+                    with self._revision_cond:
+                        self.ticket_revision = h.revision
+                        self._revision_cond.notify_all()
         except Exception as e:
             if not self._closed:
-                _diag.error(f"[{self.name}] RECV ERROR: {e} "
-                            f"(after {answers} answers, {rows} rows)")
+                why = str(e) or type(e).__name__
+                _diag.error(f"[{self.name}] RECV ERROR: {why} "
+                            f"(after {messages} messages, {rows} rows)")
         finally:
-            with self._lock:
-                if reader is not None and self._reader is reader:
-                    self._reader = None
-            _diag.info(f"[{self.name}] RECV DONE: {answers} answers, "
+            _diag.info(f"[{self.name}] RECV DONE: {messages} messages, "
                        f"{rows} rows, {time.monotonic() - t_connect:.1f}s")
+        return why
+
+    def _take(self, n, h):
+        """Put a ROWS message's rows into the ring. A pin on the ring (a
+        query that reads it) can hold a slot the rows need: the rows
+        wait for it, a millisecond at a time, for at most PIN_SECONDS.
+        While they wait this reader takes nothing from the socket, so
+        the writer's messages wait too. Until 2026-12 a refused append
+        ended the connection at once, and the ring started again at the
+        writer's newest row."""
+        since = None
+        said = False
+        while True:
+            if self.copy is not None:
+                self.copy.before_rows(h.row)     # a file of its own begins here
+            try:
+                self.data.ring.apply_feed(self._buf, n)
+            except PinStalledError as e:
+                if self._closed:
+                    return
+                now = time.monotonic()
+                since = now if since is None else since
+                last = h.row + h.rows - 1
+                if now - since >= _feed.PIN_SECONDS:
+                    raise RuntimeError(
+                        f"rows {h.row} to {last} waited {now - since:.0f} s "
+                        f"for a pin on this reader's memory, and are given "
+                        f"up: {e}") from None
+                if now - since >= 1.0 and not said:
+                    said = True
+                    _diag.warning(f"[{self.name}] rows {h.row} to {last} wait "
+                                  f"for a pin on this reader's memory: {e}")
+                self._stop_event.wait(0.001)
+                continue
+            if self.copy is not None:
+                self.copy.after_rows()
+            return

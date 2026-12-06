@@ -176,6 +176,7 @@ static const struct { const char *name; int kind; } FIELD[SP_T_FIELDS] = {
     [SP_T_NAME] = {"name", SP_TEXT},
     [SP_T_HOST] = {"host", SP_TEXT},
     [SP_T_PORT] = {"port", SP_INTEGER},
+    [SP_T_FEED_PORT] = {"feed_port", SP_INTEGER},
     [SP_T_RUN] = {"run", SP_TEXT},
     [SP_T_BEAT_SECONDS] = {"beat_seconds", SP_NUMBER},
     [SP_T_STALE_AFTER] = {"stale_after", SP_NUMBER},
@@ -202,7 +203,8 @@ static const struct { const char *name; int field; } OLD_NAME[] = {
 /* The order the members are written in; `unfinished` and `files` go
  * after archived_at. */
 static const int WRITE_ORDER[] = {
-    SP_T_NAME, SP_T_HOST, SP_T_PORT, SP_T_RUN, SP_T_BEAT_SECONDS,
+    SP_T_NAME, SP_T_HOST, SP_T_PORT, SP_T_FEED_PORT, SP_T_RUN,
+    SP_T_BEAT_SECONDS,
     SP_T_STALE_AFTER, SP_T_CHECKPOINT_SECONDS, SP_T_ARCHIVE_SECONDS,
     SP_T_ARCHIVED_ROW, SP_T_ARCHIVED_AT, -1 /* unfinished, files */,
     SP_T_KEEP_SECONDS, SP_T_CATALOG_ETAG, SP_T_REVISION, SP_T_TS,
@@ -902,6 +904,18 @@ int sp_lock_refusal(const char *who, const char *lock_path,
     return report->status;
 }
 
+/* The port of the ticket's writer, for a message: its live feed's, or
+ * the Arrow Flight port of a writer from before 2026-12; "?" for a
+ * ticket with neither. */
+static void ticket_port_text(const SpTicket *t, char out[32]) {
+    int64_t p;
+    if (sp_ticket_integer(t, SP_T_FEED_PORT, &p)
+            || sp_ticket_integer(t, SP_T_PORT, &p))
+        snprintf(out, 32, "%lld", (long long)p);
+    else
+        snprintf(out, 32, "?");
+}
+
 int sp_ownership(const char *who, const char *name, const char *archive,
                  const SpTicket *ticket, const char *host,
                  double if_absent, int *decision, Report *report) {
@@ -912,10 +926,8 @@ int sp_ownership(const char *who, const char *name, const char *archive,
     const char *theirs = sp_ticket_text(ticket, SP_T_HOST);
     if (theirs && host && strcmp(theirs, host) == 0) return REPORT_OK;
 
-    char port[32] = "?";
-    int64_t p;
-    if (sp_ticket_integer(ticket, SP_T_PORT, &p))
-        snprintf(port, sizeof port, "%lld", (long long)p);
+    char port[32];
+    ticket_port_text(ticket, port);
     const char *run = sp_ticket_text(ticket, SP_T_RUN);
     double ts = 0;
     sp_ticket_number(ticket, SP_T_TS, &ts);       /* no ts: stale */
@@ -1618,10 +1630,8 @@ static void reader_poll(SpReader *r, int found, const SpTicket *ticket,
 
     /* a ticket */
     const char *host = sp_ticket_text(ticket, SP_T_HOST);
-    char port[32] = "?";
-    int64_t p;
-    if (sp_ticket_integer(ticket, SP_T_PORT, &p))
-        snprintf(port, sizeof port, "%lld", (long long)p);
+    char port[32];
+    ticket_port_text(ticket, port);
     double ts;
     if (!r->direct && sp_ticket_number(ticket, SP_T_TS, &ts)
             && ticket_is_stale(ticket, now, if_absent)) {
@@ -1629,6 +1639,18 @@ static void reader_poll(SpReader *r, int found, const SpTicket *ticket,
                       "%.0f s ago (stale after %.0f s)",
                       host ? host : "?", port, now - ts,
                       sp_ticket_stale_after(ticket, if_absent));
+        reader_wait(r, step, SP_R_WAITING, mono, 0);
+        return;
+    }
+    int64_t feed_port;
+    if (!sp_ticket_integer(ticket, SP_T_FEED_PORT, &feed_port)) {
+        /* THE TICKET: the live feed */
+        reader_reason(r, "the writer of %s at %s serves no live feed: its "
+                      "ticket has no feed_port. A writer from before "
+                      "2026-12 serves Arrow Flight (port %s), which this "
+                      "reader does not read: update streaming-parquet "
+                      "where the writer runs", r->name, host ? host : "?",
+                      port);
         reader_wait(r, step, SP_R_WAITING, mono, 0);
         return;
     }

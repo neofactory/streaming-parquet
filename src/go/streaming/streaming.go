@@ -2,7 +2,7 @@
 // and their parquet files in one system, over the ring (the rows in
 // memory) and the checkpoint format (the files). It works with the
 // Python package: the same tickets at <archive>/tickets/<name>.json, the
-// same Arrow Flight requests, the same files.
+// same live feed, the same files.
 //
 // Two calls, and no server role:
 //
@@ -22,10 +22,11 @@
 // its writer (Connect); the write calls are an error on a connected
 // stream.
 //
-// A process that creates a stream serves it over Flight on a port the
-// system gives it, and the stream's ticket in the archive names that
-// port. A connected stream finds the ticket and pulls the rows into
-// memory of its own; in the process that writes the stream it reads
+// A process that creates a stream serves its newest rows on a port the
+// system gives it (the live feed), and the stream's ticket in the
+// archive names that port. A connected stream finds the ticket,
+// connects, and is sent the rows into memory of its own; in the
+// process that writes the stream it reads
 // the writer's memory in place. Which side a process is on is decided
 // for each stream, not for the process.
 package streaming
@@ -44,14 +45,14 @@ import (
 	"github.com/neofactory/streaming-parquet/src/go/pqc"
 )
 
-// process holds what the streams of one process share: the Flight
-// face, the logger, and the streams it writes and the feeds of its
+// process holds what the streams of one process share: the live
+// feed's face, the logger, and the streams it writes and the feeds of its
 // connected streams. A program has
 // one, made at its first call (theProcess). A test makes more than
 // one, to be two writers in one test process.
 type process struct {
 	log     *slog.Logger
-	flight  *flightFace
+	feeds   *feedFace
 	archive string // the archive of a call that names none; "" = the environment's
 
 	mu       sync.Mutex
@@ -63,23 +64,24 @@ type process struct {
 
 // processConfig is what newProcess takes.
 type processConfig struct {
-	Archive    string
-	FlightAddr string
-	Logger     *slog.Logger
+	Archive  string
+	FeedAddr string
+	Logger   *slog.Logger
 }
 
 func newProcess(cfg processConfig) (*process, error) {
-	f, err := newFlightFace(cfg.FlightAddr)
-	if err != nil {
-		return nil, err
-	}
-	t := &process{flight: f, log: cfg.Logger, archive: cfg.Archive,
+	t := &process{log: cfg.Logger, archive: cfg.Archive,
 		streams: map[string]*Stream{}, readers: map[*feed]struct{}{},
 		archives: map[string]ticketArchive{}, sinks: map[string]pqc.Sink{}}
 	if t.log == nil {
 		t.log = slog.New(slog.NewTextHandler(os.Stderr,
 			&slog.HandlerOptions{Level: slog.LevelWarn}))
 	}
+	f, err := newFeedFace(cfg.FeedAddr, t.log)
+	if err != nil {
+		return nil, err
+	}
+	t.feeds = f
 	log := t.log
 	pqc.SetWarn(func(text string) { log.Warn(text) })
 	return t, nil
@@ -191,10 +193,11 @@ func (t *process) ListStreams(archive string) ([]string, error) {
 	return names, nil
 }
 
-// FlightPort is the process's Flight port (tests dial it directly).
-func (t *process) FlightPort() int { return t.flight.port }
+// FeedPort is the port of the process's live feed (tests dial it
+// directly).
+func (t *process) FeedPort() int { return t.feeds.port }
 
-// Close closes every reader and every stream, and the Flight face.
+// Close closes every reader and every stream, and the live feed's face.
 func (t *process) Close() error {
 	t.mu.Lock()
 	streams := make([]*Stream, 0, len(t.streams))
@@ -217,7 +220,7 @@ func (t *process) Close() error {
 			first = err
 		}
 	}
-	t.flight.shutdown()
+	t.feeds.shutdown()
 	return first
 }
 
@@ -227,7 +230,7 @@ var (
 	theMu      sync.Mutex
 	theProcess *process // made at the first call that needs it
 	theLogger  *slog.Logger
-	theFlight  string
+	theFeed    string
 )
 
 // SetLogger says where the library's log lines go. With none set,
@@ -248,19 +251,20 @@ func SetLogger(l *slog.Logger) error {
 	return nil
 }
 
-// SetFlightAddress sets the address the process serves its streams on,
-// for a process that readers find by a fixed port (":8815"). With none
-// set the system gives a free port, and each ticket names it. Call it
-// before the first stream or reader: it is refused after.
-func SetFlightAddress(addr string) error {
+// SetFeedAddress sets the address the process serves its streams'
+// live feed on, for a process that readers find by a fixed port
+// (":8815"). With none set the system gives a free port, and each
+// ticket names it. Call it before the first stream or reader: it is
+// refused after.
+func SetFeedAddress(addr string) error {
 	theMu.Lock()
 	defer theMu.Unlock()
 	if theProcess != nil {
-		return fmt.Errorf("SetFlightAddress(%q): this process already "+
-			"serves Flight on port %d; call SetFlightAddress first", addr,
-			theProcess.flight.port)
+		return fmt.Errorf("SetFeedAddress(%q): this process already "+
+			"serves the live feed on port %d; call SetFeedAddress first", addr,
+			theProcess.feeds.port)
 	}
-	theFlight = addr
+	theFeed = addr
 	return nil
 }
 
@@ -268,7 +272,7 @@ func ours() (*process, error) {
 	theMu.Lock()
 	defer theMu.Unlock()
 	if theProcess == nil {
-		t, err := newProcess(processConfig{FlightAddr: theFlight, Logger: theLogger})
+		t, err := newProcess(processConfig{FeedAddr: theFeed, Logger: theLogger})
 		if err != nil {
 			return nil, err
 		}
@@ -291,7 +295,7 @@ func CreateStream(name string, schema *arrow.Schema, o StreamOptions) (*Stream, 
 // with the same read calls; its write calls are an error. A stream this
 // process writes is read in place, in the writer's memory. A stream
 // another process writes is found by its ticket in the archive and
-// pulled over Flight. A stream connected before its writer starts waits
+// sent by the writer's live feed. A stream connected before its writer starts waits
 // for it (ConnectionState says so); a name whose folder does not exist
 // in the archive is an error at once.
 func Connect(name string, o ConnectOptions) (*Stream, error) {
@@ -314,7 +318,7 @@ func ListStreams(archive string) ([]string, error) {
 }
 
 // Close closes every stream and every reader of this process, and
-// stops serving Flight. A call after it starts again.
+// stops serving the live feed. A call after it starts again.
 func Close() error {
 	theMu.Lock()
 	t := theProcess

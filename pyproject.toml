@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "pyarrow>=14",   # Flight; concat_tables(promote_options=); __arrow_c_stream__
+    "pyarrow>=14",   # concat_tables(promote_options=); __arrow_c_stream__
     "cffi",          # ABI mode: the packages load the C cores as libraries (built at install; in a checkout, with `make` on first use)
 ]
 

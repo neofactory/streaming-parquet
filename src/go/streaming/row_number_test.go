@@ -19,13 +19,13 @@ import (
 // row's number against it; the checkpoint interval moves it, with no
 // call from the producer.
 func TestRowNumberFollowsTheCheckpoint(t *testing.T) {
-	tel, err := newProcess(processConfig{FlightAddr: "127.0.0.1:0"})
+	tel, err := newProcess(processConfig{FeedAddr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tel.Close()
-	if tel.FlightPort() == 0 {
-		t.Fatal("a configured Flight address did not bind")
+	if tel.FeedPort() == 0 {
+		t.Fatal("a configured live feed address did not bind")
 	}
 	s, err := tel.CreateStream("t/rownumber", testSchema(),
 		StreamOptions{Memory: &MemoryOptions{Rows: 2000},
@@ -407,9 +407,9 @@ func TestPublishedOrInternal(t *testing.T) {
 		return false
 	}
 	served := func() bool {
-		tel.flight.mu.Lock()
-		defer tel.flight.mu.Unlock()
-		return tel.flight.streams["t/int"] != nil
+		tel.feeds.mu.Lock()
+		defer tel.feeds.mu.Unlock()
+		return tel.feeds.streams["t/int"] != nil
 	}
 	writeRows(t, s, 0, 10)
 	if s.Published() || listed() || served() {
@@ -494,7 +494,7 @@ func TestWriterWaitsForRowsNotYetWritten(t *testing.T) {
 // name when a member is of the wrong kind.
 func TestTicketIsTheCores(t *testing.T) {
 	row, first, final := int64(41), int64(0), int64(30)
-	want := Ticket{Name: "plant/press", Host: "10.0.0.5", Port: 8815,
+	want := Ticket{Name: "plant/press", Host: "10.0.0.5", FeedPort: 8815,
 		Ts: 1762979473.5, Run: "2026-11-12T20:31:12.123456Z",
 		BeatSeconds: 15, StaleAfter: 45, CheckpointSeconds: 0.5,
 		ArchivedRow: &row, ArchivedAt: 1762979472.25, KeepSeconds: 600,

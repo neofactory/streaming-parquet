@@ -127,8 +127,19 @@ enum { C_SIGNED, C_UNSIGNED, C_FLOAT };   /* prim class */
 
 typedef struct Seg { int64_t start, n; uint8_t *data; int64_t nbytes; } Seg;
 
+/* THE SEGMENT TABLE. `segs` and `n_segs` are changed by the writer's
+ * thread alone, and only with *mu held (the ring's seg_mu): a new
+ * segment (pool_append) and segments dropped (pool_reclaim). A thread
+ * that is not the writer's reads the table with *mu held, and only
+ * through pool_find, which copies the entry out. The writer's thread
+ * reads its own table with no lock. A segment's bytes stay where they
+ * are while a pin holds a row in them, so a reader copies from the
+ * entry it took after the lock is gone. Before 2026-12-06 no lock was
+ * taken: a reader's look in the table could meet the writer's realloc
+ * or memmove of it. */
 typedef struct Pool {
   int64_t itemsize, seg_elems, cursor;
+  pthread_mutex_t *mu;
   Seg *segs; int32_t n_segs, cap_segs;
   uint8_t **freelist; int32_t n_free, cap_free;
   int64_t oversized, skipped;
@@ -171,6 +182,7 @@ struct ArRing {
                                 is writing over (THE PIN RULE) */
   Pin *pins;
   pthread_mutex_t pin_mu;
+  pthread_mutex_t seg_mu;    /* the pools' segment tables (Pool) */
   int64_t segment_bytes;
 };
 
@@ -312,6 +324,10 @@ static int flatten(const struct ArrowSchema *s, const char *prefix,
       lf0.width = strstr(f, ",256") ? 32 : 16;
     } else if (f[0] == 'w' && f[1] == ':') {
       lf0.kind = K_BYTES; lf0.width = atoll(f + 2);
+      if (lf0.width < 0)
+        return err(report, REPORT_INVALID, "field '%s': fixed_size_binary of "
+                   "width %lld; a width is 0 or more", path,
+                   (long long)lf0.width);
     } else if (strcmp(f, "u") == 0 || strcmp(f, "U") == 0 ||
                strcmp(f, "z") == 0 || strcmp(f, "Z") == 0) {
       lf0.kind = K_VAR; lf0.itemsize = 1;
@@ -348,8 +364,10 @@ static int flatten(const struct ArrowSchema *s, const char *prefix,
 
 /* ---- pool ------------------------------------------------------------------ */
 
-static void pool_init(Pool *p, int64_t itemsize, int64_t segment_bytes) {
+static void pool_init(Pool *p, int64_t itemsize, int64_t segment_bytes,
+                      pthread_mutex_t *mu) {
   memset(p, 0, sizeof(*p));
+  p->mu = mu;
   p->itemsize = itemsize;
   p->seg_elems = segment_bytes / itemsize;
   if (p->seg_elems < 1) p->seg_elems = 1;
@@ -366,12 +384,15 @@ static void pool_destroy(Pool *p) {
 
 static Seg *pool_append(Pool *p, int64_t start, int64_t n, uint8_t *data,
                         int64_t nbytes) {
+  pthread_mutex_lock(p->mu);              /* THE SEGMENT TABLE */
   if (p->n_segs == p->cap_segs) {
     p->cap_segs = p->cap_segs ? p->cap_segs * 2 : 8;
     p->segs = realloc(p->segs, (size_t)p->cap_segs * sizeof(Seg));
   }
-  Seg *s = &p->segs[p->n_segs++];
+  Seg *s = &p->segs[p->n_segs];
   s->start = start; s->n = n; s->data = data; s->nbytes = nbytes;
+  p->n_segs++;
+  pthread_mutex_unlock(p->mu);
   return s;
 }
 
@@ -383,6 +404,7 @@ static Seg *pool_current(Pool *p) {
   return NULL;
 }
 
+/* The writer's thread, or a caller that holds *mu. */
 static int32_t pool_index_of(const Pool *p, int64_t elem) {
   int32_t lo = 0, hi = p->n_segs;
   while (lo < hi) {
@@ -392,6 +414,27 @@ static int32_t pool_index_of(const Pool *p, int64_t elem) {
     else return mid;
   }
   return -1;
+}
+
+/* The segment that holds element `elem`, copied into *out: for a thread
+ * that is not the writer's (THE SEGMENT TABLE). false when no segment
+ * holds it. */
+static bool pool_find(const Pool *p, int64_t elem, Seg *out) {
+  pthread_mutex_lock(p->mu);
+  int32_t i = pool_index_of(p, elem);
+  if (i >= 0) *out = p->segs[i];
+  pthread_mutex_unlock(p->mu);
+  return i >= 0;
+}
+
+/* True when elements a and b are in one segment. *seg is the caller's
+ * memory of the last segment found (n 0 to begin): rows that follow
+ * each other are in the same one nearly always, and then no lock is
+ * taken. */
+static bool pool_same_segment(const Pool *p, int64_t a, int64_t b, Seg *seg) {
+  if (seg->n == 0 || a < seg->start || a >= seg->start + seg->n)
+    if (!pool_find(p, a, seg)) { seg->n = 0; return false; }
+  return b >= seg->start && b < seg->start + seg->n;
 }
 
 static int pool_alloc(Pool *p, const char *path, const void *data,
@@ -468,9 +511,11 @@ static void pool_reclaim(Pool *p, int64_t floor) {
     }
   }
   if (drop) {
+    pthread_mutex_lock(p->mu);            /* THE SEGMENT TABLE */
     memmove(p->segs, p->segs + drop,
             (size_t)(p->n_segs - drop) * sizeof(Seg));
     p->n_segs -= drop;
+    pthread_mutex_unlock(p->mu);
   }
 }
 
@@ -520,6 +565,7 @@ int ar_ring_new(const struct ArrowSchema *schema, int64_t capacity,
   atomic_init(&r->pending, 0);
   atomic_init(&r->committed, 0);
   pthread_mutex_init(&r->pin_mu, NULL);
+  pthread_mutex_init(&r->seg_mu, NULL);
   r->capacity = capacity;
   r->segment_bytes = 1 << 20;
   if (opts) {
@@ -556,7 +602,7 @@ int ar_ring_new(const struct ArrowSchema *schema, int64_t capacity,
         lf->starts = default_alloc(capacity * 8);
         lf->lens = default_alloc(capacity * 8);
         if (!lf->starts || !lf->lens) oom = true;
-        pool_init(&lf->pool, lf->itemsize, r->segment_bytes);
+        pool_init(&lf->pool, lf->itemsize, r->segment_bytes, &r->seg_mu);
         r->n_var++;
         break;
     }
@@ -601,6 +647,7 @@ static void ring_free_now(ArRing *r) {
   free(r->nullable_leaves);
   if (r->schema.release) r->schema.release(&r->schema);
   pthread_mutex_destroy(&r->pin_mu);
+  pthread_mutex_destroy(&r->seg_mu);
   free(r);
 }
 
@@ -1007,11 +1054,10 @@ int ar_get_var(const ArRing *r, int64_t seq, int32_t leaf,
   if (lf->kind == K_VAR) {
     int64_t n = lf->lens[slot];
     if (n == 0) { *data = NULL; *n_elems = 0; return REPORT_OK; }
-    int32_t si = pool_index_of(&lf->pool, lf->starts[slot]);
-    if (si < 0)
+    Seg s;
+    if (!pool_find(&lf->pool, lf->starts[slot], &s))
       return err(report, REPORT_STALE, "field '%s': value storage recycled", lf->path);
-    Seg *s = &lf->pool.segs[si];
-    *data = s->data + (lf->starts[slot] - s->start) * lf->itemsize;
+    *data = s.data + (lf->starts[slot] - s.start) * lf->itemsize;
     *n_elems = n;
     return REPORT_OK;
   }
@@ -1033,16 +1079,19 @@ uint64_t ar_var_data_address(const ArRing *r, int32_t leaf,
   if (leaf < 0 || leaf >= r->n_leaves) return 0;
   Leaf *lf = &((ArRing *)r)->leaves[leaf];
   if (lf->kind != K_VAR) return 0;
-  int32_t si = pool_index_of(&lf->pool, elem_seq);
-  if (si < 0) return 0;
-  Seg *s = &lf->pool.segs[si];
-  return (uint64_t)(uintptr_t)(s->data + (elem_seq - s->start) * lf->itemsize);
+  Seg s;
+  if (!pool_find(&lf->pool, elem_seq, &s)) return 0;
+  return (uint64_t)(uintptr_t)(s.data + (elem_seq - s.start) * lf->itemsize);
 }
 
 int32_t ar_pool_segment_count(const ArRing *r, int32_t leaf) {
   if (leaf < 0 || leaf >= r->n_leaves) return -1;
   Leaf *lf = &((ArRing *)r)->leaves[leaf];
-  return lf->kind == K_VAR ? lf->pool.n_segs : -1;
+  if (lf->kind != K_VAR) return -1;
+  pthread_mutex_lock(&((ArRing *)r)->seg_mu);
+  int32_t n = lf->pool.n_segs;
+  pthread_mutex_unlock(&((ArRing *)r)->seg_mu);
+  return n;
 }
 
 int64_t ar_pool_oversized_count(const ArRing *r, int32_t leaf) {
@@ -1154,6 +1203,7 @@ int ar_pin(ArRing *r, int64_t lo, int64_t hi, ArRecordSet **out,
 
 typedef struct Chunk { int64_t a, b; } Chunk;   /* physical slot span */
 
+/* NULL when there is no memory for them. */
 static Chunk *compute_chunks(ArRing *r, int64_t lo, int64_t hi,
                              int32_t *n_out) {
   int64_t p0 = lo % r->capacity, total = hi - lo;
@@ -1167,6 +1217,8 @@ static Chunk *compute_chunks(ArRing *r, int64_t lo, int64_t hi,
   }
   int32_t cap = 8, n = 0;
   Chunk *chunks = malloc((size_t)cap * sizeof(Chunk));
+  Seg *seen = calloc((size_t)(r->n_var ? r->n_var : 1), sizeof(Seg));
+  if (!chunks || !seen) { free(chunks); free(seen); *n_out = -1; return NULL; }
   for (int s = 0; s < n_spans; s++) {
     int64_t a = spans[s][0], b = spans[s][1], start = a;
     for (int64_t i = a + 1; i < b; i++) {
@@ -1175,8 +1227,8 @@ static Chunk *compute_chunks(ArRing *r, int64_t lo, int64_t hi,
         Leaf *lf = &r->leaves[r->var_leaves[vi]];
         if (lf->starts[i] != lf->starts[i - 1] + lf->lens[i - 1]) cut = true;
         else if (lf->lens[i] && lf->lens[i - 1] &&
-                 pool_index_of(&lf->pool, lf->starts[i]) !=
-                 pool_index_of(&lf->pool, lf->starts[i - 1])) cut = true;
+                 !pool_same_segment(&lf->pool, lf->starts[i - 1],
+                                    lf->starts[i], &seen[vi])) cut = true;
       }
       if (cut) {
         if (n == cap) { cap *= 2; chunks = realloc(chunks, (size_t)cap * sizeof(Chunk)); }
@@ -1189,6 +1241,7 @@ static Chunk *compute_chunks(ArRing *r, int64_t lo, int64_t hi,
       chunks[n].a = start; chunks[n].b = b; n++;
     }
   }
+  free(seen);
   *n_out = n;
   return chunks;
 }
@@ -1265,14 +1318,13 @@ static int leaf_array(ArRing *r, BatchPriv *bp, int32_t li,
   uint8_t *seg_data = NULL;
   int64_t seg_elems = 0, base = 0;
   if (first_nz >= 0) {
-    int32_t si = pool_index_of(&lf->pool, lf->starts[first_nz]);
-    if (si < 0)
+    Seg s;
+    if (!pool_find(&lf->pool, lf->starts[first_nz], &s))
       return err(report, REPORT_STALE, "field '%s': segment recycled under pin "
                  "(internal error)", lf->path);
-    Seg *s = &lf->pool.segs[si];
-    seg_data = s->data;
-    seg_elems = s->n;
-    base = lf->starts[first_nz] - s->start;
+    seg_data = s.data;
+    seg_elems = s.n;
+    base = lf->starts[first_nz] - s.start;
   }
   int64_t osz = lf->large_offsets ? 8 : 4;
   uint8_t *offs = bp_alloc(bp, (size_t)((n + 1) * osz));
@@ -1483,6 +1535,10 @@ int ar_chunks_next(ArChunkCursor *c, struct ArrowArray *out,
   }
   int32_t n;
   Chunk *chunks = compute_chunks(r, rs->lo, rs->hi, &n);
+  if (!chunks) {
+    ar_recordset_release(rs);
+    return err(report, REPORT_NO_MEMORY, "chunked read");
+  }
   Chunk ch = chunks[0];                  /* the first physical run; the rest next time */
   free(chunks);
   st = build_batch(rs, ch.a, ch.b, out, report);
@@ -1505,8 +1561,14 @@ int ar_recordset_stream(ArRecordSet *rs, struct ArrowArrayStream *out,
   if (!sp) return err(report, REPORT_NO_MEMORY, "stream");
   sp->rs = rs;
   rs_ref(rs);
-  if (rs->hi > rs->lo)
+  if (rs->hi > rs->lo) {
     sp->chunks = compute_chunks(rs->ring, rs->lo, rs->hi, &sp->n_chunks);
+    if (!sp->chunks) {
+      rs_unref(rs);
+      free(sp);
+      return err(report, REPORT_NO_MEMORY, "stream");
+    }
+  }
   out->get_schema = stream_get_schema;
   out->get_next = stream_get_next;
   out->get_last_error = stream_get_last_error;
@@ -1638,30 +1700,21 @@ static int ingest_children(ArRing *r, const struct ArrowSchema *s,
   return REPORT_OK;
 }
 
-static int append_at(ArRing *r, struct ArrowArray *batch,
-                     int64_t first_seq, Report *report) {
-  if (batch == NULL || batch->release == NULL)
-    return err(report, REPORT_INVALID, "append: released/NULL batch");
-  if (first_seq < -1)
-    return err(report, REPORT_INVALID, "append_at: first_seq %lld is invalid "
-               "(-1 = plain append, >= 0 = explicit axis)",
-               (long long)first_seq);
-  int64_t n = batch->length;
-  int st = REPORT_OK;
+/* The start of an append of n rows at first_seq (-1: at the ring's next
+ * row): the checks, the jump in the row numbers, and THE PIN RULE's
+ * step for the rows. *out_pending is the first row's number; the caller
+ * copies the rows in and calls append_end. */
+static int append_begin(ArRing *r, int64_t first_seq, int64_t n,
+                        int64_t *out_pending, Report *report) {
   if (first_seq >= 0) {
     int64_t next = atomic_load(&r->pending);
-    if (first_seq < next) {
-      st = err(report, REPORT_INVALID, "append_at: seq %lld regresses (next "
-               "expected is %lld)", (long long)first_seq,
-               (long long)next);
-      goto done;
-    }
+    if (first_seq < next)
+      return err(report, REPORT_INVALID, "append_at: seq %lld regresses (next "
+                 "expected is %lld)", (long long)first_seq, (long long)next);
     if (first_seq > next) {
-      if (atomic_load(&r->committed) != next) {
-        st = err(report, REPORT_INVALID, "append_at: cannot gap-advance with "
-                 "open (uncommitted) rows");
-        goto done;
-      }
+      if (atomic_load(&r->committed) != next)
+        return err(report, REPORT_INVALID, "append_at: cannot gap-advance with "
+                   "open (uncommitted) rows");
       if (next > 0) {          /* a real gap, not a fresh-ring start */
         report_line(report, &g_clock, REPORT_WARNING,
                     "[arrow_ring] GAP: jumped seq %lld -> %lld (%lld rows "
@@ -1677,47 +1730,64 @@ static int append_at(ArRing *r, struct ArrowArray *batch,
       pthread_mutex_unlock(&r->pin_mu);
     }
   }
-  if (n > r->capacity) {
-    st = err(report, REPORT_INVALID, "append: batch of %lld rows exceeds ring "
-             "capacity %lld", (long long)n, (long long)r->capacity);
-    goto done;
-  }
-  if (n > 0) {
-    int64_t pending = atomic_load(&r->pending), at = 0;
-    /* THE PIN RULE, for the whole batch: the look for a pin on its
-     * slots and the rise of the readable floor past the rows in those
-     * slots are one hold of pin_mu. The floor rises BEFORE the copy: a
-     * pin taken during the copy does not include a row the copy writes
-     * over. When the copy fails, those rows stay unreadable (they are
-     * partly written over) and no row of the batch is taken. */
-    pthread_mutex_lock(&r->pin_mu);
-    const Pin *pin = pin_on_slots(r, pending, n, &at);
-    if (pin) {
-      Pin copy = *pin;
-      pthread_mutex_unlock(&r->pin_mu);
-      st = blocked(r, at, &copy, report);
-      goto done;
-    }
-    if (pending + n - r->capacity > atomic_load(&r->read_floor))
-      atomic_store(&r->read_floor, pending + n - r->capacity);
+  if (n > r->capacity)
+    return err(report, REPORT_INVALID, "append: batch of %lld rows exceeds ring "
+               "capacity %lld", (long long)n, (long long)r->capacity);
+  int64_t pending = atomic_load(&r->pending), at = 0;
+  *out_pending = pending;
+  if (n <= 0) return REPORT_OK;
+  /* THE PIN RULE, for the whole batch: the look for a pin on its
+   * slots and the rise of the readable floor past the rows in those
+   * slots are one hold of pin_mu. The floor rises BEFORE the copy: a
+   * pin taken during the copy does not include a row the copy writes
+   * over. When the copy fails, those rows stay unreadable (they are
+   * partly written over) and no row of the batch is taken. */
+  pthread_mutex_lock(&r->pin_mu);
+  const Pin *pin = pin_on_slots(r, pending, n, &at);
+  if (pin) {
+    Pin copy = *pin;
     pthread_mutex_unlock(&r->pin_mu);
-    int64_t done_rows = 0;
-    while (done_rows < n) {
-      int64_t dest_slot = (pending + done_rows) % r->capacity;
-      int64_t span = n - done_rows;
-      if (dest_slot + span > r->capacity) span = r->capacity - dest_slot;
-      int32_t li = 0;
-      /* the oldest row live after this span: the first one past it,
-       * whose slot this span does not touch */
-      st = ingest_children(r, &r->schema, batch, batch->offset, &li,
-                           done_rows, span, dest_slot,
-                           pending + done_rows + span - r->capacity, report);
-      if (st != REPORT_OK) goto done;
-      done_rows += span;
-    }
-    atomic_store(&r->pending, pending + n);
-    atomic_store(&r->committed, pending + n);
+    return blocked(r, at, &copy, report);
   }
+  if (pending + n - r->capacity > atomic_load(&r->read_floor))
+    atomic_store(&r->read_floor, pending + n - r->capacity);
+  pthread_mutex_unlock(&r->pin_mu);
+  return REPORT_OK;
+}
+
+/* The end of an append: the n rows from `pending` are in the ring. */
+static void append_end(ArRing *r, int64_t pending, int64_t n) {
+  if (n <= 0) return;
+  atomic_store(&r->pending, pending + n);
+  atomic_store(&r->committed, pending + n);
+}
+
+static int append_at(ArRing *r, struct ArrowArray *batch,
+                     int64_t first_seq, Report *report) {
+  if (batch == NULL || batch->release == NULL)
+    return err(report, REPORT_INVALID, "append: released/NULL batch");
+  if (first_seq < -1)
+    return err(report, REPORT_INVALID, "append_at: first_seq %lld is invalid "
+               "(-1 = plain append, >= 0 = explicit axis)",
+               (long long)first_seq);
+  int64_t n = batch->length, pending = 0;
+  int st = append_begin(r, first_seq, n, &pending, report);
+  if (st != REPORT_OK) goto done;
+  int64_t done_rows = 0;
+  while (done_rows < n) {
+    int64_t dest_slot = (pending + done_rows) % r->capacity;
+    int64_t span = n - done_rows;
+    if (dest_slot + span > r->capacity) span = r->capacity - dest_slot;
+    int32_t li = 0;
+    /* the oldest row live after this span: the first one past it,
+     * whose slot this span does not touch */
+    st = ingest_children(r, &r->schema, batch, batch->offset, &li,
+                         done_rows, span, dest_slot,
+                         pending + done_rows + span - r->capacity, report);
+    if (st != REPORT_OK) goto done;
+    done_rows += span;
+  }
+  append_end(r, pending, n);
 done:
   batch->release(batch);   /* we consumed it (C-interface ownership) */
   return st;
@@ -1863,5 +1933,832 @@ int ar_to_wire(const ArRing *r, const ArWireMap *m, int64_t seq,
     memcpy(f + m->offsets[i], lf->data + slot * m->sizes[i],
            (size_t)m->sizes[i]);
   }
+  return REPORT_OK;
+}
+
+/* ---- the live feed (arrow_ring.h: THE LIVE FEED) ---------------------------------- */
+
+/* CRC-32, zlib's, eight bytes at a step. */
+static uint32_t g_crc[8][256];
+static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
+
+static void crc_init(void) {
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    g_crc[0][i] = c;
+  }
+  for (int t = 1; t < 8; t++)
+    for (uint32_t i = 0; i < 256; i++)
+      g_crc[t][i] = g_crc[0][g_crc[t - 1][i] & 0xFF] ^ (g_crc[t - 1][i] >> 8);
+}
+
+/* The CRC of more bytes: `crc` is the value so far, 0 to begin. */
+static uint32_t crc32_more(uint32_t crc, const uint8_t *p, size_t n) {
+  pthread_once(&g_crc_once, crc_init);
+  uint32_t c = ~crc;
+  while (n >= 8) {
+    uint32_t a, b;                      /* little-endian hosts */
+    memcpy(&a, p, 4);
+    memcpy(&b, p + 4, 4);
+    a ^= c;
+    c = g_crc[7][a & 0xFF] ^ g_crc[6][(a >> 8) & 0xFF] ^
+        g_crc[5][(a >> 16) & 0xFF] ^ g_crc[4][a >> 24] ^
+        g_crc[3][b & 0xFF] ^ g_crc[2][(b >> 8) & 0xFF] ^
+        g_crc[1][(b >> 16) & 0xFF] ^ g_crc[0][b >> 24];
+    p += 8;
+    n -= 8;
+  }
+  while (n--) c = g_crc[0][(c ^ *p++) & 0xFF] ^ (c >> 8);
+  return ~c;
+}
+
+uint32_t ar_test_crc32(const void *data, int64_t n) {
+  return crc32_more(0, data, (size_t)n);
+}
+
+static void put_u16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_i64(uint8_t *p, int64_t v) { memcpy(p, &v, 8); }
+static uint32_t get_u16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static int64_t get_i64(const uint8_t *p) { int64_t v; memcpy(&v, p, 8); return v; }
+
+static const char *feed_kind_name(int kind) {
+  switch (kind) {
+    case AR_FEED_REQUEST: return "REQUEST";
+    case AR_FEED_HELLO: return "HELLO";
+    case AR_FEED_ROWS: return "ROWS";
+    case AR_FEED_ERROR: return "ERROR";
+  }
+  return "?";
+}
+
+/* The header of the message at m, whose body of `body` bytes is in
+ * place after it: the CRC is over both. */
+static void header_put(uint8_t *m, int kind, int64_t body, int64_t row,
+                       int64_t revision, int64_t rows) {
+  memcpy(m, "SPLF", 4);
+  m[4] = AR_FEED_VERSION;
+  m[5] = (uint8_t)kind;
+  m[6] = m[7] = 0;
+  put_u32(m + 8, (uint32_t)body);
+  put_u32(m + 12, 0);
+  put_i64(m + 16, row);
+  put_i64(m + 24, revision);
+  put_u32(m + 32, (uint32_t)rows);
+  put_u32(m + 36, 0);
+  put_u32(m + 12, crc32_more(0, m, (size_t)(AR_FEED_HEADER_BYTES + body)));
+}
+
+static int header_get(const uint8_t *m, ArFeedHeader *h, Report *report) {
+  if (memcmp(m, "SPLF", 4) != 0)
+    return err(report, REPORT_REFUSED, "live feed: these bytes are not a "
+               "message of the live feed: they begin %02x %02x %02x %02x, and "
+               "a message begins \"SPLF\"", m[0], m[1], m[2], m[3]);
+  if (m[4] != AR_FEED_VERSION)
+    return err(report, REPORT_UNSUPPORTED, "live feed: a message of version "
+               "%d; this library reads version %d", m[4], AR_FEED_VERSION);
+  if (m[5] < AR_FEED_REQUEST || m[5] > AR_FEED_ERROR)
+    return err(report, REPORT_REFUSED, "live feed: a message of kind %d; the "
+               "kinds are 1 to 4", m[5]);
+  h->kind = m[5];
+  h->body_bytes = get_u32(m + 8);
+  h->row = get_i64(m + 16);
+  h->revision = get_i64(m + 24);
+  h->rows = get_u32(m + 32);
+  if (h->row < -1 || h->row > AR_FEED_MOST_ROW)
+    return err(report, REPORT_REFUSED, "live feed: a %s message whose row "
+               "number is %lld; a row number is -1 for none, or 0 to %lld",
+               feed_kind_name(h->kind), (long long)h->row,
+               (long long)AR_FEED_MOST_ROW);
+  if (h->body_bytes > AR_FEED_MOST_BODY_BYTES)
+    return err(report, REPORT_REFUSED, "live feed: a %s message with a body "
+               "of %lld bytes; the most is %d", feed_kind_name(h->kind),
+               (long long)h->body_bytes, AR_FEED_MOST_BODY_BYTES);
+  return REPORT_OK;
+}
+
+void ar_feed_numbers(ArFeedNumbers *out) {
+  out->header_bytes = AR_FEED_HEADER_BYTES;
+  out->quiet_seconds = AR_FEED_QUIET_SECONDS;
+  out->lost_seconds = AR_FEED_LOST_SECONDS;
+  out->send_seconds = AR_FEED_SEND_SECONDS;
+  out->pin_seconds = AR_FEED_PIN_SECONDS;
+}
+
+int ar_feed_header(const void *header, ArFeedHeader *out, Report *report) {
+  BEGIN(report);
+  if (header == NULL || out == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_header: a NULL argument");
+  return header_get(header, out, report);
+}
+
+/* A whole message of the kind wanted: its header in *h, its length and
+ * its CRC checked. */
+static int message_get(const void *msg, int64_t len, int kind,
+                       ArFeedHeader *h, Report *report) {
+  if (msg == NULL || len < AR_FEED_HEADER_BYTES)
+    return err(report, REPORT_REFUSED, "live feed: %lld bytes where a %s "
+               "message belongs: a header alone is %d", (long long)len,
+               feed_kind_name(kind), AR_FEED_HEADER_BYTES);
+  const uint8_t *m = msg;
+  int st = header_get(m, h, report);
+  if (st != REPORT_OK) return st;
+  if (len != AR_FEED_HEADER_BYTES + h->body_bytes)
+    return err(report, REPORT_REFUSED, "live feed: a %s message of %lld "
+               "bytes whose header says %lld", feed_kind_name(h->kind),
+               (long long)len, (long long)(AR_FEED_HEADER_BYTES + h->body_bytes));
+  static const uint8_t zero[4] = {0, 0, 0, 0};
+  uint32_t crc = crc32_more(0, m, 12);
+  crc = crc32_more(crc, zero, 4);
+  crc = crc32_more(crc, m + 16, (size_t)(len - 16));
+  if (crc != get_u32(m + 12))
+    return err(report, REPORT_REFUSED, "live feed: a %s message of %lld "
+               "bytes with a wrong CRC: the header says %08x and the bytes "
+               "give %08x. Its bytes changed on the way.",
+               feed_kind_name(h->kind), (long long)len, get_u32(m + 12), crc);
+  if (h->kind != kind)
+    return err(report, REPORT_REFUSED, "live feed: a %s message where a %s "
+               "message belongs", feed_kind_name(h->kind), feed_kind_name(kind));
+  return REPORT_OK;
+}
+
+void ar_feed_free(void *message) { free(message); }
+
+/* -- REQUEST and ERROR: small messages, made once for each connection -- */
+
+struct ArFeedRequest {
+  char *name;
+  int64_t first_row;
+  int32_t n_columns;
+  char **columns;
+};
+
+int ar_feed_request(const char *name, int64_t first_row,
+                    const char *const *columns, int32_t n_columns,
+                    void **out, int64_t *out_len, Report *report) {
+  BEGIN(report);
+  if (out == NULL || out_len == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_request: a NULL argument");
+  *out = NULL;
+  *out_len = 0;
+  if (name == NULL || name[0] == 0 || strlen(name) > 0xFFFF)
+    return err(report, REPORT_INVALID, "live feed: a request needs the "
+               "stream's name, of 1 to 65535 bytes");
+  if (first_row < -1 || first_row > AR_FEED_MOST_ROW)
+    return err(report, REPORT_INVALID, "live feed: a request for row %lld; "
+               "a row number is 0 to %lld, and -1 asks for the writer's next "
+               "row", (long long)first_row, (long long)AR_FEED_MOST_ROW);
+  if (n_columns < 0 || n_columns > 0xFFFF || (n_columns > 0 && columns == NULL))
+    return err(report, REPORT_INVALID, "live feed: a request for %d columns",
+               n_columns);
+  int64_t body = 2 + (int64_t)strlen(name) + 2;
+  for (int32_t i = 0; i < n_columns; i++) {
+    if (columns[i] == NULL || strlen(columns[i]) > 0xFFFF)
+      return err(report, REPORT_INVALID, "live feed: column %d of the "
+                 "request has no name, or one over 65535 bytes", i);
+    body += 2 + (int64_t)strlen(columns[i]);
+  }
+  uint8_t *m = malloc((size_t)(AR_FEED_HEADER_BYTES + body));
+  if (!m) return err(report, REPORT_NO_MEMORY, "live feed: request");
+  uint8_t *p = m + AR_FEED_HEADER_BYTES;
+  size_t n = strlen(name);
+  put_u16(p, (uint32_t)n); memcpy(p + 2, name, n); p += 2 + n;
+  put_u16(p, (uint32_t)n_columns); p += 2;
+  for (int32_t i = 0; i < n_columns; i++) {
+    n = strlen(columns[i]);
+    put_u16(p, (uint32_t)n); memcpy(p + 2, columns[i], n); p += 2 + n;
+  }
+  header_put(m, AR_FEED_REQUEST, body, first_row, 0, 0);
+  *out = m;
+  *out_len = AR_FEED_HEADER_BYTES + body;
+  return REPORT_OK;
+}
+
+/* A text of the body at *p, as a new string in *out; 0 when the body
+ * ends before the text does, or the text holds a 0 byte. */
+static int text_get(const uint8_t **p, const uint8_t *end, char **out) {
+  if (end - *p < 2) return 0;
+  size_t n = get_u16(*p);
+  if ((size_t)(end - *p - 2) < n || memchr(*p + 2, 0, n) != NULL) return 0;
+  char *t = malloc(n + 1);
+  if (!t) return -1;
+  memcpy(t, *p + 2, n);
+  t[n] = 0;
+  *p += 2 + n;
+  *out = t;
+  return 1;
+}
+
+void ar_feed_request_free(ArFeedRequest *q) {
+  if (q == NULL) return;
+  for (int32_t i = 0; i < q->n_columns; i++) free(q->columns[i]);
+  free(q->columns);
+  free(q->name);
+  free(q);
+}
+
+int ar_feed_request_read(const void *msg, int64_t len, ArFeedRequest **out,
+                         Report *report) {
+  BEGIN(report);
+  if (out == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_request_read: a NULL argument");
+  *out = NULL;
+  ArFeedHeader h;
+  int st = message_get(msg, len, AR_FEED_REQUEST, &h, report);
+  if (st != REPORT_OK) return st;
+  if (h.row < -1)
+    return err(report, REPORT_REFUSED, "live feed: a request for row %lld",
+               (long long)h.row);
+  const uint8_t *p = (const uint8_t *)msg + AR_FEED_HEADER_BYTES;
+  const uint8_t *end = p + h.body_bytes;
+  ArFeedRequest *q = calloc(1, sizeof *q);
+  if (!q) return err(report, REPORT_NO_MEMORY, "live feed: request");
+  q->first_row = h.row;
+  int got = text_get(&p, end, &q->name);
+  int32_t n = 0;
+  if (got == 1 && end - p >= 2) {
+    n = (int32_t)get_u16(p);
+    p += 2;
+    q->columns = calloc((size_t)(n ? n : 1), sizeof(char *));
+    if (!q->columns) got = -1;
+    for (int32_t i = 0; got == 1 && i < n; i++) {
+      got = text_get(&p, end, &q->columns[i]);
+      if (got == 1) q->n_columns = i + 1;
+    }
+  } else if (got == 1) {
+    got = 0;
+  }
+  if (got == 1 && (p != end || q->name[0] == 0)) got = 0;
+  if (got != 1) {
+    ar_feed_request_free(q);
+    if (got < 0) return err(report, REPORT_NO_MEMORY, "live feed: request");
+    return err(report, REPORT_REFUSED, "live feed: a REQUEST message whose "
+               "body of %lld bytes is not a name and a list of columns",
+               (long long)h.body_bytes);
+  }
+  *out = q;
+  return REPORT_OK;
+}
+
+const char *ar_feed_request_name(const ArFeedRequest *q) { return q->name; }
+int64_t ar_feed_request_first_row(const ArFeedRequest *q) { return q->first_row; }
+int32_t ar_feed_request_column_count(const ArFeedRequest *q) { return q->n_columns; }
+const char *ar_feed_request_column(const ArFeedRequest *q, int32_t i) {
+  return (i >= 0 && i < q->n_columns) ? q->columns[i] : NULL;
+}
+
+int ar_feed_error(const char *text, void **out, int64_t *out_len,
+                  Report *report) {
+  BEGIN(report);
+  if (text == NULL || out == NULL || out_len == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_error: a NULL argument");
+  int64_t body = (int64_t)strlen(text);
+  uint8_t *m = malloc((size_t)(AR_FEED_HEADER_BYTES + body));
+  if (!m) return err(report, REPORT_NO_MEMORY, "live feed: error message");
+  memcpy(m + AR_FEED_HEADER_BYTES, text, (size_t)body);
+  header_put(m, AR_FEED_ERROR, body, -1, 0, 0);
+  *out = m;
+  *out_len = AR_FEED_HEADER_BYTES + body;
+  return REPORT_OK;
+}
+
+int ar_feed_error_read(const void *msg, int64_t len, const char **text,
+                       int64_t *text_len, Report *report) {
+  BEGIN(report);
+  if (text == NULL || text_len == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_error_read: a NULL argument");
+  ArFeedHeader h;
+  int st = message_get(msg, len, AR_FEED_ERROR, &h, report);
+  if (st != REPORT_OK) return st;
+  *text = (const char *)msg + AR_FEED_HEADER_BYTES;
+  *text_len = h.body_bytes;
+  return REPORT_OK;
+}
+
+/* -- the feed: the writer's side of one reader -- */
+
+struct ArFeed {
+  ArRing *ring;
+  int32_t *leaves;       /* the ring's leaves the feed carries, in its order */
+  int32_t n_leaves;
+  int32_t n_bits;        /* its rows of bits: validity, and boolean values */
+  int32_t n_var;         /* its variable-width leaves */
+  int64_t row_bytes;     /* one row's bytes in the fixed-width leaves, and
+                            its lengths in the variable-width ones */
+  int64_t next;          /* the next row to send */
+  uint8_t *buf;
+  int64_t cap;
+  Pin pin;               /* the feed's own pin: linked for a copy alone */
+};
+
+#define LEAF_BYTES 12    /* a leaf in HELLO */
+
+static void leaf_put(const Leaf *lf, uint8_t *p) {
+  p[0] = (uint8_t)lf->kind;
+  p[1] = (uint8_t)((lf->nullable ? 1 : 0) | (lf->large_offsets ? 2 : 0) |
+                   (lf->is_list ? 4 : 0));
+  p[2] = (uint8_t)lf->cls;
+  p[3] = 0;
+  put_u32(p + 4, (uint32_t)lf->itemsize);
+  put_u32(p + 8, (uint32_t)lf->width);
+}
+
+/* The leaves under a field: a struct's are its children's, any other
+ * field is one leaf (flatten). */
+static int32_t field_leaves(const struct ArrowSchema *s) {
+  if (strcmp(s->format, "+s") != 0) return 1;
+  int32_t n = 0;
+  for (int64_t i = 0; i < s->n_children; i++) n += field_leaves(s->children[i]);
+  return n;
+}
+
+void ar_feed_close(ArFeed *f) {
+  if (f == NULL) return;
+  if (f->ring) ring_unref(f->ring);
+  free(f->leaves);
+  free(f->pin.var_lo);
+  free(f->buf);
+  free(f);
+}
+
+int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
+                 ArFeed **out, Report *report) {
+  BEGIN(report);
+  if (out == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_open: a NULL argument");
+  *out = NULL;
+  if (r == NULL || q == NULL || buffer_bytes < 0)
+    return err(report, REPORT_INVALID, "ar_feed_open: no ring, no request, "
+               "or a buffer under 0 bytes");
+  ArFeed *f = calloc(1, sizeof *f);
+  if (!f) return err(report, REPORT_NO_MEMORY, "live feed");
+  f->cap = buffer_bytes ? buffer_bytes : AR_FEED_BUFFER_BYTES;
+  if (f->cap < AR_FEED_HEADER_BYTES) f->cap = AR_FEED_HEADER_BYTES;
+  f->leaves = calloc((size_t)(r->n_leaves ? r->n_leaves : 1), sizeof(int32_t));
+  f->pin.var_lo = calloc((size_t)(r->n_var ? r->n_var : 1), sizeof(int64_t));
+  f->buf = malloc((size_t)f->cap);
+  if (!f->leaves || !f->pin.var_lo || !f->buf) {
+    ar_feed_close(f);
+    return err(report, REPORT_NO_MEMORY, "live feed: a buffer of %lld bytes",
+               (long long)(buffer_bytes ? buffer_bytes : AR_FEED_BUFFER_BYTES));
+  }
+  /* the columns' leaves: a top-level field's leaves follow each other */
+  const struct ArrowSchema *s = &r->schema;
+  if (q->n_columns == 0) {
+    for (int32_t i = 0; i < r->n_leaves; i++) f->leaves[i] = i;
+    f->n_leaves = r->n_leaves;
+  }
+  for (int32_t c = 0; c < q->n_columns; c++) {
+    int32_t first = 0, count = 0;
+    for (int64_t i = 0; i < s->n_children; i++) {
+      int32_t n = field_leaves(s->children[i]);
+      if (s->children[i]->name && strcmp(s->children[i]->name, q->columns[c]) == 0) {
+        count = n;
+        break;
+      }
+      first += n;
+    }
+    int twice = 0;
+    for (int32_t e = 0; e < c; e++)
+      if (strcmp(q->columns[e], q->columns[c]) == 0) twice = 1;
+    if (count == 0 || twice) {
+      ar_feed_close(f);
+      if (twice)
+        return err(report, REPORT_REFUSED, "live feed: the request names the "
+                   "column '%s' twice", q->columns[c]);
+      return err(report, REPORT_REFUSED, "live feed: the stream has no column "
+                 "'%s'", q->columns[c]);
+    }
+    for (int32_t k = 0; k < count; k++) f->leaves[f->n_leaves++] = first + k;
+  }
+  for (int32_t k = 0; k < f->n_leaves; k++) {
+    const Leaf *lf = &r->leaves[f->leaves[k]];
+    if (lf->nullable) f->n_bits++;
+    switch (lf->kind) {
+      case K_PRIM: f->row_bytes += lf->itemsize; break;
+      case K_BYTES: f->row_bytes += lf->width; break;
+      case K_FSL: f->row_bytes += lf->width * lf->itemsize; break;
+      case K_BOOL: f->n_bits++; break;
+      case K_VAR: f->row_bytes += 4; f->n_var++; break;
+    }
+  }
+  f->next = q->first_row >= 0 ? q->first_row : atomic_load(&r->committed);
+  f->ring = r;
+  ring_ref(r);
+  *out = f;
+  return REPORT_OK;
+}
+
+int64_t ar_feed_next_row(const ArFeed *f) { return f->next; }
+
+/* Room for a message of `need` bytes in the feed's buffer. */
+static int feed_room(ArFeed *f, int64_t need, Report *report) {
+  if (need <= f->cap) return REPORT_OK;
+  uint8_t *b = realloc(f->buf, (size_t)need);
+  if (!b)
+    return err(report, REPORT_NO_MEMORY, "live feed: a buffer of %lld bytes",
+               (long long)need);
+  f->buf = b;
+  f->cap = need;
+  return REPORT_OK;
+}
+
+int ar_feed_hello(ArFeed *f, int64_t revision, const void *schema,
+                  int64_t schema_len, const void **msg, int64_t *len,
+                  Report *report) {
+  BEGIN(report);
+  if (f == NULL || msg == NULL || len == NULL || schema_len < 0 ||
+      (schema == NULL && schema_len > 0))
+    return err(report, REPORT_INVALID, "ar_feed_hello: a NULL argument");
+  int64_t body = 4 + (int64_t)f->n_leaves * LEAF_BYTES + 4 + schema_len;
+  if (body > AR_FEED_MOST_BODY_BYTES)
+    return err(report, REPORT_OVERFLOW, "live feed: a schema of %lld bytes",
+               (long long)schema_len);
+  int st = feed_room(f, AR_FEED_HEADER_BYTES + body, report);
+  if (st != REPORT_OK) return st;
+  uint8_t *p = f->buf + AR_FEED_HEADER_BYTES;
+  put_u32(p, (uint32_t)f->n_leaves); p += 4;
+  for (int32_t k = 0; k < f->n_leaves; k++, p += LEAF_BYTES)
+    leaf_put(&f->ring->leaves[f->leaves[k]], p);
+  put_u32(p, (uint32_t)schema_len); p += 4;
+  if (schema_len) memcpy(p, schema, (size_t)schema_len);
+  header_put(f->buf, AR_FEED_HELLO, body, f->next, revision, 0);
+  *msg = f->buf;
+  *len = AR_FEED_HEADER_BYTES + body;
+  return REPORT_OK;
+}
+
+/* The leaves of a HELLO body: *leaves and their count; the schema after
+ * them. */
+static int hello_get(const void *msg, int64_t len, const uint8_t **leaves,
+                     int64_t *n_leaves, const uint8_t **schema,
+                     int64_t *schema_len, Report *report) {
+  ArFeedHeader h;
+  int st = message_get(msg, len, AR_FEED_HELLO, &h, report);
+  if (st != REPORT_OK) return st;
+  const uint8_t *p = (const uint8_t *)msg + AR_FEED_HEADER_BYTES;
+  const uint8_t *end = p + h.body_bytes;
+  int64_t n = end - p >= 4 ? get_u32(p) : -1;
+  if (n < 0 || (end - p - 4) / LEAF_BYTES < n ||
+      end - p - 4 - n * LEAF_BYTES < 4 ||
+      get_u32(p + 4 + n * LEAF_BYTES) != end - p - 8 - n * LEAF_BYTES)
+    return err(report, REPORT_REFUSED, "live feed: a HELLO message whose "
+               "body of %lld bytes is not a list of leaves and a schema",
+               (long long)h.body_bytes);
+  *leaves = p + 4;
+  *n_leaves = n;
+  *schema = p + 4 + n * LEAF_BYTES + 4;
+  *schema_len = end - *schema;
+  return REPORT_OK;
+}
+
+int ar_feed_hello_read(const void *msg, int64_t len, const void **schema,
+                       int64_t *schema_len, Report *report) {
+  BEGIN(report);
+  if (schema == NULL || schema_len == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_hello_read: a NULL argument");
+  const uint8_t *leaves, *sch;
+  int64_t n;
+  int st = hello_get(msg, len, &leaves, &n, &sch, schema_len, report);
+  if (st != REPORT_OK) return st;
+  *schema = sch;
+  return REPORT_OK;
+}
+
+int ar_feed_check(const ArRing *r, const void *hello, int64_t len,
+                  Report *report) {
+  BEGIN(report);
+  if (r == NULL) return err(report, REPORT_INVALID, "ar_feed_check: no ring");
+  const uint8_t *leaves, *sch;
+  int64_t n, sch_len;
+  int st = hello_get(hello, len, &leaves, &n, &sch, &sch_len, report);
+  if (st != REPORT_OK) return st;
+  if (n != r->n_leaves)
+    return err(report, REPORT_REFUSED, "live feed: the feed has %lld leaves "
+               "and the reader's ring has %d: the ring was not made from the "
+               "feed's schema", (long long)n, r->n_leaves);
+  for (int32_t i = 0; i < r->n_leaves; i++) {
+    uint8_t mine[LEAF_BYTES];
+    leaf_put(&r->leaves[i], mine);
+    const uint8_t *theirs = leaves + (int64_t)i * LEAF_BYTES;
+    if (memcmp(mine, theirs, LEAF_BYTES) != 0)
+      return err(report, REPORT_REFUSED, "live feed: leaf %d ('%s') of the "
+                 "reader's ring is not the feed's leaf %d: kind %d and %d, "
+                 "flags %d and %d, item size %u and %u, width %u and %u. The "
+                 "ring was not made from the feed's schema.", i,
+                 r->leaves[i].path, i, mine[0], theirs[0], mine[1], theirs[1],
+                 get_u32(mine + 4), get_u32(theirs + 4), get_u32(mine + 8),
+                 get_u32(theirs + 8));
+  }
+  return REPORT_OK;
+}
+
+/* The bytes of n rows in a ROWS body, without the elements of the
+ * variable-width leaves. */
+static int64_t feed_fixed_bytes(const ArFeed *f, int64_t n) {
+  return n * f->row_bytes + (int64_t)f->n_bits * ((n + 7) / 8);
+}
+
+/* n bits of the ring's bitmap `src`, from the slot of row lo on and
+ * around the ring's end, to dst from its bit 0. Returns the byte after
+ * them. */
+static uint8_t *feed_put_bits(uint8_t *dst, const uint8_t *src,
+                              int64_t capacity, int64_t lo, int64_t n) {
+  int64_t bytes = (n + 7) / 8, slot = lo % capacity;
+  if ((slot & 7) == 0 && slot + n <= capacity) {
+    memcpy(dst, src + (slot >> 3), (size_t)bytes);
+    if (n & 7) dst[bytes - 1] &= (uint8_t)((1u << (n & 7)) - 1);
+    return dst + bytes;
+  }
+  memset(dst, 0, (size_t)bytes);
+  for (int64_t i = 0; i < n; i++) {
+    if (bit_test(src, slot)) bit_set(dst, i);
+    if (++slot == capacity) slot = 0;
+  }
+  return dst + bytes;
+}
+
+/* n rows of `width` bytes each of the ring's storage `src`, from the
+ * slot of row lo on and around the ring's end. Returns the byte after
+ * them. */
+static uint8_t *feed_put_rows(uint8_t *dst, const uint8_t *src, int64_t width,
+                              int64_t capacity, int64_t lo, int64_t n) {
+  int64_t slot = lo % capacity;
+  int64_t first = n < capacity - slot ? n : capacity - slot;
+  memcpy(dst, src + slot * width, (size_t)(first * width));
+  if (n > first) memcpy(dst + first * width, src, (size_t)((n - first) * width));
+  return dst + n * width;
+}
+
+static void feed_unpin(ArFeed *f) {
+  ArRing *r = f->ring;
+  pthread_mutex_lock(&r->pin_mu);
+  Pin **pp = &r->pins;
+  while (*pp && *pp != &f->pin) pp = &(*pp)->next;
+  if (*pp) *pp = f->pin.next;
+  pthread_mutex_unlock(&r->pin_mu);
+}
+
+int ar_feed_next(ArFeed *f, int64_t revision, const void **msg, int64_t *len,
+                 int64_t *rows, Report *report) {
+  BEGIN(report);
+  if (f == NULL || msg == NULL || len == NULL || rows == NULL)
+    return err(report, REPORT_INVALID, "ar_feed_next: a NULL argument");
+  ArRing *r = f->ring;
+  *rows = 0;
+  /* the most rows whose fixed part the buffer holds; one row always
+   * goes, and the buffer grows for it */
+  int64_t room = f->cap - AR_FEED_HEADER_BYTES, most = r->capacity;
+  if (feed_fixed_bytes(f, most) > room) {
+    most = room * 8 / (8 * f->row_bytes + f->n_bits);
+    while (most > 1 && feed_fixed_bytes(f, most) > room) most--;
+    if (most < 1) most = 1;
+  }
+  double t0 = now_mono();
+  /* THE PIN RULE: the rows come from the readable window and the pin is
+   * linked in one hold of pin_mu. THE MARGIN (arrow_ring.h): they begin
+   * above the oldest quarter of a full ring. */
+  pthread_mutex_lock(&r->pin_mu);
+  int64_t lo = ar_oldest_seq(r);
+  int64_t above = atomic_load(&r->pending) - r->capacity
+                  + (int64_t)((double)r->capacity * AR_RING_MARGIN_SHARE);
+  if (lo < above) lo = above;
+  if (lo < f->next) lo = f->next;
+  int64_t hi = atomic_load(&r->committed);
+  if (hi - lo > most) hi = lo + most;
+  if (lo < hi) {
+    f->pin.lo = lo;
+    f->pin.hi = hi;
+    f->pin.t0_mono = t0;
+    for (int32_t i = 0; i < r->n_var; i++)
+      f->pin.var_lo[i] = r->leaves[r->var_leaves[i]].starts[lo % r->capacity];
+    f->pin.next = r->pins;
+    r->pins = &f->pin;
+  }
+  pthread_mutex_unlock(&r->pin_mu);
+  if (lo >= hi) {                       /* no row: the revision alone */
+    header_put(f->buf, AR_FEED_ROWS, 0, -1, revision, 0);
+    *msg = f->buf;
+    *len = AR_FEED_HEADER_BYTES;
+    return REPORT_OK;
+  }
+  /* how many of the rows fit, with their elements */
+  int64_t n = hi - lo, elem_bytes = 0;
+  if (f->n_var) {
+    int64_t i = 0;
+    for (; i < n; i++) {
+      int64_t slot = (lo + i) % r->capacity, row = 0;
+      for (int32_t k = 0; k < f->n_leaves; k++) {
+        const Leaf *lf = &r->leaves[f->leaves[k]];
+        if (lf->kind == K_VAR) row += lf->lens[slot] * lf->itemsize;
+      }
+      if (i > 0 && feed_fixed_bytes(f, i + 1) + elem_bytes + row > room) break;
+      elem_bytes += row;
+    }
+    n = i;
+  }
+  int64_t body = feed_fixed_bytes(f, n) + elem_bytes;
+  int st = REPORT_OK;
+  if (body > AR_FEED_MOST_BODY_BYTES)
+    st = err(report, REPORT_OVERFLOW, "live feed: row %lld is %lld bytes, and "
+             "a message holds %d", (long long)lo, (long long)body,
+             AR_FEED_MOST_BODY_BYTES);
+  if (st == REPORT_OK)
+    st = feed_room(f, AR_FEED_HEADER_BYTES + body, report);
+  if (st != REPORT_OK) { feed_unpin(f); return st; }
+
+  uint8_t *p = f->buf + AR_FEED_HEADER_BYTES;
+  for (int32_t k = 0; k < f->n_leaves && st == REPORT_OK; k++) {
+    const Leaf *lf = &r->leaves[f->leaves[k]];
+    if (lf->valid) p = feed_put_bits(p, lf->valid, r->capacity, lo, n);
+    switch (lf->kind) {
+      case K_PRIM:
+        p = feed_put_rows(p, lf->data, lf->itemsize, r->capacity, lo, n);
+        break;
+      case K_BYTES:
+        p = feed_put_rows(p, lf->data, lf->width, r->capacity, lo, n);
+        break;
+      case K_FSL:
+        p = feed_put_rows(p, lf->data, lf->width * lf->itemsize, r->capacity,
+                          lo, n);
+        break;
+      case K_BOOL:
+        p = feed_put_bits(p, lf->data, r->capacity, lo, n);
+        break;
+      case K_VAR: {
+        uint8_t *lens = p;
+        p += n * 4;
+        Seg seg = {0, 0, NULL, 0};
+        for (int64_t i = 0; i < n; i++) {
+          int64_t slot = (lo + i) % r->capacity, count = lf->lens[slot];
+          put_u32(lens + i * 4, (uint32_t)count);
+          if (count == 0) continue;
+          int64_t start = lf->starts[slot];
+          if ((start < seg.start || start >= seg.start + seg.n) &&
+              !pool_find(&lf->pool, start, &seg)) {
+            st = err(report, REPORT_STALE, "field '%s': segment recycled "
+                     "under pin (internal error)", lf->path);
+            break;
+          }
+          memcpy(p, seg.data + (start - seg.start) * lf->itemsize,
+                 (size_t)(count * lf->itemsize));
+          p += count * lf->itemsize;
+        }
+        break;
+      }
+    }
+  }
+  feed_unpin(f);
+  if (st != REPORT_OK) return st;
+  header_put(f->buf, AR_FEED_ROWS, body, lo, revision, n);
+  f->next = lo + n;
+  *msg = f->buf;
+  *len = AR_FEED_HEADER_BYTES + body;
+  *rows = n;
+  return REPORT_OK;
+}
+
+/* -- the reader's side: a ROWS message into its ring -- */
+
+/* Where one leaf's part of a ROWS body is. */
+typedef struct FeedLeaf {
+  const uint8_t *valid;    /* its validity bits, NULL for a leaf with none */
+  const uint8_t *data;     /* its rows; a variable-width leaf: its lengths */
+  const uint8_t *elems;    /* a variable-width leaf: its elements */
+} FeedLeaf;
+
+/* The part of the body at *p that is leaf `lf` for n rows; *p moves past
+ * it. 0 when the body ends before the leaf does. */
+static int feed_leaf_get(const Leaf *lf, int64_t n, const uint8_t **p,
+                         const uint8_t *end, FeedLeaf *out) {
+  int64_t bits = (n + 7) / 8, width = 0;
+  out->valid = out->elems = NULL;
+  if (lf->nullable) {
+    if (end - *p < bits) return 0;
+    out->valid = *p;
+    *p += bits;
+  }
+  switch (lf->kind) {
+    case K_PRIM: width = lf->itemsize; break;
+    case K_BYTES: width = lf->width; break;
+    case K_FSL: width = lf->width * lf->itemsize; break;
+    case K_VAR: width = 4; break;
+    case K_BOOL: break;
+  }
+  int64_t need = bits;                           /* K_BOOL */
+  if (lf->kind != K_BOOL) {
+    if (width > 0 && n > (end - *p) / width) return 0;
+    need = n * width;
+  }
+  if (end - *p < need) return 0;
+  out->data = *p;
+  *p += need;
+  if (lf->kind == K_VAR) {
+    int64_t total = 0;
+    for (int64_t i = 0; i < n; i++) total += get_u32(out->data + i * 4);
+    if (total > (end - *p) / lf->itemsize) return 0;
+    out->elems = *p;
+    *p += total * lf->itemsize;
+  }
+  return 1;
+}
+
+/* Rows [skip, skip + n) of a leaf's part of a body into the ring's
+ * slots from row `pending` on. */
+static int feed_leaf_take(ArRing *r, Leaf *lf, const FeedLeaf *fl,
+                          int64_t skip, int64_t n, int64_t pending,
+                          Report *report) {
+  const uint8_t *elems = fl->elems;
+  if (lf->kind == K_VAR)
+    for (int64_t i = 0; i < skip; i++)
+      elems += (int64_t)get_u32(fl->data + i * 4) * lf->itemsize;
+  int64_t done = 0;
+  while (done < n) {
+    int64_t slot = (pending + done) % r->capacity, span = n - done;
+    if (slot + span > r->capacity) span = r->capacity - slot;
+    int64_t row = skip + done;
+    if (lf->valid) copy_bits(lf->valid, slot, fl->valid, row, span);
+    switch (lf->kind) {
+      case K_PRIM:
+        memcpy(lf->data + slot * lf->itemsize, fl->data + row * lf->itemsize,
+               (size_t)(span * lf->itemsize));
+        break;
+      case K_BYTES:
+        memcpy(lf->data + slot * lf->width, fl->data + row * lf->width,
+               (size_t)(span * lf->width));
+        break;
+      case K_FSL:
+        memcpy(lf->data + slot * lf->width * lf->itemsize,
+               fl->data + row * lf->width * lf->itemsize,
+               (size_t)(span * lf->width * lf->itemsize));
+        break;
+      case K_BOOL:
+        copy_bits(lf->data, slot, fl->data, row, span);
+        break;
+      case K_VAR:
+        /* the oldest row live after this span: the first one past it,
+         * whose slot this span does not touch (pool_retire) */
+        pool_retire(r, lf, pending + done + span - r->capacity);
+        for (int64_t i = 0; i < span; i++) {
+          int64_t bytes = (int64_t)get_u32(fl->data + (row + i) * 4) * lf->itemsize;
+          int64_t start, count;
+          int st = pool_alloc(&lf->pool, lf->path, elems, bytes, &start,
+                              &count, report);
+          if (st != REPORT_OK) return st;
+          lf->starts[slot + i] = start;
+          lf->lens[slot + i] = count;
+          elems += bytes;
+        }
+        break;
+    }
+    done += span;
+  }
+  return REPORT_OK;
+}
+
+int ar_feed_apply(ArRing *r, const void *msg, int64_t len, Report *report) {
+  BEGIN(report);
+  if (r == NULL) return err(report, REPORT_INVALID, "ar_feed_apply: no ring");
+  ArFeedHeader h;
+  int st = message_get(msg, len, AR_FEED_ROWS, &h, report);
+  if (st != REPORT_OK) return st;
+  const uint8_t *body = (const uint8_t *)msg + AR_FEED_HEADER_BYTES;
+  const uint8_t *end = body + h.body_bytes;
+  if (h.rows == 0) {
+    if (h.body_bytes != 0)
+      return err(report, REPORT_REFUSED, "live feed: a ROWS message with no "
+                 "rows and a body of %lld bytes", (long long)h.body_bytes);
+    return REPORT_OK;
+  }
+  if (h.row < 0)
+    return err(report, REPORT_REFUSED, "live feed: a ROWS message of %lld "
+               "rows at row %lld", (long long)h.rows, (long long)h.row);
+  /* the body is these leaves' rows, to the byte, before a row is taken */
+  const uint8_t *p = body;
+  FeedLeaf fl;
+  int whole = 1;
+  for (int32_t i = 0; whole && i < r->n_leaves; i++)
+    whole = feed_leaf_get(&r->leaves[i], h.rows, &p, end, &fl);
+  if (!whole || p != end)
+    return err(report, REPORT_REFUSED, "live feed: a ROWS message whose body "
+               "of %lld bytes is not %lld rows of this ring's %d leaves",
+               (long long)h.body_bytes, (long long)h.rows, r->n_leaves);
+  /* more rows than the ring holds: its newest rows */
+  int64_t n = h.rows, skip = 0, pending = 0;
+  if (n > r->capacity) {
+    skip = n - r->capacity;
+    n = r->capacity;
+  }
+  st = append_begin(r, h.row + skip, n, &pending, report);
+  if (st != REPORT_OK) return st;
+  p = body;
+  for (int32_t i = 0; i < r->n_leaves; i++) {
+    feed_leaf_get(&r->leaves[i], h.rows, &p, end, &fl);
+    st = feed_leaf_take(r, &r->leaves[i], &fl, skip, n, pending, report);
+    if (st != REPORT_OK) return st;
+  }
+  append_end(r, pending, n);
   return REPORT_OK;
 }

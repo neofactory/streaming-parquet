@@ -229,7 +229,7 @@ nullability across languages or the ring refuses the schema loudly.
 ```sh
 python3 tests/arrow_ring/run_tests.py              # acceptance suite (38)
 python3 tests/arrow_ring/run_pipeline_tests.py     # parquet, DuckDB union
-                                                   # view, Flight loopback
+                                                   # view, live feed loopback
 python3 tests/arrow_ring/run_go_compat.py          # Go <-> Python cross
 python3 tests/arrow_ring/exerciser.py --seconds 15 --rate 20000
                                                    # endurance/throughput

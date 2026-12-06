@@ -18,11 +18,12 @@ import (
 // members the writer did not know; ArchivedRow is a pointer because -1 is
 // a value ("no row archived").
 type Ticket struct {
-	Name string
-	Host string
-	Port int
-	Ts   float64 // when the ticket was written
-	Run  string  // the writer's start time, UTC to the microsecond;
+	Name     string
+	Host     string
+	FeedPort int     // the port at Host where the writer's live feed listens
+	Port     int     // 0. A writer from before 2026-12: its Arrow Flight port, which this library does not read
+	Ts       float64 // when the ticket was written
+	Run      string  // the writer's start time, UTC to the microsecond;
 	//              every file it writes records it as sp_run
 
 	BeatSeconds       float64 // the longest gap between two writes of the ticket

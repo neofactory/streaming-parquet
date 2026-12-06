@@ -3,8 +3,9 @@
  * the loop: mixed-schema writes (fixed/struct/null/utf8/list), heavy
  * wrap, relations + stream export consumed and released in C,
  * ring-to-ring streaming (export -> ar_append_batch), wire maps,
- * pin stall/release, and a pin taken in one thread while another thread
- * writes. Exits non-zero on any failure.
+ * pin stall/release, a pin taken in one thread while another thread
+ * writes, and the live feed from a writer's ring to a reader's. Exits
+ * non-zero on any failure.
  */
 
 #include "arrow_ring.h"
@@ -137,6 +138,615 @@ static long long race_reader(Race *w, int64_t capacity, long long pins) {
     ar_recordset_release(rs);
   }
   return wrong;
+}
+
+/* ---- the live feed (arrow_ring.h: THE LIVE FEED) ------------------------
+ * A writer's ring, a feed, and a reader's ring: every message the feed
+ * makes is put into the reader's ring, and the two rings then hold the
+ * same rows. */
+
+/* A ring of every kind of leaf: tv f64, servo{pos i32, vel i32}, mark
+ * i32 nullable, label utf8 nullable, samples list<f64>, flag bool
+ * nullable, code fixed_size_binary(3), pair fixed_size_list<i16>[2],
+ * big large_utf8. `only`: 0 for all the columns, 1 for label and servo
+ * alone, in that order. */
+static ArRing *mixed_ring(int64_t capacity, int only) {
+  struct ArrowSchema pos = mk("i", "pos", 0, 0, NULL);
+  struct ArrowSchema vel = mk("i", "vel", 0, 0, NULL);
+  struct ArrowSchema *servo_kids[] = { &pos, &vel };
+  struct ArrowSchema servo = mk("+s", "servo", 0, 2, servo_kids);
+  struct ArrowSchema tv = mk("g", "tv", 0, 0, NULL);
+  struct ArrowSchema mark = mk("i", "mark", ARROW_FLAG_NULLABLE, 0, NULL);
+  struct ArrowSchema label = mk("u", "label", ARROW_FLAG_NULLABLE, 0, NULL);
+  struct ArrowSchema lchild = mk("g", "item", 0, 0, NULL);
+  struct ArrowSchema *l_kids[] = { &lchild };
+  struct ArrowSchema samples = mk("+l", "samples", 0, 1, l_kids);
+  struct ArrowSchema flag = mk("b", "flag", ARROW_FLAG_NULLABLE, 0, NULL);
+  struct ArrowSchema code = mk("w:3", "code", 0, 0, NULL);
+  struct ArrowSchema pchild = mk("s", "item", 0, 0, NULL);
+  struct ArrowSchema *p_kids[] = { &pchild };
+  struct ArrowSchema pair = mk("+w:2", "pair", 0, 1, p_kids);
+  struct ArrowSchema big = mk("U", "big", 0, 0, NULL);
+  struct ArrowSchema *all[] = { &tv, &servo, &mark, &label, &samples, &flag,
+                                &code, &pair, &big };
+  struct ArrowSchema *two[] = { &label, &servo };
+  struct ArrowSchema top = only ? mk("+s", "", 0, 2, two)
+                                : mk("+s", "", 0, 9, all);
+  ArRingOptions opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.segment_bytes = 4096;
+  ArRing *r = NULL;
+  OK(ar_ring_new(&top, capacity, &opts, &r, &R), NULL, "feed: ring_new");
+  return r;
+}
+
+/* Row i of a mixed ring: every value is made from i. */
+static void mixed_row(ArRing *r, int64_t i) {
+  char text[6100];
+  double list[8];
+  int16_t pair[2] = { (int16_t)i, (int16_t)-i };
+  unsigned char code[3] = { (unsigned char)i, (unsigned char)(i >> 8), 7 };
+  OK(ar_row_begin(r, NULL, &R), r, "feed: row_begin");
+  OK(ar_set_f64(r, ar_leaf_index(r, "tv"), (double)i * 0.5, &R), r, "feed: tv");
+  OK(ar_set_i64(r, ar_leaf_index(r, "servo.pos"), i * 10, &R), r, "feed: pos");
+  OK(ar_set_i64(r, ar_leaf_index(r, "servo.vel"), -i, &R), r, "feed: vel");
+  if (i % 2 == 0) OK(ar_set_i64(r, ar_leaf_index(r, "mark"), i, &R), r, "feed: mark");
+  if (i % 7 == 3) {
+    OK(ar_set_null(r, ar_leaf_index(r, "label"), &R), r, "feed: null label");
+  } else if (i % 97 == 5) {             /* larger than a segment */
+    memset(text, 'B', 6000);
+    R.lines = 0;
+    ar_set_bytes(r, ar_leaf_index(r, "label"), text, 6000, &R);
+    CHECK(R.status == REPORT_OK, "feed: big label");
+  } else {
+    int n = snprintf(text, sizeof text, "value-%lld", (long long)i);
+    OK(ar_set_bytes(r, ar_leaf_index(r, "label"), text, n, &R), r, "feed: label");
+  }
+  int nl = (int)(i % 8);
+  for (int j = 0; j < nl; j++) list[j] = (double)(i + j);
+  OK(ar_set_list(r, ar_leaf_index(r, "samples"), list, nl, &R), r, "feed: list");
+  if (i % 3 != 0)
+    OK(ar_set_bool(r, ar_leaf_index(r, "flag"), i % 3 == 1, &R), r, "feed: flag");
+  OK(ar_set_bytes(r, ar_leaf_index(r, "code"), code, 3, &R), r, "feed: code");
+  OK(ar_set_list(r, ar_leaf_index(r, "pair"), pair, 2, &R), r, "feed: pair");
+  int n = snprintf(text, sizeof text, "%lld", (long long)(i * i));
+  OK(ar_set_bytes(r, ar_leaf_index(r, "big"), text, n, &R), r, "feed: big");
+}
+
+/* 1 when row `seq` of the two rings has the same value in the leaf
+ * named `path`, which both have. */
+static int same_leaf(const ArRing *a, const ArRing *b, int64_t seq,
+                     const char *path) {
+  int32_t la = ar_leaf_index(a, path), lb = ar_leaf_index(b, path);
+  if (la < 0 || lb < 0) return 0;
+  Report ra, rb;
+  bool na = false, nb = false;
+  if (strcmp(path, "tv") == 0) {
+    double x = 0, y = 1;
+    return ar_get_f64(a, seq, la, &x, &na, &ra) == REPORT_OK &&
+           ar_get_f64(b, seq, lb, &y, &nb, &rb) == REPORT_OK && x == y;
+  }
+  if (strcmp(path, "flag") == 0) {
+    bool x = false, y = false;
+    return ar_get_bool(a, seq, la, &x, &na, &ra) == REPORT_OK &&
+           ar_get_bool(b, seq, lb, &y, &nb, &rb) == REPORT_OK &&
+           na == nb && (na || x == y);
+  }
+  if (strcmp(path, "servo.pos") == 0 || strcmp(path, "servo.vel") == 0 ||
+      strcmp(path, "mark") == 0) {
+    int64_t x = 0, y = 1;
+    return ar_get_i64(a, seq, la, &x, &na, &ra) == REPORT_OK &&
+           ar_get_i64(b, seq, lb, &y, &nb, &rb) == REPORT_OK &&
+           na == nb && (na || x == y);
+  }
+  const void *da = NULL, *db = NULL;
+  int64_t ca = 0, cb = -1;
+  if (ar_get_var(a, seq, la, &da, &ca, &na, &ra) != REPORT_OK ||
+      ar_get_var(b, seq, lb, &db, &cb, &nb, &rb) != REPORT_OK)
+    return 0;
+  int64_t item = strcmp(path, "samples") == 0 ? 8 :
+                 strcmp(path, "pair") == 0 ? 2 : 1;
+  return na == nb && ca == cb && (ca == 0 || memcmp(da, db, (size_t)(ca * item)) == 0);
+}
+
+static const char *MIXED[] = { "tv", "servo.pos", "servo.vel", "mark", "label",
+                               "samples", "flag", "code", "pair", "big" };
+
+/* How many of the rows [lo, hi) differ between the two rings, in the
+ * leaves both have. */
+static int64_t rows_differ(const ArRing *a, const ArRing *b, int64_t lo,
+                           int64_t hi) {
+  int64_t wrong = 0;
+  for (int64_t s = lo; s < hi; s++)
+    for (int k = 0; k < 10; k++)
+      if (ar_leaf_index(b, MIXED[k]) >= 0 && !same_leaf(a, b, s, MIXED[k])) {
+        wrong++;
+        break;
+      }
+  return wrong;
+}
+
+/* A feed on `ring` for the request (name "line/a"). */
+static ArFeed *open_feed(ArRing *ring, int64_t first_row,
+                         const char *const *columns, int32_t n_columns,
+                         int64_t buffer_bytes, int want) {
+  void *req = NULL;
+  int64_t req_len = 0;
+  OK(ar_feed_request("line/a", first_row, columns, n_columns, &req, &req_len,
+                     &R), NULL, "feed: request");
+  ArFeedRequest *q = NULL;
+  OK(ar_feed_request_read(req, req_len, &q, &R), NULL, "feed: request_read");
+  ar_feed_free(req);
+  ArFeed *f = NULL;
+  int st = ar_feed_open(ring, q, buffer_bytes, &f, &R);
+  CHECK(st == want, "feed: open gives the status expected");
+  ar_feed_request_free(q);
+  return f;
+}
+
+/* Send what the feed has to the reader's ring. Returns the count of
+ * messages with rows; *most_len is the longest of them. */
+static int drain(ArFeed *f, ArRing *reader, int64_t revision, int64_t *most_len) {
+  int messages = 0;
+  for (;;) {
+    const void *msg = NULL;
+    int64_t len = 0, rows = -1;
+    OK(ar_feed_next(f, revision, &msg, &len, &rows, &R), NULL, "feed: next");
+    if (R.status != REPORT_OK || rows <= 0) break;
+    ArFeedHeader h;
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(h.kind == AR_FEED_ROWS && h.rows == rows && h.revision == revision &&
+          h.body_bytes == len - AR_FEED_HEADER_BYTES, "feed: the header says "
+          "what the message is");
+    if (most_len && len > *most_len) *most_len = len;
+    OK(ar_feed_apply(reader, msg, len, &R), reader, "feed: apply");
+    messages++;
+  }
+  return messages;
+}
+
+typedef struct {
+  ArRing *ring;
+  atomic_int done, failed;
+  int64_t rows;
+} FeedRace;
+
+static void *feed_race_writer(void *arg) {
+  FeedRace *w = arg;
+  Report rep;
+  char text[64];
+  for (int64_t i = 0; i < w->rows; ) {
+    int64_t seq = -1;
+    int st = ar_row_begin(w->ring, &seq, &rep);
+    if (st == REPORT_BLOCKED) continue;         /* the feed's pin: call again */
+    if (st == REPORT_OK) st = ar_set_i64(w->ring, 0, seq, &rep);
+    int n = snprintf(text, sizeof text, "value-%lld", (long long)seq);
+    if (st == REPORT_OK) st = ar_set_bytes(w->ring, 1, text, n, &rep);
+    if (st == REPORT_OK && i % 3 == 0) st = ar_commit(w->ring, NULL, &rep);
+    if (st != REPORT_OK) {
+      fprintf(stderr, "FAIL feed race writer: %s\n", rep.error);
+      atomic_store(&w->failed, 1);
+      break;
+    }
+    i++;
+  }
+  ar_commit(w->ring, NULL, &rep);
+  atomic_store(&w->done, 1);
+  return NULL;
+}
+
+static void feed_tests(void) {
+  /* the CRC is zlib's */
+  CHECK(ar_test_crc32("123456789", 9) == 0xCBF43926u, "feed: CRC-32 of 123456789");
+  {
+    unsigned char buf[1000];
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < 1000; i++) buf[i] = (unsigned char)(i * 31 + 7);
+    for (int i = 0; i < 1000; i++) {
+      c ^= buf[i];
+      for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    CHECK(ar_test_crc32(buf, 1000) == (c ^ 0xFFFFFFFFu), "feed: CRC-32 of 1000 bytes");
+    CHECK(ar_test_crc32(buf + 1, 13) != ar_test_crc32(buf + 2, 13), "feed: CRC differs");
+  }
+
+  ArRing *w = mixed_ring(64, 0);
+  ArRing *rd = mixed_ring(48, 0);
+  for (int64_t i = 0; i < 20; i++) mixed_row(w, i);
+  OK(ar_commit(w, NULL, &R), w, "feed: commit");
+
+  /* the request, and the feed it opens: it begins at the writer's next row */
+  ArFeed *f = open_feed(w, -1, NULL, 0, 0, REPORT_OK);
+  CHECK(f != NULL && ar_feed_next_row(f) == 20, "feed: begins at the next row");
+  {
+    void *req = NULL;
+    int64_t req_len = 0;
+    const char *cols[] = { "label", "servo" };
+    OK(ar_feed_request("line/a", 7, cols, 2, &req, &req_len, &R), NULL, "feed: request");
+    ArFeedRequest *q = NULL;
+    OK(ar_feed_request_read(req, req_len, &q, &R), NULL, "feed: request_read");
+    CHECK(q && strcmp(ar_feed_request_name(q), "line/a") == 0 &&
+          ar_feed_request_first_row(q) == 7 &&
+          ar_feed_request_column_count(q) == 2 &&
+          strcmp(ar_feed_request_column(q, 1), "servo") == 0 &&
+          ar_feed_request_column(q, 2) == NULL, "feed: the request reads back");
+    ar_feed_request_free(q);
+    /* one byte of it changed on the way */
+    ((unsigned char *)req)[req_len - 1] ^= 1;
+    q = NULL;
+    CHECK(ar_feed_request_read(req, req_len, &q, &R) == REPORT_REFUSED &&
+          q == NULL && strstr(R.error, "wrong CRC") != NULL,
+          "feed: a changed byte is refused by the CRC");
+    ar_feed_free(req);
+    CHECK(ar_feed_request("", -1, NULL, 0, &req, &req_len, &R) == REPORT_INVALID,
+          "feed: a request needs a name");
+    CHECK(ar_feed_request("a", -2, NULL, 0, &req, &req_len, &R) == REPORT_INVALID,
+          "feed: a request for row -2 is refused");
+  }
+
+  /* HELLO: the row the feed begins at, the leaves, the host's schema bytes */
+  {
+    const void *msg = NULL, *schema = NULL;
+    int64_t len = 0, schema_len = 0;
+    OK(ar_feed_hello(f, 5, "the schema", 10, &msg, &len, &R), NULL, "feed: hello");
+    ArFeedHeader h;
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: hello header");
+    CHECK(h.kind == AR_FEED_HELLO && h.row == 20 && h.revision == 5 &&
+          h.body_bytes == len - AR_FEED_HEADER_BYTES, "feed: the HELLO header");
+    OK(ar_feed_hello_read(msg, len, &schema, &schema_len, &R), NULL, "feed: hello_read");
+    CHECK(schema_len == 10 && memcmp(schema, "the schema", 10) == 0,
+          "feed: HELLO carries the schema bytes");
+    OK(ar_feed_check(rd, msg, len, &R), rd, "feed: the reader's ring has the leaves");
+    ArRing *other = mixed_ring(8, 1);
+    CHECK(ar_feed_check(other, msg, len, &R) == REPORT_REFUSED &&
+          strstr(R.error, "10 leaves") != NULL, "feed: a ring of other leaves is refused");
+    ar_ring_free(other);
+    CHECK(ar_feed_apply(rd, msg, len, &R) == REPORT_REFUSED &&
+          strstr(R.error, "a HELLO message where a ROWS message belongs") != NULL,
+          "feed: HELLO is not ROWS");
+    void *e = NULL;
+    int64_t e_len = 0, t_len = 0;
+    const char *t = NULL;
+    OK(ar_feed_error("unknown stream: x", &e, &e_len, &R), NULL, "feed: error");
+    OK(ar_feed_error_read(e, e_len, &t, &t_len, &R), NULL, "feed: error_read");
+    CHECK(t_len == 17 && memcmp(t, "unknown stream: x", 17) == 0, "feed: the error's text");
+    ar_feed_free(e);
+  }
+
+  /* no row yet: a message of the header alone, that changes nothing */
+  {
+    const void *msg = NULL;
+    int64_t len = 0, rows = -1;
+    OK(ar_feed_next(f, 9, &msg, &len, &rows, &R), NULL, "feed: next, no row");
+    ArFeedHeader h;
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(rows == 0 && len == AR_FEED_HEADER_BYTES && h.row == -1 &&
+          h.rows == 0 && h.revision == 9, "feed: no row: the revision alone");
+    OK(ar_feed_apply(rd, msg, len, &R), rd, "feed: apply no rows");
+    CHECK(ar_newest_seq(rd) == -1, "feed: no rows change nothing");
+  }
+
+  /* 3000 rows through the 64-row ring, 1 to 7 at a commit: after each
+   * commit the reader's ring has the writer's rows */
+  int64_t next = 20, wrong = 0, messages = 0;
+  while (next < 3020) {
+    int64_t n = 1 + next % 7;
+    for (int64_t i = 0; i < n; i++) mixed_row(w, next + i);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit");
+    messages += drain(f, rd, 1, NULL);
+    CHECK(ar_newest_seq(rd) == ar_newest_seq(w), "feed: the reader has the newest row");
+    wrong += rows_differ(w, rd, next, next + n);
+    next += n;
+  }
+  CHECK(wrong == 0, "feed: every row arrives as it was written");
+  CHECK(messages > 400, "feed: a message for each commit");
+  CHECK(ar_oldest_seq(rd) == next - 48, "feed: the reader's ring is full");
+  CHECK(ar_pool_segment_count(rd, ar_leaf_index(rd, "label")) < 64,
+        "feed: the reader's pool is bounded");
+
+  /* the feed holds no pin between two calls: the writer goes round the
+   * ring with no reader */
+  for (int64_t i = 0; i < 200; i++) mixed_row(w, next + i);
+  OK(ar_commit(w, NULL, &R), w, "feed: commit, reader behind");
+  next += 200;
+  /* The reader was more than a ring behind. THE MARGIN: it is sent the
+   * rows above the oldest quarter of the writer's ring (64 rows: the
+   * newest 48), its ring jumps and says so. The feed's pin was never
+   * on the slot the writer needs next. */
+  {
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    OK(ar_feed_next(f, 1, &msg, &len, &rows, &R), NULL, "feed: next after the lap");
+    ArFeedHeader h;
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(h.row == next - 48 && rows == 48,
+          "feed: a reader a ring behind is sent the newest three quarters");
+    int st = ar_feed_apply(rd, msg, len, &R), said = 0;
+    for (int i = 0; i < R.lines; i++)     /* a big label makes a line too */
+      if (strstr(R.line[i].text, "GAP") != NULL) said = 1;
+    CHECK(st == REPORT_OK && said, "feed: the reader's ring jumps and says so");
+    CHECK(ar_newest_seq(rd) == next - 1 && ar_oldest_seq(rd) == next - 48,
+          "feed: the reader's ring after the jump");
+    CHECK(rows_differ(w, rd, next - 48, next) == 0, "feed: the rows after the jump");
+  }
+  /* A feed at the edge of the margin. Its row is the first above the
+   * oldest quarter: it is sent. The writer begins one more row: the
+   * feed's row is in the oldest quarter now, and is not sent. */
+  {
+    ArFeed *edge = open_feed(w, next - 48, NULL, 0, 512, REPORT_OK);
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    ArFeedHeader h;
+    OK(ar_feed_next(edge, 1, &msg, &len, &rows, &R), NULL, "feed: next at the edge");
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(h.row == next - 48 && rows >= 1, "feed: the first row above the margin is sent");
+    int64_t at = h.row + rows;
+    for (int64_t i = 0; i < 40; i++) mixed_row(w, next + i);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit of 40");
+    next += 40;
+    OK(ar_feed_next(edge, 1, &msg, &len, &rows, &R), NULL, "feed: next in the margin");
+    OK(ar_feed_header(msg, &h, &R), NULL, "feed: header");
+    CHECK(at < next - 48 && h.row == next - 48,
+          "feed: a message begins above the oldest quarter");
+    ar_feed_close(edge);
+    drain(f, rd, 1, NULL);                /* the reader of the tests below */
+  }
+
+  /* a message whose bytes changed, or are not all there, takes no row */
+  {
+    mixed_row(w, next);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit");
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    OK(ar_feed_next(f, 1, &msg, &len, &rows, &R), NULL, "feed: next");
+    unsigned char *copy = malloc((size_t)len);
+    memcpy(copy, msg, (size_t)len);
+    copy[AR_FEED_HEADER_BYTES + 3] ^= 0x40;
+    CHECK(ar_feed_apply(rd, copy, len, &R) == REPORT_REFUSED &&
+          strstr(R.error, "wrong CRC") != NULL, "feed: a changed byte is refused");
+    copy[AR_FEED_HEADER_BYTES + 3] ^= 0x40;
+    CHECK(ar_feed_apply(rd, copy, len - 1, &R) == REPORT_REFUSED,
+          "feed: a message cut short is refused");
+    copy[0] = 'X';
+    ArFeedHeader h;
+    CHECK(ar_feed_header(copy, &h, &R) == REPORT_REFUSED &&
+          strstr(R.error, "not a message of the live feed") != NULL,
+          "feed: other bytes are not a header");
+    copy[0] = 'S';
+    copy[4] = 2;
+    CHECK(ar_feed_header(copy, &h, &R) == REPORT_UNSUPPORTED,
+          "feed: another version is not read");
+    copy[4] = 1;
+    CHECK(ar_newest_seq(rd) == next - 1, "feed: a refused message takes no row");
+    /* a pin on the reader's oldest row: the rows wait, and go in after */
+    ArRecordSet *held = NULL;
+    OK(ar_pin(rd, ar_oldest_seq(rd), ar_oldest_seq(rd) + 1, &held, &R), rd, "feed: pin");
+    CHECK(ar_feed_apply(rd, copy, len, &R) == REPORT_BLOCKED &&
+          strstr(R.error, "blocked by a pin") != NULL &&
+          ar_newest_seq(rd) == next - 1, "feed: a pin makes the rows wait");
+    ar_recordset_release(held);
+    OK(ar_feed_apply(rd, copy, len, &R), rd, "feed: apply after the pin");
+    CHECK(ar_newest_seq(rd) == next && rows_differ(w, rd, next, next + 1) == 0,
+          "feed: the same message goes in after the pin");
+    free(copy);
+    next++;
+  }
+  ar_feed_close(f);
+
+  /* a small buffer: a commit of many rows goes in several messages, and
+   * the buffer grows for a row that is larger than it */
+  {
+    ArFeed *small = open_feed(w, -1, NULL, 0, 512, REPORT_OK);
+    int64_t first = next;
+    while (next % 97 != 5) next++;              /* the big label is among them */
+    next = first;
+    for (int64_t i = 0; i < 40; i++) mixed_row(w, next + i);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit of 40");
+    int64_t most_len = 0;
+    int n = drain(small, rd, 1, &most_len);
+    next += 40;
+    CHECK(n > 4, "feed: a small buffer sends a commit in several messages");
+    CHECK(ar_newest_seq(rd) == next - 1 && rows_differ(w, rd, next - 40, next) == 0,
+          "feed: the rows of several messages");
+    /* a row with a 6000-byte label through the 512-byte buffer */
+    while (next % 97 != 5) { mixed_row(w, next); next++; }
+    mixed_row(w, next);
+    next++;
+    OK(ar_commit(w, NULL, &R), w, "feed: commit with a big row");
+    most_len = 0;
+    drain(small, rd, 1, &most_len);
+    CHECK(most_len > 6000, "feed: the buffer grows for a row larger than it");
+    CHECK(ar_newest_seq(rd) == next - 1 &&
+          rows_differ(w, rd, next > 48 ? next - 48 : 0, next) == 0,
+          "feed: the big row arrives");
+    ar_feed_close(small);
+  }
+
+  /* some of the columns, in the reader's order */
+  {
+    const char *cols[] = { "label", "servo" };
+    ArRing *part = mixed_ring(32, 1);
+    ArFeed *pf = open_feed(w, -1, cols, 2, 0, REPORT_OK);
+    const void *msg = NULL;
+    int64_t len = 0;
+    OK(ar_feed_hello(pf, 1, NULL, 0, &msg, &len, &R), NULL, "feed: hello, two columns");
+    OK(ar_feed_check(part, msg, len, &R), part, "feed: the ring of two columns");
+    CHECK(ar_feed_check(rd, msg, len, &R) == REPORT_REFUSED,
+          "feed: the ring of all columns is not the feed's");
+    for (int64_t i = 0; i < 100; i++) {
+      mixed_row(w, next + i);
+      if (i % 4 == 3) {
+        OK(ar_commit(w, NULL, &R), w, "feed: commit");
+        drain(pf, part, 1, NULL);
+      }
+    }
+    next += 100;
+    CHECK(ar_newest_seq(part) == next - 1 &&
+          rows_differ(w, part, next - 32, next) == 0, "feed: two columns arrive");
+    ar_feed_close(pf);
+    const char *none[] = { "label", "nope" };
+    const char *twice[] = { "label", "label" };
+    CHECK(open_feed(w, -1, none, 2, 0, REPORT_REFUSED) == NULL &&
+          strstr(R.error, "no column 'nope'") != NULL, "feed: a column the stream has not");
+    CHECK(open_feed(w, -1, twice, 2, 0, REPORT_REFUSED) == NULL &&
+          strstr(R.error, "twice") != NULL, "feed: a column named twice");
+    ar_ring_free(part);
+  }
+
+  /* a feed from a row the writer still has: the reader gets it and the
+   * rows after */
+  {
+    ArRing *late = mixed_ring(64, 0);
+    ArFeed *lf = open_feed(w, next - 10, NULL, 0, 0, REPORT_OK);
+    CHECK(drain(lf, late, 1, NULL) == 1 && ar_oldest_seq(late) == next - 10 &&
+          ar_newest_seq(late) == next - 1 &&
+          rows_differ(w, late, next - 10, next) == 0, "feed: from an earlier row");
+    ar_feed_close(lf);
+    ar_ring_free(late);
+    /* the same ten rows into a ring of 8: its newest 8 */
+    ArRing *tiny = mixed_ring(8, 0);
+    lf = open_feed(w, next - 10, NULL, 0, 0, REPORT_OK);
+    CHECK(drain(lf, tiny, 1, NULL) == 1 && ar_oldest_seq(tiny) == next - 8 &&
+          ar_newest_seq(tiny) == next - 1 &&
+          rows_differ(w, tiny, next - 8, next) == 0,
+          "feed: more rows than the reader's ring holds leave its newest");
+    ar_feed_close(lf);
+    ar_ring_free(tiny);
+  }
+
+  /* A row number that no ring has. A header with one is refused, and a
+   * request for one is not made. (2026-12-05: with a row near the
+   * largest int64, the sum of the row and the count of rows went past
+   * an int64 and the rows were put outside the ring.) */
+  {
+    mixed_row(w, next);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit");
+    ArFeed *of = open_feed(w, next, NULL, 0, 0, REPORT_OK);
+    next++;
+    const void *msg = NULL;
+    int64_t len = 0, rows = 0;
+    OK(ar_feed_next(of, 1, &msg, &len, &rows, &R), NULL, "feed: next");
+    unsigned char *copy = malloc((size_t)len);
+    int64_t far[] = { INT64_MAX, INT64_MAX - 10, AR_FEED_MOST_ROW + 1, -2 };
+    int refused = 0;
+    for (int i = 0; i < 4; i++) {
+      memcpy(copy, msg, (size_t)len);
+      memcpy(copy + 16, &far[i], 8);
+      memset(copy + 12, 0, 4);
+      uint32_t crc = ar_test_crc32(copy, len);
+      memcpy(copy + 12, &crc, 4);
+      refused += ar_feed_apply(rd, copy, len, &R) == REPORT_REFUSED &&
+                 strstr(R.error, "row number") != NULL;
+    }
+    CHECK(refused == 4, "feed: a row number that no ring has is refused");
+    /* the largest row number there is: the ring jumps to it */
+    ArRing *top = mixed_ring(8, 0);
+    int64_t most = AR_FEED_MOST_ROW;
+    memcpy(copy, msg, (size_t)len);
+    memcpy(copy + 16, &most, 8);
+    memset(copy + 12, 0, 4);
+    uint32_t crc = ar_test_crc32(copy, len);
+    memcpy(copy + 12, &crc, 4);
+    CHECK(rows == 1 && ar_feed_apply(top, copy, len, &R) == REPORT_OK &&
+          ar_newest_seq(top) == AR_FEED_MOST_ROW,
+          "feed: the largest row number goes in");
+    ar_ring_free(top);
+    free(copy);
+    void *req = NULL;
+    int64_t req_len = 0;
+    CHECK(ar_feed_request("line/a", INT64_MAX, NULL, 0, &req, &req_len, &R) ==
+          REPORT_INVALID && req == NULL,
+          "feed: a request for a row that no ring has is not made");
+    ar_feed_close(of);
+  }
+  ar_ring_free(w);
+  ar_ring_free(rd);
+
+  /* A schema with fixed_size_binary(-1) makes no ring. A reader makes
+   * its ring from the schema that the writer's HELLO has. (2026-12-05:
+   * ar_ring_new took the schema, and the reader of a message's body
+   * then went backwards by the count of rows.) */
+  {
+    struct ArrowSchema a = mk("w:-1", "a", 0, 0, NULL);
+    struct ArrowSchema b = mk("w:8", "b", 0, 0, NULL);
+    struct ArrowSchema *kids[] = { &a, &b };
+    struct ArrowSchema top = mk("+s", "", 0, 2, kids);
+    ArRing *neg = NULL;
+    CHECK(ar_ring_new(&top, 1000, NULL, &neg, &R) == REPORT_INVALID &&
+          neg == NULL && strstr(R.error, "width -1") != NULL,
+          "a fixed_size_binary of width -1 makes no ring");
+  }
+
+  /* two threads: one writes a ring of 256 rows, the other sends it to a
+   * reader's ring through a feed. Every row the reader has is the row
+   * the writer wrote, and no row is missing unless the writer lapped
+   * the feed. */
+  {
+    struct ArrowSchema v = mk("l", "v", 0, 0, NULL);
+    struct ArrowSchema t = mk("u", "t", 0, 0, NULL);
+    struct ArrowSchema *kids[] = { &v, &t };
+    struct ArrowSchema top = mk("+s", "", 0, 2, kids);
+    ArRingOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.segment_bytes = 4096;
+    FeedRace race;
+    memset(&race, 0, sizeof race);
+    race.rows = 400000;
+    OK(ar_ring_new(&top, 256, &opts, &race.ring, &R), NULL, "feed race: ring");
+    v = mk("l", "v", 0, 0, NULL);
+    t = mk("u", "t", 0, 0, NULL);
+    top = mk("+s", "", 0, 2, kids);
+    ArRing *reader = NULL;
+    OK(ar_ring_new(&top, 256, &opts, &reader, &R), NULL, "feed race: reader");
+    ArFeed *rf = open_feed(race.ring, 0, NULL, 0, 0, REPORT_OK);
+    pthread_t th;
+    pthread_create(&th, NULL, feed_race_writer, &race);
+    int64_t got = 0, bad = 0, gaps = 0, expect = 0;
+    for (;;) {
+      int was_done = atomic_load(&race.done);
+      const void *msg = NULL;
+      int64_t len = 0, rows = 0;
+      Report rep;
+      if (ar_feed_next(rf, 0, &msg, &len, &rows, &rep) != REPORT_OK) {
+        fprintf(stderr, "FAIL feed race next: %s\n", rep.error);
+        bad++;
+        break;
+      }
+      if (rows == 0) {
+        if (was_done) break;
+        continue;
+      }
+      ArFeedHeader h;
+      ar_feed_header(msg, &h, &rep);
+      if (h.row != expect) gaps++;
+      if (ar_feed_apply(reader, msg, len, &rep) != REPORT_OK) {
+        fprintf(stderr, "FAIL feed race apply: %s\n", rep.error);
+        bad++;
+        break;
+      }
+      for (int64_t s = h.row; s < h.row + rows; s++) {
+        int64_t x = -1, count = 0;
+        const void *d = NULL;
+        bool nul = false;
+        char want[64];
+        int n = snprintf(want, sizeof want, "value-%lld", (long long)s);
+        if (ar_get_i64(reader, s, 0, &x, &nul, &rep) != REPORT_OK || x != s ||
+            ar_get_var(reader, s, 1, &d, &count, &nul, &rep) != REPORT_OK ||
+            count != n || memcmp(d, want, (size_t)n) != 0)
+          bad++;
+      }
+      got += rows;
+      expect = h.row + rows;
+    }
+    pthread_join(th, NULL);
+    CHECK(!atomic_load(&race.failed) && bad == 0, "feed race: every row is the row written");
+    CHECK(expect == race.rows, "feed race: the feed reaches the last row");
+    CHECK(got > 0 && (gaps > 0 || got == race.rows),
+          "feed race: no row is missing unless the writer lapped the feed");
+    ar_feed_close(rf);
+    ar_ring_free(reader);
+    ar_ring_free(race.ring);
+  }
 }
 
 int main(void) {
@@ -481,6 +1091,8 @@ int main(void) {
     CHECK(built > 0, "some budgets succeed");
     CHECK(refused > 0, "some budgets fail");
   }
+
+  feed_tests();
 
   if (failures == 0) printf("san_test: all checks passed\n");
   return failures ? 1 : 0;

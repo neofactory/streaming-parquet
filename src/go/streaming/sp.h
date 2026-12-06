@@ -27,8 +27,12 @@
  * as null when the writer does not know it:
  *
  *   name                text    the stream's whole path under the archive
- *   host                text    where the writer's Flight server listens
- *   port                integer
+ *   host                text    the writer's address
+ *   port                integer null. Until 2026-12 it was the port of
+ *                               the writer's Arrow Flight server (THE
+ *                               LIVE FEED, below)
+ *   feed_port           integer the port at `host` where the writer's
+ *                               live feed listens
  *   run                 text    the writer's start time, UTC to the
  *                               microsecond; every file it writes
  *                               records it (sp_run); row numbers start
@@ -73,6 +77,16 @@
  * never writes the old names, so a reader from before then does not
  * find these three in a newer writer's ticket: it reads "no row
  * archived". The old names are read until 2027-12-04, and not after.
+ *
+ * The live feed. Until 2026-12 a writer served its newest rows by Arrow
+ * Flight, at `port`. A writer now serves the live feed (arrow_ring.h:
+ * THE LIVE FEED) at `feed_port`, and writes `port` as null: it has no
+ * Flight server. A reader reads the live feed alone. For a ticket with
+ * no `feed_port` it waits, and its reason says that the writer serves
+ * Arrow Flight and must be updated (THE READER). A reader from before
+ * 2026-12 finds no `port` in a newer writer's ticket and gets no live
+ * rows from it. For both, what the ticket says of the archive is as it
+ * was: the views of the archive do not change.
  */
 #ifndef SP_H
 #define SP_H
@@ -93,6 +107,7 @@ typedef enum {
     SP_T_NAME = 0,
     SP_T_HOST,
     SP_T_PORT,
+    SP_T_FEED_PORT,
     SP_T_RUN,
     SP_T_BEAT_SECONDS,
     SP_T_STALE_AFTER,
@@ -204,7 +219,8 @@ int sp_ticket_is_stale(const SpTicket *t, double if_absent);
  */
 
 /* The lock record: {"pid", "host", "port", "run"} as JSON text in *out,
- * for the host to write into the lock file it holds: sp_free it. */
+ * for the host to write into the lock file it holds: sp_free it. port:
+ * the port of the writer's live feed. */
 int sp_lock_record(int64_t pid, const char *host, int64_t port,
                    const char *run, char **out, size_t *out_len,
                    Report *report);
@@ -465,11 +481,14 @@ int32_t sp_archive_files(const SpArchive *s);
  * What a poll finds, and the step:
  *
  *   a local stream     read it (SP_DO_LOCAL)
- *   a ticket           not stale: connect to its writer (SP_DO_CONNECT).
- *                      Stale: the writer died; wait. A ticket with no
- *                      ts is not stale, and a ticket the user gave the
- *                      reader directly is never stale: nothing writes
- *                      it again.
+ *   a ticket           not stale: connect to its writer (SP_DO_CONNECT),
+ *                      at the ticket's host and feed_port. Stale: the
+ *                      writer died; wait. A ticket with no ts is not
+ *                      stale, and a ticket the user gave the reader
+ *                      directly is never stale: nothing writes it
+ *                      again. A ticket with no feed_port: its writer
+ *                      serves no live feed (THE TICKET: the live feed);
+ *                      wait, and the reason says so.
  *   no ticket          wait for a writer -- when the folder above the
  *                      name exists. At the first poll of a name with a
  *                      folder ("a/b/c": the folder is "a/b") the host

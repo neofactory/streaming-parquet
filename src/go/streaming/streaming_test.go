@@ -52,7 +52,7 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 }
 
 // One process, no discovery: create a stream, connect by direct ticket, the
-// reader's ring fills over real Flight on loopback.
+// reader's ring fills by the real live feed on loopback.
 func TestLoopbackConnect(t *testing.T) {
 	tel, err := newProcess(processConfig{})
 	if err != nil {
@@ -65,13 +65,13 @@ func TestLoopbackConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, err := tel.Connect("t/loop", ConnectOptions{
-		Ticket: &Ticket{Name: "t/loop", Host: "127.0.0.1", Port: tel.FlightPort()},
+		Ticket: &Ticket{Name: "t/loop", Host: "127.0.0.1", FeedPort: tel.FeedPort()},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	// the ring appears at connect (schema learned via GetFlightInfo)
+	// the ring appears at connect (schema learned from the HELLO message)
 	if _, err := a.feed.waitRing(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestReaderArchivesParquet(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, err := tel.Connect("t/pw", ConnectOptions{
-		Ticket:     &Ticket{Name: "t/pw", Host: "127.0.0.1", Port: tel.FlightPort()},
+		Ticket:     &Ticket{Name: "t/pw", Host: "127.0.0.1", FeedPort: tel.FeedPort()},
 		OwnArchive: subDir,
 		Parquet: &ParquetOptions{RowGroupRows: 200,
 			CheckpointSeconds: 0.05},

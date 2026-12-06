@@ -3,7 +3,7 @@ lifecycle flag.
 
 Owned by exactly one of:
   - A Stream this process writes (its writes feed the ring).
-  - A connected Stream's feed (Flight batches feed the ring).
+  - A connected Stream's feed (the writer's live feed fills the ring).
 
 Read by its Stream, and by every connected Stream that reads it in place. Reads are lock-free
 against writes (the ring's committed cursor is an atomic); the only way

@@ -34,7 +34,7 @@ func TestS3ArchiveTickets(t *testing.T) {
 	if got, err := archive.get("air/dfw"); err != nil || got != nil {
 		t.Fatalf("absent ticket: %v %v", got, err)
 	}
-	want := Ticket{Name: "air/dfw", Host: "10.0.0.5", Port: 8815, Ts: 1760745600, Run: "2026-10-26T20:31:12.123456Z"}
+	want := Ticket{Name: "air/dfw", Host: "10.0.0.5", FeedPort: 8815, Ts: 1760745600, Run: "2026-10-26T20:31:12.123456Z"}
 	if err := archive.put("air/dfw", want); err != nil {
 		t.Fatal(err)
 	}
