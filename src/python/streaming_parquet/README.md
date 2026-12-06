@@ -221,7 +221,7 @@ each time: O(n^2)); assemble once.
 ## The views (connect -> SQL over everything)
 
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    a = streaming_parquet.connect("probe/voltages", archive=ARCHIVE)
+    a = streaming_parquet.connect("probe/voltages", input_archive=ARCHIVE)
     view = a.duckdb_all(con)                 # register once
     con.sql(f"SELECT ... FROM {view.name}")  # every query sees one state
 
@@ -558,19 +558,29 @@ create_stream(name, schema, archive=ARCHIVE, local_dir=None, memory=MemoryOption
     # publish: False = an internal stream: no ticket, not served to other
     #         processes; this process reads it with connect(name)
 create_playback_stream(name, parquet_path, timestamp_column, latency_s, memory)
-connect(name | ticket, archive=ARCHIVE, memory=MemoryOptions(...), columns,
-        own_archive=..., parquet=ParquetOptions(...))
+connect(name | ticket, input_archive=ARCHIVE, memory=MemoryOptions(...), columns,
+        output_archive=..., parquet=ParquetOptions(...))
     # returns a Stream, as create_stream does: the same read calls; its
     #         write calls are an error
-    # own_archive: an archive of the connected stream's own; the rows it
-    #         receives are written to <own_archive>/streams/<name>/ as a
-    #         written stream's are, with the writer's run and row numbers. No
-    #         ticket, no catalog, no local dir. Not the archive the stream is in.
+    # input_archive: the archive the stream is in; the reader finds the
+    #         stream's writer by the ticket there
+    # a reader that connects again asks for the row after the rows it
+    #         has: no gap, when the writer still holds those rows
+    # output_archive: a second archive, where this program is the stream's
+    #         writer. From the first connection the stream is published
+    #         there as a written stream is: a ticket that names this
+    #         process, this process's live feed, the files at
+    #         <output_archive>/streams/<name>/ and their catalog, with the
+    #         first writer's run and row numbers. No local dir. One writer
+    #         for a stream in each archive: not the input archive. A
+    #         process serves one stream of a name: a stream of this
+    #         process is connected with an output archive from another one.
     # parquet: files from the first row received; None = none until
     #         s.start_parquet(label, options)
-    # start_parquet, stop_parquet and cut then work on those files, and
-    #         archive_state and get_archive_row_number report them;
-    #         with no own_archive the three calls are an error
+    # start_parquet, stop_parquet, cut, publish and unpublish then work
+    #         on the stream in the output archive, and archive_state and
+    #         get_archive_row_number report it; with no output_archive
+    #         the calls are an error
 list_streams(archive=ARCHIVE)
 cut(label) / start_parquet(label, options) / stop_parquet()   # the local streams
 streams ; close()
@@ -634,7 +644,7 @@ s.cut(label="O0019")                 # end the file; the next carries the label 
                                      # is named by its first row's commit time
 s.start_parquet("O0019"); s.stop_parquet()   # parquet on and off, stream live
 
-r = sp.connect(name, archive=...)    # a Stream too. In the writer's program:
+r = sp.connect(name, input_archive=...)   # a Stream too. In the writer's program:
                                      # the writer's ring, zero copies.
                                      # Elsewhere: a ring the writer's live feed fills.
 r.newest_row().tv                    # one row, attribute per column
@@ -793,14 +803,14 @@ s.Commit()                      // readers see the rows at once; the
 // Connect answers a *Stream too: the same read calls, and its write
 // calls return an error.
 r, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
-        Archive: "/data/streams",
+        InputArchive: "/data/streams",
         Parquet: &streaming.ParquetOptions{},
-        OwnArchive: "/data/copies"})   // its own files: an archive of its own
+        OutputArchive: "s3://my-bucket"}) // this program is the stream's writer there
 r.WaitConnected(5 * time.Second)      // the columns are known from here
 newest, ok := r.NewestRow()           // newest.F64(column)
 cursor := r.Cursor()                  // cursor.Next(): the rows not yet seen
 table, _ := r.ArrowTable()            // every row in memory, no copy; Release it
-r.StartParquet("cal-run", nil)        // a connected stream with an OwnArchive writes files too
+r.StartParquet("cal-run", nil)        // a connected stream with an OutputArchive writes files too
 st := r.ConnectionState()             // st.State, st.Reason; nil on s
 
 streaming.Close()                     // every stream of the process

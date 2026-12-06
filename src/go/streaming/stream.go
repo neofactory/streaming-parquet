@@ -495,8 +495,9 @@ func (s *Stream) LocalDirState() *LocalDirState {
 // ArchiveState answers the archive's standing; nil for a stream with no
 // archive. With a local dir it is the copy from the local dir to the
 // archive; with none it is the writes themselves. A connected stream:
-// the standing of its own archive (ConnectOptions.OwnArchive), where
-// the rows it receives are written straight; nil when it has none.
+// the standing of its output archive (ConnectOptions.OutputArchive),
+// where the rows it receives are written straight; nil when it has
+// none.
 func (s *Stream) ArchiveState() *ArchiveState {
 	if s.feed != nil {
 		return s.feed.archiveState()
@@ -523,7 +524,7 @@ func (s *Stream) ArchiveState() *ArchiveState {
 
 // InProgressParquetFile answers the name of the Parquet file open right
 // now, "" when none is: the next committed row then opens a new one. A
-// connected stream: the open file of its own archive.
+// connected stream: the open file of its output archive.
 func (s *Stream) InProgressParquetFile() string {
 	if s.feed != nil {
 		return s.feed.inProgressParquetFile()
@@ -821,10 +822,10 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 // any. A row group the ring
 // cannot hold is refused: the ring was sized at CreateStream.
 //
-// A connected stream starts a file of the rows it receives, in its own
-// archive: <OwnArchive>/streams/<name>/. Before the first connection
-// the call is noted, and the files begin with the first row received.
-// With no archive of its own the call is an error.
+// A connected stream starts a file of the rows it receives, in its
+// output archive: <OutputArchive>/streams/<name>/. Before the first
+// connection the call is noted, and the files begin with the first row
+// received. With no output archive the call is an error.
 func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	if s.feed != nil {
 		return s.feed.startParquet(label, o)
@@ -897,7 +898,7 @@ func (s *Stream) startParquet(label string, o *ParquetOptions, mark int64) error
 
 // ParquetOptions answers the options the stream writes its files with:
 // given at CreateStream or to a StartParquet. Nil when it has none. A
-// connected stream: the options of the files of its own archive.
+// connected stream: the options of the files of its output archive.
 func (s *Stream) ParquetOptions() *ParquetOptions {
 	if s.feed != nil {
 		return s.feed.parquetOptions()
@@ -919,9 +920,9 @@ func (s *Stream) ParquetOptions() *ParquetOptions {
 // stream's states; the answer is nil. A stream that is not recording
 // does nothing.
 //
-// A connected stream cuts the files of its own archive, at the last row
-// received, and answers the error of that write. With no archive of
-// its own it has no files, and the call is an error.
+// A connected stream cuts the files of its output archive, at the last
+// row received, as a stream this program writes does. With no output
+// archive it has no files, and the call is an error.
 func (s *Stream) Cut() error { return s.cut(false, "") }
 
 // CutLabel is Cut, and the next file carries label in its name ("" for
@@ -952,7 +953,7 @@ func (s *Stream) cut(setLabel bool, label string) error {
 
 // StopParquet ends the open file, with every row committed up to now in
 // it. The stream keeps its options for the next StartParquet. A
-// connected stream ends the open file of its own archive.
+// connected stream ends the open file of its output archive.
 func (s *Stream) StopParquet() error {
 	if s.feed != nil {
 		return s.feed.stopParquet()
@@ -991,8 +992,8 @@ func (s *Stream) LocalDirRowNumber() int64 {
 // it moves at each archive pass, and after a cut it reaches the cut's
 // last row when the finished file is in the archive. With no local dir
 // it moves at each checkpoint. A fault shows in ArchiveState. A
-// connected stream: the newest row in its own archive
-// (ConnectOptions.OwnArchive); -1 when it has none.
+// connected stream: the newest row in its output archive
+// (ConnectOptions.OutputArchive); -1 when it has none.
 func (s *Stream) ArchiveRowNumber() int64 {
 	if s.feed != nil {
 		return s.feed.writtenRow()
@@ -1064,9 +1065,10 @@ func (s *Stream) isClosed() bool {
 // finished with every committed row in it, the ticket is cleared, and
 // the ring is freed.
 //
-// A connected stream: its feed stops and the open file of its own
-// archive ends. The writer's stream is not closed, also when this
-// stream read its memory in place.
+// A connected stream: its feed stops, and the stream it writes in its
+// output archive closes (the open file ends, the ticket goes). The
+// writer's stream is not closed, also when this stream read its memory
+// in place.
 func (s *Stream) Close() error {
 	if s.feed != nil {
 		return s.feed.close()

@@ -378,10 +378,10 @@ class Stream:
         """The ParquetOptions this stream writes its files with: given at
         creation or to a start_parquet. None when it was given none and
         no file was ever started. A connected stream: the options of
-        the files of its own archive."""
+        the files of its output archive."""
         if self._connected:
-            copy = self._own_files()
-            return copy.options if copy is not None else None
+            output = self._output()
+            return output.options if output is not None else None
         return self._files.options
 
     @property
@@ -1019,7 +1019,7 @@ class Stream:
                 raise ValueError(
                     f"{self.name!r}: the archive views read the archive, and "
                     f"this stream has none: give create_stream() or "
-                    f"connect() an archive=, or pass archive= here")
+                    f"connect() an input_archive=, or pass archive= here")
             return self._source
         feeder = self._feeder
 
