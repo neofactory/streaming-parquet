@@ -614,6 +614,38 @@ static void feed_tests(void) {
     ar_ring_free(tiny);
   }
 
+  /* The row a reader asks for: with no ring the writer's next row, and
+   * with a ring that ring's next row. A reader that was away asks for
+   * the row after the rows it has, and gets the rows it missed. A row
+   * the writer has not written yet is refused: this writer started
+   * again, and the reader's rows are an earlier run's. */
+  {
+    CHECK(ar_feed_first_row(NULL) == -1, "feed: a reader with no ring asks "
+          "for the writer's next row");
+    ArRing *again = mixed_ring(64, 0);
+    CHECK(ar_feed_first_row(again) == 0, "feed: a new ring's next row is 0");
+    ArFeed *one = open_feed(w, next - 20, NULL, 0, 0, REPORT_OK);
+    drain(one, again, 1, NULL);
+    ar_feed_close(one);              /* the connection is lost here */
+    CHECK(ar_feed_first_row(again) == next, "feed: the reader's next row");
+    for (int i = 0; i < 5; i++) mixed_row(w, next + i);
+    OK(ar_commit(w, NULL, &R), w, "feed: commit");
+    ArFeed *two = open_feed(w, ar_feed_first_row(again), NULL, 0, 0, REPORT_OK);
+    next += 5;
+    CHECK(drain(two, again, 1, NULL) == 1 && ar_oldest_seq(again) == next - 25 &&
+          ar_newest_seq(again) == next - 1 &&
+          rows_differ(w, again, next - 25, next) == 0,
+          "feed: a reader that connects again has no gap");
+    ar_feed_close(two);
+    ArFeed *at = open_feed(w, next, NULL, 0, 0, REPORT_OK);
+    CHECK(at != NULL, "feed: the writer's next row is a row to ask for");
+    ar_feed_close(at);
+    CHECK(open_feed(w, next + 1, NULL, 0, 0, REPORT_REFUSED) == NULL &&
+          strstr(R.error, "started again") != NULL,
+          "feed: a row the writer has not written is refused");
+    ar_ring_free(again);
+  }
+
   /* A row number that no ring has. A header with one is refused, and a
    * request for one is not made. (2026-12-05: with a row near the
    * largest int64, the sum of the row and the count of rows went past

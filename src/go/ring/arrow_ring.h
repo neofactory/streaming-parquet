@@ -389,6 +389,12 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *
  *   REQUEST  reader to writer, once. The header's row: the first row
  *            the reader wants; -1 for "begin at the writer's next row".
+ *            A reader asks for the row after the rows it has
+ *            (ar_feed_first_row), so a reader that connects again gets
+ *            the rows it missed, when the writer still holds them. A
+ *            row above the writer's next row is refused: no writer
+ *            takes a row back, so this writer started again and the
+ *            reader's rows are an earlier run's.
  *            Body: the stream's name, the count of columns wanted
  *            (2 bytes; 0 for all), and each column's name. A text is a
  *            2-byte length and its bytes.
@@ -512,6 +518,11 @@ void ar_feed_free(void *message);
 
 /* -- the reader's side -- */
 
+/* The row a reader asks for in its REQUEST. With the ring it has from
+ * an earlier connection to this run of the writer: that ring's next
+ * row. With no ring yet (NULL): -1, the writer's next row. */
+int64_t ar_feed_first_row(const ArRing *ring);
+
 /* The REQUEST message in *out (ar_feed_free it). columns: the top-level
  * columns wanted, in the order wanted; n_columns 0 for all of them. */
 int ar_feed_request(const char *name, int64_t first_row,
@@ -569,8 +580,9 @@ int ar_feed_error(const char *text, void **out, int64_t *out_len,
  * each connection, used by that connection's thread alone; any number
  * of feeds read one ring. buffer_bytes: the buffer's size, 0 for
  * AR_FEED_BUFFER_BYTES; it grows when one row is larger. REPORT_REFUSED
- * for a column the ring does not have, or one named twice. The feed
- * keeps the ring alive until ar_feed_close. */
+ * for a column the ring does not have, or one named twice, and for a
+ * first row above the ring's next row (REQUEST, above). The feed keeps
+ * the ring alive until ar_feed_close. */
 typedef struct ArFeed ArFeed;
 int ar_feed_open(ArRing *ring, const ArFeedRequest *request,
                  int64_t buffer_bytes, ArFeed **out, Report *report);

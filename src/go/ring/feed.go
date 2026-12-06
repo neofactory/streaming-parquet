@@ -96,9 +96,20 @@ func ReadFeedHeader(header []byte) (FeedHeader, error) {
 
 // ---- the reader's side ----
 
+// FeedFirstRow is the row a reader asks for in its REQUEST: with the
+// ring it has from an earlier connection to this run of the writer,
+// that ring's next row; with no ring yet (nil), -1, the writer's next
+// row. The rule is the core's (arrow_ring.h, THE LIVE FEED).
+func FeedFirstRow(r *Ring) int64 {
+	if r == nil {
+		return int64(C.ar_feed_first_row(nil))
+	}
+	return int64(C.ar_feed_first_row(r.c))
+}
+
 // NewFeedRequest is the REQUEST message: the stream's name, the first
-// row wanted (-1: begin at the writer's next row) and the columns
-// wanted, in the order wanted (none: all).
+// row wanted (FeedFirstRow) and the columns wanted, in the order wanted
+// (none: all).
 func NewFeedRequest(name string, firstRow int64, columns []string) ([]byte, error) {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))

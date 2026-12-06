@@ -216,8 +216,8 @@ func TestConnectionState(t *testing.T) {
 			"StartParquet": func() error { return a.StartParquet("x", nil) },
 			"StopParquet":  a.StopParquet,
 		} {
-			if err := fn(); err == nil || !strings.Contains(err.Error(), "no archive") {
-				t.Fatalf("%s: %s on a connected stream with no archive of its own: %v", kind, call, err)
+			if err := fn(); err == nil || !strings.Contains(err.Error(), "no output archive") {
+				t.Fatalf("%s: %s on a connected stream with no output archive: %v", kind, call, err)
 			}
 		}
 	}

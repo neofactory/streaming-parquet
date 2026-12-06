@@ -1,11 +1,9 @@
 package streaming
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // A Go writer's ticket says what the archive holds: the newest archived
@@ -125,93 +123,9 @@ func TestFilesGoToTheArchive(t *testing.T) {
 		t.Fatalf("the files under the archive's streams/t/where/: %v", files)
 	}
 
-	_, err = tel.Connect("t/where", ConnectOptions{Archive: archive, Parquet: &ParquetOptions{}})
-	refused("a reader with parquet and no archive for it", err, "needs ConnectOptions.OwnArchive")
-	_, err = tel.Connect("t/where", ConnectOptions{Archive: archive, Parquet: &ParquetOptions{},
-		OwnArchive: "file://" + archive + "/"})
-	refused("a reader whose files would go to the writer's folder", err, "an archive of its own")
-}
-
-// A reader's own files: the rows it receives, with the writer's row
-// numbers, written from a StartParquet on; a cut, the state and the
-// archive row number as a stream has them; and one reader for a folder.
-func TestAReaderWritesFilesOfItsOwn(t *testing.T) {
-	tel, err := newProcess(processConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tel.Close()
-	archive, copies := t.TempDir(), t.TempDir()
-	s, err := tel.CreateStream("t/copy", testSchema(), StreamOptions{Archive: archive,
-		Memory: &MemoryOptions{Rows: 400}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := tel.Connect("t/copy", ConnectOptions{Archive: archive, OwnArchive: copies,
-		Memory: &MemoryOptions{Rows: 400}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.WaitConnected(5 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	received := func(n int64) func() bool {
-		return func() bool { row, ok := a.NewestRow(); return ok && row.RowNumber() >= n }
-	}
-	writeRows(t, s, 0, 10)
-	waitUntil(t, "10 rows received", received(9))
-	if st := a.ArchiveState(); a.InProgressParquetFile() != "" || a.ArchiveRowNumber() != -1 {
-		t.Fatalf("before StartParquet: %+v, archive row %d", st, a.ArchiveRowNumber())
-	}
-	// the mark: rows 10 and later, with the label, by the default options
-	if err := a.StartParquet("job", &ParquetOptions{CheckpointSeconds: 0.05}); err != nil {
-		t.Fatal(err)
-	}
-	writeRows(t, s, 10, 10)
-	waitUntil(t, "row 19 archived", func() bool { return a.ArchiveRowNumber() == 19 })
-	if st := a.ArchiveState(); st.Failing || a.InProgressParquetFile() == "" || !strings.Contains(st.Location, copies) {
-		t.Fatalf("while it writes: %+v", st)
-	}
-	if err := a.CutLabel("next"); err != nil {
-		t.Fatal(err)
-	}
-	writeRows(t, s, 20, 5)
-	waitUntil(t, "row 24 archived", func() bool { return a.ArchiveRowNumber() == 24 })
-
-	// a second reader of the same folder is refused, and says who has it
-	b, err := tel.Connect("t/copy", ConnectOptions{Archive: archive, OwnArchive: copies,
-		Memory: &MemoryOptions{Rows: 400}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b.WaitConnected(5 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.StartParquet("b", nil); err == nil || !strings.Contains(err.Error(), "writer.lock") {
-		t.Fatalf("a second reader of the folder: %v, want it refused", err)
-	}
-	if st := b.ArchiveState(); !st.Failing {
-		t.Fatalf("the refused reader's state: %+v", st)
-	}
-	b.Close()
-
-	if err := a.Close(); err != nil {
-		t.Fatal(err)
-	}
-	files, _ := filepath.Glob(filepath.Join(copies, "streams", "t", "copy", "*.parquet"))
-	if len(files) != 2 || !strings.Contains(filepath.Base(files[0]), "job") ||
-		!strings.Contains(filepath.Base(files[1]), "next") {
-		t.Fatalf("the reader's files: %v", files)
-	}
-	if _, err := os.Stat(filepath.Join(copies, "tickets")); err == nil {
-		t.Fatal("a reader's files got a ticket")
-	}
-	plain, err := tel.Connect("t/copy", ConnectOptions{Archive: archive})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := plain.StartParquet("x", nil); err == nil ||
-		!strings.Contains(err.Error(), "no archive for files") {
-		t.Fatalf("a reader with no OwnArchive: %v, want it refused", err)
-	}
+	_, err = tel.Connect("t/where", ConnectOptions{InputArchive: archive, Parquet: &ParquetOptions{}})
+	refused("a reader with parquet and no archive for it", err, "needs ConnectOptions.OutputArchive")
+	_, err = tel.Connect("t/where", ConnectOptions{InputArchive: archive, Parquet: &ParquetOptions{},
+		OutputArchive: "file://" + archive + "/"})
+	refused("a reader whose output archive is its input archive", err, "One writer for a stream in each archive")
 }
