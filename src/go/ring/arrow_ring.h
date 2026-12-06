@@ -438,7 +438,12 @@ void ar_chunks_free(ArChunkCursor *cursor);
  * (AR_RING_MARGIN_SHARE): the writer must begin a quarter of the ring's
  * rows during one copy to reach the feed's pin. A reader that is more
  * than three quarters of the ring behind is sent the rows from there
- * on; the rows before are a gap in its row numbers. The stream core's
+ * on; the rows before are a gap in its row numbers.
+ *
+ * What the margin does not cover: a batch of more than a quarter of the
+ * ring's rows (ar_append_batch) begins that many rows in one call. The
+ * feed of a reader three quarters of the ring behind can refuse such a
+ * batch (REPORT_BLOCKED), as a view's scan can. The stream core's
  * views begin no scan in the same quarter, for the same reason (sp.h:
  * SP_VIEW_RING_MARGIN_SHARE; a test of the stream package holds the
  * two rows equal).
