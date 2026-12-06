@@ -110,11 +110,12 @@ print("\n--- the C sender ---")
 
 
 @test("a C sender's stream: its ticket is the core's, a Python reader gets "
-      "every row with no gap, and the ticket goes when the sender closes")
+      "every row with no gap (the sender closes at once after its last "
+      "commit), and the ticket goes when the sender closes")
 def _():
     with tempfile.TemporaryDirectory() as archive:
         name = "c/first"
-        w = Sender(archive, name, 3000, 1.0, readers=1)
+        w = Sender(archive, name, 3000, 0, readers=1)
         try:
             path = os.path.join(archive, "tickets", "c", "first.json")
             text = open(path).read()

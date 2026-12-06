@@ -88,8 +88,10 @@ const char *sp_sender_run(const SpSender *sender);
 /* The count of readers connected now. */
 int sp_sender_readers(const SpSender *sender);
 
-/* End the stream: the readers are sent the rows committed up to now,
- * the ticket is deleted, the lock is released, the ring is freed. */
+/* End the stream: the ticket is deleted, each reader is sent the rows
+ * committed up to now (a reader that does not take a message in
+ * AR_FEED_SEND_SECONDS is left), the lock is released, the ring is
+ * freed. */
 void sp_sender_close(SpSender *sender);
 
 #ifdef __cplusplus

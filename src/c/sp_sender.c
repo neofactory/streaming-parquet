@@ -61,7 +61,8 @@ struct SpSender {
   ArRing *ring;
   int listen_fd, port, lock_fd;
   atomic_llong revision;       /* of the ticket: the readers are told */
-  atomic_int closing;
+  atomic_int stopping;         /* the server's thread ends */
+  atomic_int closing;          /* each reader's thread sends what is committed, and ends */
   _Atomic(Conn *) conns;
   pthread_t server;            /* takes connections; writes the ticket each beat */
   int server_wake[2];
@@ -225,10 +226,10 @@ static void local_address(char *out, size_t n) {
   close(fd);
 }
 
-/* Wait until the socket is ready (POLLIN or POLLOUT), the connection's
- * wake pipe has a byte, or `deadline` (monotonic). 1 ready, 0 woken or
- * late (errno ETIMEDOUT when late, 0 when woken), -1 a fault. */
-static int ready(Conn *c, short what, double deadline) {
+/* Wait until the socket is ready (POLLIN or POLLOUT) or `deadline`
+ * (monotonic) and, with until_close, until the stream closes. 1 ready,
+ * 0 late (errno ETIMEDOUT) or closed (errno 0), -1 a fault. */
+static int ready(Conn *c, short what, double deadline, int until_close) {
   for (;;) {
     double left = deadline - mono();
     if (left <= 0) { errno = ETIMEDOUT; return 0; }
@@ -236,11 +237,9 @@ static int ready(Conn *c, short what, double deadline) {
     int n = poll(p, 2, (int)(left * 1000) + 1);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) return -1;
-    if (p[1].revents) {
-      drain(c->wake[0]);
-      if (atomic_load(&c->sender->closing)) { errno = 0; return 0; }
-    }
+    if (p[1].revents) drain(c->wake[0]);
     if (p[0].revents) return 1;
+    if (until_close && atomic_load(&c->sender->closing)) { errno = 0; return 0; }
   }
 }
 
@@ -254,7 +253,7 @@ static int take(Conn *c, void *out, int64_t n, const char **why) {
     if (got == 0) { *why = "the reader closed the connection"; return -1; }
     if (errno == EINTR) continue;
     if (errno != EAGAIN && errno != EWOULDBLOCK) { *why = strerror(errno); return -1; }
-    int r = ready(c, POLLIN, mono() + AR_FEED_LOST_SECONDS);
+    int r = ready(c, POLLIN, mono() + AR_FEED_LOST_SECONDS, 1);
     if (r == 1) continue;
     *why = r < 0 ? strerror(errno) : errno == ETIMEDOUT
         ? "no byte from the reader in time" : "the stream closes";
@@ -264,7 +263,8 @@ static int take(Conn *c, void *out, int64_t n, const char **why) {
 }
 
 /* Write a message; a reader that does not take it in AR_FEED_SEND_SECONDS
- * is a fault. 0, or -1 with *why. */
+ * is a fault. The close of the stream does not end the write: a reader
+ * gets the rows committed before the close. 0, or -1 with *why. */
 static int give(Conn *c, const void *msg, int64_t n, const char **why) {
   const uint8_t *p = msg;
   double deadline = mono() + AR_FEED_SEND_SECONDS;
@@ -281,10 +281,9 @@ static int give(Conn *c, const void *msg, int64_t n, const char **why) {
       *why = strerror(errno);
       return -1;
     }
-    int r = ready(c, POLLOUT, deadline);
+    int r = ready(c, POLLOUT, deadline, 0);
     if (r == 1) continue;
-    *why = r < 0 ? strerror(errno) : errno == ETIMEDOUT
-        ? "the reader did not take a message in time" : "the stream closes";
+    *why = r < 0 ? strerror(errno) : "the reader did not take a message in time";
     return -1;
   }
   return 0;
@@ -482,7 +481,7 @@ static void take_connection(SpSender *s) {
 static void *server_thread(void *arg) {
   SpSender *s = arg;
   double beat = mono() + SP_SENDER_BEAT_SECONDS;
-  while (!atomic_load(&s->closing)) {
+  while (!atomic_load(&s->stopping)) {
     double left = beat - mono();
     struct pollfd p[2] = {{s->listen_fd, POLLIN, 0}, {s->server_wake[0], POLLIN, 0}};
     int n = poll(p, 2, left > 0 ? (int)(left * 1000) + 1 : 0);
@@ -492,7 +491,7 @@ static void *server_thread(void *arg) {
     }
     if (n > 0 && p[1].revents) drain(s->server_wake[0]);
     join_done(s);
-    if (atomic_load(&s->closing)) break;
+    if (atomic_load(&s->stopping)) break;
     if (n > 0 && p[0].revents) take_connection(s);
     if (mono() >= beat) {
       write_ticket(s);
@@ -704,15 +703,18 @@ int sp_sender_readers(const SpSender *s) {
 
 void sp_sender_close(SpSender *s) {
   if (s == NULL) return;
-  /* no ticket first: a reader whose connection ends finds no writer */
-  if (remove(s->ticket_path) != 0 && errno != ENOENT)
-    say(s, "the ticket %s was not deleted: %s", s->ticket_path, strerror(errno));
-  atomic_store(&s->closing, 1);
+  /* the server's thread first: from here on no connection is taken and
+   * no ticket is written */
+  atomic_store(&s->stopping, 1);
   if (s->server_started) {
     wake(s->server_wake[1]);
     pthread_join(s->server, NULL);
   }
+  /* then no ticket: a reader whose connection ends finds no writer */
+  if (remove(s->ticket_path) != 0 && errno != ENOENT)
+    say(s, "the ticket %s was not deleted: %s", s->ticket_path, strerror(errno));
   /* each reader's thread sends the rows committed up to now, and ends */
+  atomic_store(&s->closing, 1);
   for (Conn *c = atomic_load(&s->conns); c; c = atomic_load(&c->next)) {
     if (atomic_load(&c->state) == CONN_FREE) continue;
     wake(c->wake[1]);
