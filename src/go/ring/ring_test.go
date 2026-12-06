@@ -359,3 +359,39 @@ func TestAppendRecordAtGapAdvance(t *testing.T) {
 	}
 	rec.Release()
 }
+
+// A row and its commit allocate nothing on Go's heap: the values the
+// core hands back (the row number, the count of rows committed) stay
+// on the stack (the "#cgo noescape" lines in ring.go). Until 2026-12
+// each was one heap object for each row.
+func TestRowAndCommitAllocateNothing(t *testing.T) {
+	r, err := NewRing(testSchema(), 4096, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	n, _ := r.Leaf("n")
+	x, _ := r.Leaf("x")
+	s, _ := r.Leaf("s")
+	text := []byte("a row's text")
+	row := int64(0)
+	got := testing.AllocsPerRun(10000, func() { // round the ring twice
+		seq, err := r.RowBegin(0)
+		if err != nil || seq != row {
+			t.Fatalf("row %d: RowBegin answers %d, %v", row, seq, err)
+		}
+		r.SetI64(n, row)
+		r.SetF64(x, 0.5)
+		r.SetBytes(s, text)
+		if count, err := r.Commit(); err != nil || count != 1 {
+			t.Fatalf("row %d: Commit answers %d, %v", row, count, err)
+		}
+		row++
+	})
+	if got != 0 {
+		t.Fatalf("a row and its commit allocate %v times", got)
+	}
+	if v, _, err := r.GetI64(row-1, n); err != nil || v != row-1 {
+		t.Fatalf("the newest row: %d, %v", v, err)
+	}
+}
