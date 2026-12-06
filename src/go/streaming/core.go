@@ -14,6 +14,12 @@ package streaming
 #cgo CFLAGS: -std=c11 -O2
 #cgo linux CFLAGS: -D_POSIX_C_SOURCE=200809L
 #cgo LDFLAGS: -lm
+// The call of every commit while parquet is on. It keeps no pointer
+// that Go gives it and calls no Go function: said here, the flag it
+// hands back stays on the caller's stack, and is not a heap object for
+// each commit.
+#cgo noescape sp_writes_commit
+#cgo nocallback sp_writes_commit
 #include <stdlib.h>
 #include "sp.h"
 */
