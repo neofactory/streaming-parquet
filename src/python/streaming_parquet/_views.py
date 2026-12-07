@@ -178,14 +178,20 @@ class _MemoryProxy:
 class _LiveMemory:
     """Per query: the ring's committed rows for a view of the ring alone
     with no row ids, a chunk at a time, from the row live_first_row
-    answers. data: the stream's _StreamData."""
+    answers. data: a callable that answers the stream's _StreamData. It
+    is asked at every query: a writer that starts again puts a fresh
+    ring in the place of a connected stream's, and the view reads the
+    ring the stream has now. (Until 2026-12-07 the view kept the ring it
+    was made on, and showed the rows of the earlier run for as long as
+    the reader's program ran.)"""
 
     def __init__(self, data):
         self._data = data
 
     def __arrow_c_stream__(self, requested_schema=None):
-        return self._data.chunked_reader(
-            lo=live_first_row(self._data)).__arrow_c_stream__(requested_schema)
+        d = self._data()
+        return d.chunked_reader(
+            lo=live_first_row(d)).__arrow_c_stream__(requested_schema)
 
 
 def live_first_row(data):

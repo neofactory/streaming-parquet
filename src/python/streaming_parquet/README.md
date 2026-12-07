@@ -688,7 +688,13 @@ before its readers. A reader that waits says so: one log line when the wait star
 one warning when it has waited 30 seconds, and
 `connection_state().reason` gives the reason at any time. When the writer starts again (a new run in the
 ticket) the reader starts on a fresh ring, since row numbers start
-again at 0. Go has the same rules: `Connect` returns the error, and
+again at 0. A view made on the reader before that goes on with no call
+from the program: `duckdb_live` shows the new run's rows at the next
+query, and `duckdb_all` the archive's rows of both runs and the new
+run's rows in memory. This holds when the new run has the same columns.
+When it has other columns, `duckdb_live(con)` shows them; a view with
+row ids and `duckdb_all` do not, and their queries fail until the
+program makes the view again. Go has the same rules: `Connect` returns the error, and
 `ConnectionState().Reason` is the reason. These rules are in the stream core
 (`src/core/sp.h`, THE READER), once, for both languages.
 
