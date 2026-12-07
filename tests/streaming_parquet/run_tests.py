@@ -1144,6 +1144,80 @@ def _():
         s2.close()
 
 
+@test("duckdb_live follows a writer that starts again: a view made on the "
+      "first run shows the next run's rows, and its columns")
+def _():
+    import tempfile
+    flat = pa.schema([F('n', pa.int64(), nullable=False)])
+    wider = pa.schema([F('n', pa.int64(), nullable=False),
+                       F('extra', pa.int64(), nullable=False)])
+    name = "v2test/liverestart"
+
+    def put(s, schema, n):
+        s.append(pa.record_batch([pa.array([n])] * len(schema), schema=schema))
+        s.commit()
+
+    def write_until(s, schema, first, seen, what):
+        """A writer keeps writing through the reader's reconnection: a
+        row at a time, numbered from `first`, until seen() is true."""
+        n = first
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline and not seen():
+            put(s, schema, n)
+            n += 1
+            time.sleep(0.2)
+        assert seen(), f"timed out waiting for {what}"
+
+    with tempfile.TemporaryDirectory() as root:
+        s = sp.create_stream(name, flat, memory=MemoryOptions(rows=500), archive=root)
+        # through the URI so the feeder path is exercised, not the local face
+        a = sp.connect(f"file://{root}/streams/{name}", memory=MemoryOptions(rows=500))
+        wait_for(lambda: a.connection_state().state == "streaming", what="the first run's connection")
+        for n in range(20):
+            put(s, flat, n)
+        wait_for(lambda: a.arrow_table().num_rows == 20, what="the first run's rows")
+        con = view_con()
+        plain = a.duckdb_live(con, name="restart_plain")
+        ids = a.duckdb_live(con, name="restart_ids", row_ids=True)
+
+        def span(view):
+            return con.sql(f"SELECT count(*), min(n), max(n) FROM {view.name}").fetchall()[0]
+        for v in (plain, ids):
+            assert span(v) == (20, 0, 19), (v.name, span(v))
+
+        # the writer starts again with the same columns: rows from 100
+        s.close()
+        s = sp.create_stream(name, flat, memory=MemoryOptions(rows=500), archive=root)
+
+        def second_run_in_memory():
+            t = a.arrow_table()
+            return t.num_rows > 0 and t.column('n')[0].as_py() >= 100
+        write_until(s, flat, 100, second_run_in_memory, "a row of the second run")
+        for v in (plain, ids):
+            count, lo, hi = span(v)
+            # no row of the first run, and what the stream's memory has now
+            assert count >= 1 and 100 <= lo <= hi < 200, (v.name, count, lo, hi)
+            assert count == hi - lo + 1, (v.name, count, lo, hi)
+
+        # the writer starts again with one more column: rows from 200. The
+        # view with no row ids reads the ring's columns at every query.
+        s.close()
+        s = sp.create_stream(name, wider, memory=MemoryOptions(rows=500), archive=root)
+
+        def third_run_in_memory():
+            t = a.arrow_table()
+            return t.num_rows > 0 and t.column('n')[0].as_py() >= 200
+        write_until(s, wider, 200, third_run_in_memory, "a row of the third run")
+        got = con.sql(f"SELECT * FROM {plain.name} ORDER BY n")
+        assert got.columns == ['n', 'extra'], got.columns
+        rows = got.fetchall()
+        assert rows and all(n >= 200 and extra == n for n, extra in rows), rows
+        plain.close()
+        ids.close()
+        a.close()
+        s.close()
+
+
 @test("every file records the run that wrote it (sp_run, beside "
       "sp_base_seq); a respawned writer's run is later")
 def _():
@@ -2801,7 +2875,7 @@ def _():
             got = con.sql(f"SELECT count(*), min(n), max(n) FROM {v.name}").fetchall()[0]
             assert got == (300, 700, 999), (v.name, got)
         d = s._data
-        sources = (_LiveMemory(d),
+        sources = (_LiveMemory(lambda: d),
                    _MemoryProxy(d.iter_chunks, d.schema,
                                 first_row=lambda: live_first_row(d)))
         for source in sources:

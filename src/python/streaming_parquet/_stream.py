@@ -981,6 +981,9 @@ class Stream:
         The view shows at most the newest three quarters of the ring's
         capacity: a scan does not begin in the oldest quarter of a full
         ring, the rows the writer reuses next (src/core/sp.h: THE SCAN).
+        On a connected stream the view follows the writer: when the
+        writer starts again, the next query reads the fresh ring, the
+        new run's rows.
         row_ids: also the columns sp_run_start_time and
         sp_run_row_number (src/core/sp.h: ROW IDS)."""
         from ._views import _LiveMemory, _MemoryProxy, live_first_row
@@ -997,7 +1000,7 @@ class Stream:
                 first_row=lambda: live_first_row(self._require())))
             con.execute(_core.view_live_sql(vname, mem))
             return View(con, vname, unregister=lambda: con.unregister(mem))
-        con.register(vname, _LiveMemory(d))
+        con.register(vname, _LiveMemory(self._require))
         return View(con, vname, unregister=lambda: con.unregister(vname))
 
     def _view_source(self, archive):
