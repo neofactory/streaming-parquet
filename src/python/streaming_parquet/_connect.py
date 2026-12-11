@@ -1,5 +1,6 @@
-"""What a connected stream is made of: the feed, the files of its own,
-and the cursor. connect() (in __init__) makes the Stream.
+"""What a connected stream is made of: the feed, the stream it writes
+in an output archive, and the cursor. connect() (in __init__) makes the
+Stream.
 
 A Stream gets its rows from one source (_stream.Stream). For a
 connected stream that source is one of two:
@@ -41,8 +42,8 @@ from arrow_ring import StaleReadError, PinStalledError, _feed
 from ._feed_server import read_message, schema_from_bytes, end
 
 from ._diag import _diag
-from ._options import ParquetOptions
-from ._files import Files, KEEP_LABEL, WriteState, _ring_sizes
+from ._options import ArchiveState, MemoryOptions, ParquetOptions
+from ._files import KEEP_LABEL, _ring_sizes
 from ._stream_data import _StreamData
 from . import _tickets
 
@@ -136,110 +137,122 @@ class Cursor:
         return t.select(cols) if cols else t
 
 
-class _Copy:
-    """A reader's own files: the rows it receives, written to an archive
-    of its own at <archive>/streams/<name>/, with the row numbers and the
-    run the writer gave them. The files are plain parquet files: no
-    ticket and no catalog names them. Each ring the reader has (one for
-    each run of the writer) has its Files; when the writer starts again
-    the open file ends and the new run's rows begin a new one.
+class _Output:
+    """A connected stream's output archive (connect(output_archive=)).
+    There this reader is the stream's writer, and `stream` is the stream
+    it writes: a Stream as create_stream() makes one, with the rows, the
+    row numbers and the run of the writer this reader is connected to.
+    `stream` has the ticket, the live feed, the files and the catalog,
+    and its ring is the reader's ring. It is made at the first
+    connection, when the columns and the run are known. A writer that
+    starts again ends it, and the new run gets a new one.
 
-    The reader is the one writer of that folder: it holds the folder's
-    writer lock from its first file until it closes."""
+    The reader holds the stream's writer lock in the output archive
+    from connect() until it closes."""
 
-    def __init__(self, name, archive, options, capacity):
+    def __init__(self, name, archive, options, capacity, segment_bytes):
         self.name = name
-        self.archive = archive                # where the files go
+        self.archive = archive            # the output archive
         self.options = options            # ParquetOptions, or None for the defaults
         self.on = options is not None     # files from the next row received
         self.label = None
         self.capacity = capacity
-        self.files = None                 # the Files of the ring in hand
+        self.segment_bytes = segment_bytes
+        self.internal = False             # unpublish() was called
+        self.stream = None                # the stream of the run in hand
         self._owner = None
-        self._lock = threading.Lock()     # the Files' lock
-        self._guard = threading.RLock()   # on, label, options, files
-        self._refused = None              # why a start was refused, or None
-        self._written_row = -1
+        self._port = 0
+        self._guard = threading.RLock()   # all of the above
+        self._refused = None              # why a start of the files failed, or None
+        self._written_row = -1            # of the earlier runs' streams
 
-    def _own(self, run):
-        if self._owner is None:
-            from . import _owner, _tickets
-            from ._stream import _get_local_ip
-            kind, where = _tickets.parse_archive(self.archive)
-            if kind == "dir":
-                lock_dir = where
-            else:
-                # not the local dir's own lock directory: a writer of this
-                # name on this machine has its lock there
-                lock_dir = os.path.join(_tickets.DEFAULT_LOCK_DIR, "copies",
-                                        str(where))
-            self._owner = _owner.claim(
-                self.name, lock_dir, self.archive, _get_local_ip(), 0, run,
-                who=f"connect({self.name!r}, own_archive={self.archive!r})")
+    def take(self, port):
+        """Hold the stream's writer lock in the output archive; raises,
+        naming the holder, when the stream has another writer there.
+        `port`: this process's live feed's."""
+        from . import _owner
+        from ._stream import _get_local_ip
+        kind, where = _tickets.parse_archive(self.archive)
+        if kind == "dir":
+            lock_dir = where
+        else:
+            # not the directory of a writer's lock: the stream's first
+            # writer, when it is on this machine, has its lock there
+            lock_dir = os.path.join(_tickets.DEFAULT_LOCK_DIR, "copies",
+                                    str(where))
+        self._port = port
+        # the run is not known yet: ring_made notes it in the lock's record
+        self._owner = _owner.claim(
+            self.name, lock_dir, self.archive, _get_local_ip(), port, "",
+            who=f"connect({self.name!r}, output_archive={self.archive!r})")
 
-    def _make_writer(self, schema, run, options):
-        from . import _writer_for
-        writer = _writer_for(self.name, schema, self.archive, None, options, run)
-        writer.start()
-        return writer
-
-    def ring_made(self, data, run):
-        """The reader has a ring: its rows can become files."""
+    def ring_made(self, schema, run):
+        """The first connection of a run of the writer: make the stream
+        of the output archive, and answer its memory (_StreamData), which
+        is the reader's. Its ticket and its live feed begin."""
+        from . import _core, _make_stream
         from ._clock import run_start
+        from ._stream import _get_local_ip
         run = run or run_start()
         with self._guard:
-            self.files = Files(
-                self.name, data, self.capacity, self._lock,
-                options=self.options,
-                make_writer=lambda o: self._make_writer(data.schema, run, o),
-                own=lambda: self._own(run))
+            self._owner.note(_core.lock_record(
+                os.getpid(), _get_local_ip(), self._port, run))
+            self.stream = _make_stream(
+                self.name, schema, self.archive, None,
+                MemoryOptions(rows=self.capacity,
+                              segment_bytes=self.segment_bytes),
+                None, not self.internal, run, relay=True)
+            return self.stream._data
 
     def before_rows(self, first_row):
         """Rows are about to be put in the ring, the first with this
         number: a reader whose files are on begins its file with it."""
         with self._guard:
-            files = self.files
-            if not self.on or files is None or files.recording:
+            s = self.stream
+            if not self.on or s is None or s._recording:
                 return
             try:
-                files.start(self.label, self.options, mark=first_row)
+                s._files.start(self.label, self.options, mark=first_row)
                 self._refused = None
             except Exception as e:
-                # refused (another writer has the folder, no such
-                # place): said once, and tried again at the next start
+                # refused (no such place): said once, and tried again at
+                # the next start_parquet
                 self.on = False
                 self._refused = str(e)
-                _diag.error(f"[{self.name}] this reader's files: {e}")
+                _diag.error(f"[{self.name}] the files in the output archive "
+                            f"{self.archive} did not start: {e}")
 
     def after_rows(self):
-        """Rows were put in the ring, or a quiet second passed: a write
-        that is due is handed to the worker pool."""
-        files = self.files
-        if files is not None:
-            files.step()
+        """Rows were put in the ring. As after a writer's commit: the
+        readers of this stream's live feed are woken, and a write that
+        is due is handed to the worker pool."""
+        s = self.stream
+        if s is not None:
+            s._publish()
 
     def ring_dropped(self):
         """The ring goes (the writer started again, or the reader
-        closes): the open file ends with every row received in it."""
+        closes). The stream of the output archive closes as a writer's
+        does: its open file ends with every row received in it, its
+        ticket goes, and its readers see a writer that closed."""
         with self._guard:
-            files, self.files = self.files, None
-        if files is None:
+            s, self.stream = self.stream, None
+        if s is None:
             return
-        self._written_row = max(self._written_row, files.written_row_number())
         try:
-            files.stop()
-            if not files.finish(timeout=5.0):
-                _diag.warning(f"[{self.name}] this reader's files: the "
-                              f"last writes did not finish in 5 s")
+            s.close()
         except Exception as e:
-            _diag.error(f"[{self.name}] this reader's files: ending the "
-                        f"file failed: {e}")
+            _diag.error(f"[{self.name}] the stream in the output archive "
+                        f"{self.archive}: its close failed: {e}")
+        self._written_row = s.get_archive_row_number()
 
     def close(self):
+        from . import _forget_relay
         self.ring_dropped()
         if self._owner is not None:
-            self._owner.release()
+            self._owner.release()        # another writer of the stream there may start now
             self._owner = None
+        _forget_relay(self)
 
     # ---- the reader's calls ------------------------------------------------
 
@@ -254,43 +267,63 @@ class _Copy:
             self.label = label
             self.on = True
             self._refused = None
-            if self.files is not None:
-                self.files.start(label, options)
+            if self.stream is not None:
+                self.stream._files.start(label, self.options)
 
     def stop(self):
         with self._guard:
             self.on = False
-            if self.files is not None:
-                self.files.stop()
+            if self.stream is not None:
+                self.stream.stop_parquet()
 
     def cut(self, label):
         with self._guard:
             if label is not KEEP_LABEL:
                 self.label = label
-            if self.files is not None:
-                self.files.cut(label)
+            if self.stream is not None:
+                self.stream.cut(label)
 
-    def write_state(self):
-        files = self.files
-        if files is not None and self._refused is None:
-            return files.write_state()
-        return WriteState(failing=self._refused is not None,
-                          error=self._refused, lost_rows=0,
-                          location=None, file=None, catalog_error=None)
+    @property
+    def published(self):
+        s = self.stream
+        return s is not None and s.published
+
+    def publish(self, on):
+        """publish() and unpublish() of the connected stream: of the
+        stream it writes here. Before the first connection it is
+        noted."""
+        with self._guard:
+            self.internal = not on
+            s = self.stream
+        if s is not None:
+            s.publish() if on else s.unpublish()
+
+    def archive_state(self):
+        s = self.stream
+        if self._refused is not None or s is None:
+            return ArchiveState(
+                failing=self._refused is not None, error=self._refused,
+                location=_tickets.stream_folder(self.archive, self.name),
+                not_archived=[], catalog_error=None)
+        return s.archive_state()
+
+    def open_file(self):
+        s = self.stream
+        return s.get_in_progress_parquet_file() if s is not None else None
 
     def written_row_number(self):
-        files = self.files
-        if files is not None:
-            return files.written_row_number()
+        s = self.stream
+        if s is not None:
+            return s.get_archive_row_number()
         return self._written_row
 
     def lost_rows(self):
-        files = self.files
-        return files.lost_rows if files is not None else 0
+        s = self.stream
+        return s._lost_rows() if s is not None else 0
 
     def rows_only_in_memory(self):
-        files = self.files
-        return files.rows_only_in_memory() if files is not None else 0
+        s = self.stream
+        return s._rows_only_in_memory() if s is not None else 0
 
 
 class _Feeder:
@@ -309,7 +342,7 @@ class _Feeder:
 
     def __init__(self, name, ticket=None, archive=None, capacity=5000,
                  columns=None, segment_bytes=None, local=None, who=None,
-                 copy=None):
+                 output=None):
         from . import _core
         self.name = name
         self._capacity = capacity
@@ -317,7 +350,7 @@ class _Feeder:
         self._segment_bytes = segment_bytes
         self._direct = ticket            # the caller's ticket, or None
         self._ticket = ticket
-        self._archive = archive              # None for direct-ticket connects
+        self._archive = archive              # the input archive; None for direct-ticket connects
         # () -> (a stream of this name in this process or None, True
         # when this process has a stream in the name's folder)
         self._local = local
@@ -331,7 +364,7 @@ class _Feeder:
         self._run = None                 # the writer's run streamed from
         self._local_stream = None        # the local stream read in place
         self.data = None                 # _StreamData, built on first connect
-        self.copy = copy                 # _Copy: this reader's own files, or None
+        self.output = output             # _Output: the stream this reader writes in its output archive, or None
         self._closed = False
         self._sock = None                # the connection to the writer
         self._buf = bytearray(1 << 16)   # the message in hand; it grows
@@ -391,8 +424,8 @@ class _Feeder:
             end(sock)                    # ends a read that waits
         if threading.current_thread() is not self._lifecycle:
             self._lifecycle.join(timeout=1.0)
-        if self.copy is not None:
-            self.copy.close()            # the open file ends, before the ring goes
+        if self.output is not None:
+            self.output.close()          # its stream closes: the open file ends, the ticket goes
         if self.data is not None and self._local_stream is None:
             self.data.mark_closed()
 
@@ -445,8 +478,8 @@ class _Feeder:
         return self._took(step)
 
     def _drop_ring(self):
-        if self.copy is not None and self._local_stream is None:
-            self.copy.ring_dropped()     # the file of the run that is over
+        if self.output is not None and self._local_stream is None:
+            self.output.ring_dropped()   # the stream of the run that is over
         old, self.data = self.data, None
         if old is not None and self._local_stream is None:
             old.mark_closed()            # a holder fails loudly, it does
@@ -496,11 +529,16 @@ class _Feeder:
                     if self._closed:
                         break
                     self._sock = sock
-                # The request: the writer's next row on (-1). A reader
-                # that connects again has a gap between the rows it has
-                # and the rows it gets.
+                # The request: the row after the rows this reader has,
+                # so a reader that connects again gets the rows it
+                # missed, when the writer still holds them; with no ring
+                # yet, the writer's next row.
                 sock.settimeout(_feed.SEND_SECONDS)
-                sock.sendall(_feed.request(self.name, -1, self._columns))
+                sock.sendall(_feed.request(
+                    self.name,
+                    _feed.first_row(self.data.ring if self.data is not None
+                                    else None),
+                    self._columns))
                 # the writer sends a message at least each QUIET_SECONDS:
                 # a connection with none for LOST_SECONDS is lost
                 sock.settimeout(_feed.LOST_SECONDS)
@@ -510,15 +548,17 @@ class _Feeder:
                         f"the writer refused the request: "
                         f"{_feed.error_text(self._buf, n)}")
                 schema = schema_from_bytes(_feed.hello_schema(self._buf, n))
-                if self.data is None:
+                if self.data is None and self.output is not None:
+                    # the ring of the stream this reader writes in its
+                    # output archive, which is made here
+                    self.data = self.output.ring_made(
+                        schema, self._core.run or ticket.get("run"))
+                elif self.data is None:
                     self.data = _StreamData(
                         self.name, schema, capacity=self._capacity,
                         segment_bytes=self._segment_bytes)
-                    if self.copy is not None:
-                        self.copy.ring_made(
-                            self.data, self._core.run or ticket.get("run"))
                 # the ring in hand takes this feed's rows
-                self.data.ring.check_feed(self._buf, n)
+                self.data.ring.begin_feed(self._buf, n)
 
                 self._core.connected()
                 self._state, self._reason = "streaming", None
@@ -556,8 +596,6 @@ class _Feeder:
                     # a quiet stream: the revision only (the core checks
                     # the message all the same)
                     self.data.ring.apply_feed(self._buf, n)
-                    if self.copy is not None:
-                        self.copy.after_rows()   # a checkpoint due by time
                 else:
                     messages += 1
                     rows += h.rows
@@ -584,7 +622,8 @@ class _Feeder:
 
     def _take(self, n, h):
         """Put a ROWS message's rows into the ring. A pin on the ring (a
-        query that reads it) can hold a slot the rows need: the rows
+        query that reads it, a reader of this stream's own live feed, a
+        write of its files) can hold a slot the rows need: the rows
         wait for it, a millisecond at a time, for at most PIN_SECONDS.
         While they wait this reader takes nothing from the socket, so
         the writer's messages wait too. Until 2026-12 a refused append
@@ -593,8 +632,8 @@ class _Feeder:
         since = None
         said = False
         while True:
-            if self.copy is not None:
-                self.copy.before_rows(h.row)     # a file of its own begins here
+            if self.output is not None:
+                self.output.before_rows(h.row)   # a file begins here
             try:
                 self.data.ring.apply_feed(self._buf, n)
             except PinStalledError as e:
@@ -614,6 +653,6 @@ class _Feeder:
                                   f"for a pin on this reader's memory: {e}")
                 self._stop_event.wait(0.001)
                 continue
-            if self.copy is not None:
-                self.copy.after_rows()
+            if self.output is not None:
+                self.output.after_rows()
             return

@@ -126,9 +126,22 @@ func (f *feedFace) register(s *Stream) (*liveFeed, error) {
 	}
 	lf := &liveFeed{stream: s, schema: schema}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if other := f.streams[s.Name]; other != nil && other.stream != s {
+		return nil, fmt.Errorf("%s", oneNameOneStream(s.Name))
+	}
 	f.streams[s.Name] = lf
-	f.mu.Unlock()
 	return lf, nil
+}
+
+// oneNameOneStream says why a process cannot serve two streams of one
+// name: a stream it writes and a connected stream with an output
+// archive, or two such connected streams.
+func oneNameOneStream(name string) string {
+	return fmt.Sprintf("stream %s: this process serves a stream of this "+
+		"name on its live feed already (a stream it writes, or a connected "+
+		"stream with an output archive), and a name is one stream there. "+
+		"Connect to %s with an output archive from another process", name, name)
 }
 
 // unregister removes the stream and closes its readers' connections.

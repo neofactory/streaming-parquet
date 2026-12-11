@@ -438,11 +438,11 @@ func (a *feed) current() *ring.Ring {
 
 // memoryState answers what a connected stream holds in memory.
 func (a *feed) memoryState() MemoryState {
-	st := MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
 	a.mu.Lock()
-	if a.pw != nil { // a feed that writes files of its own
-		st.LostRows = a.pw.lost()
-	}
+	out := a.out
 	a.mu.Unlock()
-	return st
+	if out != nil { // the stream this reader writes in its output archive
+		return out.MemoryState()
+	}
+	return MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
 }

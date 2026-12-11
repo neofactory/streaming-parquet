@@ -100,6 +100,17 @@ class _Connection:
         self.stop = False                # the stream is no longer published
 
 
+def one_name_one_stream(name):
+    """Why a process cannot serve two streams of one name: a stream it
+    writes and a connected stream with an output archive, or two such
+    connected streams."""
+    return (f"stream {name!r}: this process serves a stream of this name on "
+            f"its live feed already (a stream it writes, or a connected "
+            f"stream with an output archive), and a name is one stream "
+            f"there. Connect to {name!r} with an output archive from "
+            f"another process")
+
+
 class _StreamInfo:
     """A published stream: its schema, the Stream its rows are read
     from, and its readers' connections."""
@@ -147,6 +158,9 @@ class FeedServer:
 
     def register_stream(self, name, schema, stream_ref):
         with self._lock:
+            other = self._streams.get(name)
+            if other is not None and other.stream_ref is not stream_ref:
+                raise ValueError(one_name_one_stream(name))
             self._streams[name] = _StreamInfo(name, schema, stream_ref)
 
     def unregister_stream(self, name):

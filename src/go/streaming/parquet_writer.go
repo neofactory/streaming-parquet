@@ -17,16 +17,17 @@ import (
 	"github.com/neofactory/streaming-parquet/src/go/ring"
 )
 
-// parquetWriter is the parquet path, shared by the streams a process
-// writes AND its connected streams — any ring can archive; which ring you hold is not
-// a privilege level. It consumes committed rows [cursor, committed)
-// from the ring and writes them through a pqc.Writer (chunks + THE
-// checkpoint; safe through a crash, readable while written, finished on rotate).
+// parquetWriter is the parquet path of a stream this process writes: a
+// stream that CreateStream made, and the stream that a connected stream
+// writes in its output archive (connect.go). It consumes committed rows
+// [cursor, committed) from the ring and writes them through a
+// pqc.Writer (chunks + THE checkpoint; safe through a crash, readable
+// while written, finished on rotate).
 //
 // Its work is in two parts. plan decides that a write is due and pins
 // its rows; that is cheap, and a Stream does it in Commit. write does the
-// write; a Stream's goroutine does that. A connected stream's feed does both
-// in one call (step). The owner's locks cover every call.
+// write; a Stream's goroutine does that. The owner's locks cover every
+// call.
 //
 // Which rows are due, and when, is the stream core's rule (sp.h, THE
 // WRITE PLAN): wp holds it and its state.
@@ -134,8 +135,8 @@ func ringSizes(name string, ringRows, rowGroupRows int64) (int64, int64, error) 
 // archive is the owner's record of what the archive holds, which outlives
 // one parquetWriter; nil makes one for this parquetWriter alone.
 //
-// catFor answers the catalog of the files in a folder; nil (a reader
-// that writes files) keeps none: a finished file's checkpoints are
+// catFor answers the catalog of the files in a folder; nil (a stream
+// with no archive) keeps none: a finished file's checkpoints are
 // deleted at once, and no ticket names the file after it.
 // files is where the writer writes: the stream's folder in it is
 // streams/<name>/. archiveSink, when not nil, is the archive that is
@@ -721,15 +722,6 @@ func (a *parquetWriter) abandon() {
 	for len(a.queue) > 0 {
 		a.pop()
 	}
-}
-
-// step plans and writes in one call, for an owner that writes on its
-// own goroutine (a connected stream's feed).
-func (a *parquetWriter) step() error {
-	if err := a.plan(); err != nil {
-		return err
-	}
-	return a.drain()
 }
 
 // flushAll writes every committed row as final row groups, now.

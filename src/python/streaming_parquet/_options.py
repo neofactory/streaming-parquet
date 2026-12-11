@@ -126,7 +126,7 @@ class MemoryState:
     rows:                committed rows readable from memory
     rows_only_in_memory: of those, rows in no file yet, in the local dir
                          or in the archive (0 for a reader with no
-                         archive of its own)
+                         output archive)
     capacity:            rows the ring can hold
     lost_rows:           rows that left memory before they were written
                          to a file, since the stream began. It never

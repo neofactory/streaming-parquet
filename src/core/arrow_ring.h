@@ -389,11 +389,18 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *
  *   REQUEST  reader to writer, once. The header's row: the first row
  *            the reader wants; -1 for "begin at the writer's next row".
+ *            A reader asks for the row after the rows it has
+ *            (ar_feed_first_row), so a reader that connects again gets
+ *            the rows it missed, when the writer still holds them. A
+ *            row above the writer's next row is refused: no writer
+ *            takes a row back, so this writer started again and the
+ *            reader's rows are an earlier run's.
  *            Body: the stream's name, the count of columns wanted
  *            (2 bytes; 0 for all), and each column's name. A text is a
  *            2-byte length and its bytes.
  *   HELLO    writer to reader, once. The header's row: the row the feed
- *            begins at. Body: the count of the feed's leaves (4 bytes);
+ *            begins at; a reader's new ring begins there too
+ *            (ar_feed_begin). Body: the count of the feed's leaves (4 bytes);
  *            for each leaf 12 bytes (kind, flags, class, 0, the item
  *            size and the width as 4 bytes each); the length of the
  *            schema (4 bytes) and the schema, as bytes the two hosts
@@ -512,6 +519,11 @@ void ar_feed_free(void *message);
 
 /* -- the reader's side -- */
 
+/* The row a reader asks for in its REQUEST. With the ring it has from
+ * an earlier connection to this run of the writer: that ring's next
+ * row. With no ring yet (NULL): -1, the writer's next row. */
+int64_t ar_feed_first_row(const ArRing *ring);
+
 /* The REQUEST message in *out (ar_feed_free it). columns: the top-level
  * columns wanted, in the order wanted; n_columns 0 for all of them. */
 int ar_feed_request(const char *name, int64_t first_row,
@@ -528,6 +540,16 @@ int ar_feed_hello_read(const void *message, int64_t len,
  * has the leaves the HELLO lists. REPORT_REFUSED names the first leaf
  * that differs: such a ring cannot take the feed's rows. */
 int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
+                  Report *report);
+
+/* The reader's ring takes the feed of a HELLO: ar_feed_check, and then
+ * the ring's next row is the row the feed begins at, when that is above
+ * it. So a new ring begins where its writer is, before the first row
+ * arrives: ar_feed_first_row and a feed that another process opens on
+ * this ring (a reader with an output archive serves one) see the row
+ * numbers that the rows will have. The writer's thread of the reader's
+ * ring calls this: one thread. */
+int ar_feed_begin(ArRing *ring, const void *hello, int64_t len,
                   Report *report);
 
 /* Put the rows of a ROWS message into the reader's ring, at the row
@@ -569,8 +591,9 @@ int ar_feed_error(const char *text, void **out, int64_t *out_len,
  * each connection, used by that connection's thread alone; any number
  * of feeds read one ring. buffer_bytes: the buffer's size, 0 for
  * AR_FEED_BUFFER_BYTES; it grows when one row is larger. REPORT_REFUSED
- * for a column the ring does not have, or one named twice. The feed
- * keeps the ring alive until ar_feed_close. */
+ * for a column the ring does not have, or one named twice, and for a
+ * first row above the ring's next row (REQUEST, above). The feed keeps
+ * the ring alive until ar_feed_close. */
 typedef struct ArFeed ArFeed;
 int ar_feed_open(ArRing *ring, const ArFeedRequest *request,
                  int64_t buffer_bytes, ArFeed **out, Report *report);

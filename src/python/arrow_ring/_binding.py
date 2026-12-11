@@ -141,6 +141,7 @@ typedef struct {
 } ArFeedHeader;
 int ar_feed_header(const void *header, ArFeedHeader *out, Report *report);
 void ar_feed_free(void *message);
+int64_t ar_feed_first_row(const ArRing *ring);
 int ar_feed_request(const char *name, int64_t first_row,
                     const char *const *columns, int32_t n_columns,
                     void **out, int64_t *out_len, Report *report);
@@ -148,6 +149,8 @@ int ar_feed_hello_read(const void *message, int64_t len,
                        const void **schema, int64_t *schema_len,
                        Report *report);
 int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
+                  Report *report);
+int ar_feed_begin(ArRing *ring, const void *hello, int64_t len,
                   Report *report);
 int ar_feed_apply(ArRing *ring, const void *message, int64_t len,
                   Report *report);
@@ -622,6 +625,21 @@ class Ring:
         bytes of the buffer `hello`) lists."""
         r = _report()
         _check(lib.ar_feed_check(self._c, ffi.from_buffer(hello), length, r), r)
+
+    def begin_feed(self, hello, length):
+        """check_feed, and then the ring's next row is the row the
+        HELLO's feed begins at, when that is above it: a new ring begins
+        where its writer is. The ring's writer thread calls it."""
+        wr = self._wr
+        st = lib.ar_feed_begin(self._c, ffi.from_buffer(hello), length, wr)
+        if wr.lines or wr.dropped:
+            self._lines.take(wr)         # a jump in a ring with rows makes a line
+        _check(st, wr)
+
+    def feed_first_row(self):
+        """The row a reader with this ring asks for in its REQUEST: the
+        ring's next row (_feed.first_row)."""
+        return lib.ar_feed_first_row(self._c)
 
     def apply_feed(self, message, length):
         """Put the rows of a ROWS message (the first `length` bytes of

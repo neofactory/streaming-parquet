@@ -121,9 +121,16 @@ func TestReaderArchivesParquet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := tel.Connect("t/pw", ConnectOptions{
-		Ticket:     &Ticket{Name: "t/pw", Host: "127.0.0.1", FeedPort: tel.FeedPort()},
-		OwnArchive: subDir,
+	// a process serves one stream of a name: the reader that writes the
+	// stream in an output archive is a second process
+	second, err := newProcess(processConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	a, err := second.Connect("t/pw", ConnectOptions{
+		Ticket:        &Ticket{Name: "t/pw", Host: "127.0.0.1", FeedPort: tel.FeedPort()},
+		OutputArchive: subDir,
 		Parquet: &ParquetOptions{RowGroupRows: 200,
 			CheckpointSeconds: 0.05},
 	})
@@ -154,7 +161,9 @@ func TestReaderArchivesParquet(t *testing.T) {
 	if err := a.StopParquet(); err != nil {
 		t.Fatal(err)
 	}
-	// the reader's side produced an ordinary finalized parquet file
+	// the reader's side produced an ordinary finalized parquet file. Its
+	// checkpoints stay beside it for the keep time, as every writer's
+	// do (catalog.go).
 	pqDir := filepath.Join(subDir, "streams", "t", "pw")
 	entries, err := os.ReadDir(pqDir)
 	if err != nil {
@@ -165,9 +174,6 @@ func TestReaderArchivesParquet(t *testing.T) {
 		if strings.Contains(e.Name(), "SYM") &&
 			strings.HasSuffix(e.Name(), ".parquet") {
 			file = filepath.Join(pqDir, e.Name())
-		}
-		if strings.HasSuffix(e.Name(), ".ckpt") {
-			t.Fatalf("checkpoint not finalized: %s", e.Name())
 		}
 	}
 	if file == "" {

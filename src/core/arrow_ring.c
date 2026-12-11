@@ -2095,6 +2095,10 @@ struct ArFeedRequest {
   char **columns;
 };
 
+int64_t ar_feed_first_row(const ArRing *r) {
+  return r ? atomic_load(&r->pending) : -1;
+}
+
 int ar_feed_request(const char *name, int64_t first_row,
                     const char *const *columns, int32_t n_columns,
                     void **out, int64_t *out_len, Report *report) {
@@ -2344,7 +2348,16 @@ int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
       case K_VAR: f->row_bytes += 4; f->n_var++; break;
     }
   }
-  f->next = q->first_row >= 0 ? q->first_row : atomic_load(&r->committed);
+  int64_t committed = atomic_load(&r->committed);
+  if (q->first_row > committed) {
+    ar_feed_close(f);
+    return err(report, REPORT_REFUSED, "live feed: the reader asks for row "
+               "%lld, and the stream's next row is %lld. The writer started "
+               "again and its row numbers began again: the reader's rows are "
+               "an earlier run's", (long long)q->first_row,
+               (long long)committed);
+  }
+  f->next = q->first_row >= 0 ? q->first_row : committed;
   f->ring = r;
   ring_ref(r);
   *out = f;
@@ -2453,6 +2466,17 @@ int ar_feed_check(const ArRing *r, const void *hello, int64_t len,
                  get_u32(theirs + 8));
   }
   return REPORT_OK;
+}
+
+int ar_feed_begin(ArRing *r, const void *hello, int64_t len, Report *report) {
+  int st = ar_feed_check(r, hello, len, report);
+  if (st != REPORT_OK) return st;
+  ArFeedHeader h;
+  st = ar_feed_header(hello, &h, report);
+  if (st != REPORT_OK) return st;
+  if (h.row <= atomic_load(&r->pending)) return REPORT_OK;
+  int64_t pending = 0;
+  return append_begin(r, h.row, 0, &pending, report);   /* the jump alone */
 }
 
 /* The bytes of n rows in a ROWS body, without the elements of the

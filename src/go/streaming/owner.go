@@ -28,6 +28,15 @@ type ownership struct {
 	f    *os.File
 }
 
+// note writes a new lock record: a reader with an output archive takes
+// the lock before it knows the run of the stream.
+func (o *ownership) note(record []byte) {
+	if o != nil && o.f != nil {
+		o.f.Truncate(0)
+		o.f.WriteAt(record, 0)
+	}
+}
+
 func (o *ownership) release() {
 	if o != nil && o.f != nil {
 		o.f.Close() // closing the descriptor drops the lock
@@ -35,10 +44,10 @@ func (o *ownership) release() {
 	}
 }
 
-// copyLockDir is the local directory the lock of a reader's own files
-// is under. A directory archive holds its own lock. For a bucket it is
-// not the directory of lockDir: a writer of the same name on this
-// machine has its lock there.
+// copyLockDir is the local directory the lock of a reader's output
+// archive is under. A directory archive holds its own lock. For a
+// bucket it is not the directory of lockDir: the stream's first writer,
+// when it is on this machine, has its lock there.
 func copyLockDir(archive string) string {
 	root := strings.TrimPrefix(archive, "file://")
 	if !strings.Contains(root, "://") {

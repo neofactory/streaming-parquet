@@ -124,7 +124,7 @@ class TicketSource:
         if folder is None:
             raise ValueError(
                 f"{name!r}: the archive views read the archive, and this "
-                f"reader has none: connect(name, archive=...), or pass archive=")
+                f"reader has none: connect(name, input_archive=...), or pass archive=")
         self.folder = folder if folder.endswith("/") else folder + "/"
 
 
