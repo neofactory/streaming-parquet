@@ -106,6 +106,13 @@ type Stream struct {
 	ownMu sync.Mutex
 	owner *ownership
 
+	// relay: this is the stream a connected stream writes in its output
+	// archive (connect.go). Its rows come from that reader's feed, with
+	// the row numbers and the run its sender gave them. The reader holds
+	// its writer lock and closes it; it is not in the process's list of
+	// streams.
+	relay bool
+
 	closed bool
 }
 
@@ -114,8 +121,8 @@ type Stream struct {
 func (s *Stream) own() error {
 	s.ownMu.Lock()
 	defer s.ownMu.Unlock()
-	if s.owner != nil {
-		return nil
+	if s.owner != nil || s.relay {
+		return nil // a relay: its reader holds the lock (Connect took it)
 	}
 	// the lock file is on this machine's disk: in the stream's local dir,
 	// else in a directory archive, else in the default place
@@ -178,6 +185,15 @@ type StreamOptions struct {
 
 func (t *process) CreateStream(name string, schema *arrow.Schema,
 	o StreamOptions) (*Stream, error) {
+	return t.makeStream(name, schema, o, runStart(), false)
+}
+
+// makeStream makes a stream this process writes. run is the run of its
+// ticket and its files: a writer's start time. relay: the stream of a
+// connected stream's output archive (Stream.relay); its run is the
+// sender's.
+func (t *process) makeStream(name string, schema *arrow.Schema,
+	o StreamOptions, run string, relay bool) (*Stream, error) {
 	root, tickets, err := t.resolve(o.Archive)
 	if err != nil {
 		return nil, err
@@ -192,9 +208,13 @@ func (t *process) CreateStream(name string, schema *arrow.Schema,
 	}
 	t.mu.Lock()
 	_, dup := t.streams[name]
+	_, relayed := t.relays[name]
 	t.mu.Unlock()
-	if dup {
+	if dup && !relay {
 		return nil, &DupStreamError{name}
+	}
+	if dup || (relayed && !relay) {
+		return nil, fmt.Errorf("%s", oneNameOneStream(name))
 	}
 	// The ring's writer is the program's goroutine, which must do no
 	// output: the ring keeps the lines its core makes for the log, and
@@ -204,10 +224,10 @@ func (t *process) CreateStream(name string, schema *arrow.Schema,
 		return nil, err
 	}
 	s := &Stream{Name: name, proc: t, root: root, tickets: tickets, ring: r, ringRows: ringRows,
-		localDir: o.LocalDir,
+		localDir: o.LocalDir, relay: relay,
 		passKick: make(chan chan struct{}), passStop: make(chan struct{}),
 		passNow: make(chan struct{}, 1),
-		run:     runStart(), wake: make(chan struct{}, 1),
+		run:     run, wake: make(chan struct{}, 1),
 		archive: newArchiveRecord(pqc.SupersededKeep), ticketNow: make(chan struct{}, 1),
 		stopWork: make(chan struct{})}
 	s.location.Store("")
@@ -227,15 +247,22 @@ func (t *process) CreateStream(name string, schema *arrow.Schema,
 			return nil, err
 		}
 	}
-	t.mu.Lock()
-	if _, dup := t.streams[name]; dup {
+	if !relay {
+		t.mu.Lock()
+		_, dup := t.streams[name]
+		_, relayed := t.relays[name]
+		if dup || relayed {
+			t.mu.Unlock()
+			s.owner.release()
+			r.Close()
+			if relayed {
+				return nil, fmt.Errorf("%s", oneNameOneStream(name))
+			}
+			return nil, &DupStreamError{name}
+		}
+		t.streams[name] = s
 		t.mu.Unlock()
-		s.owner.release()
-		r.Close()
-		return nil, &DupStreamError{name}
 	}
-	t.streams[name] = s
-	t.mu.Unlock()
 	s.workDone.Add(1)
 	go s.work()
 	go s.archiveLoop()
@@ -286,6 +313,13 @@ func (s *Stream) committed() {
 		default:
 		}
 	}
+}
+
+// recording reports whether rows are being planned into files.
+func (s *Stream) recording() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pw != nil && s.pw.recording()
 }
 
 // plan hands the goroutine the rows of a write that is due, pinned.
@@ -461,8 +495,9 @@ func (s *Stream) LocalDirState() *LocalDirState {
 // ArchiveState answers the archive's standing; nil for a stream with no
 // archive. With a local dir it is the copy from the local dir to the
 // archive; with none it is the writes themselves. A connected stream:
-// the standing of its own archive (ConnectOptions.OwnArchive), where
-// the rows it receives are written straight; nil when it has none.
+// the standing of its output archive (ConnectOptions.OutputArchive),
+// where the rows it receives are written straight; nil when it has
+// none.
 func (s *Stream) ArchiveState() *ArchiveState {
 	if s.feed != nil {
 		return s.feed.archiveState()
@@ -489,7 +524,7 @@ func (s *Stream) ArchiveState() *ArchiveState {
 
 // InProgressParquetFile answers the name of the Parquet file open right
 // now, "" when none is: the next committed row then opens a new one. A
-// connected stream: the open file of its own archive.
+// connected stream: the open file of its output archive.
 func (s *Stream) InProgressParquetFile() string {
 	if s.feed != nil {
 		return s.feed.inProgressParquetFile()
@@ -596,11 +631,12 @@ func (s *Stream) closingPass() {
 // ---- published or internal ------------------------------------------------
 
 // Published reports whether this program writes the stream and other
-// processes can find and read it. False for a connected stream: its
-// writer publishes it.
+// processes can find and read it. A connected stream: false, its
+// writer publishes it; with an output archive, whether this program
+// publishes it there now (it does from the first connection on).
 func (s *Stream) Published() bool {
 	if s.feed != nil {
-		return false
+		return s.feed.published()
 	}
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
@@ -612,7 +648,7 @@ func (s *Stream) Published() bool {
 // lock: the error names the holder when another writer has it.
 func (s *Stream) Publish() error {
 	if s.feed != nil {
-		return s.notWriter("Publish")
+		return s.feed.publish("Publish", true)
 	}
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
@@ -642,11 +678,13 @@ func (s *Stream) Publish() error {
 
 // Unpublish makes the stream internal: its ticket is deleted and the
 // live feed stops serving it. A connected stream of another process
-// sees what it sees when a writer closes. An error on a connected
-// stream; nil on a stream this program writes.
+// sees what it sees when a writer closes. Nil on a stream this program
+// writes. A connected stream: an error with no output archive; with
+// one, the stream it writes there is made internal, and its files go
+// on.
 func (s *Stream) Unpublish() error {
 	if s.feed != nil {
-		return s.notWriter("Unpublish")
+		return s.feed.publish("Unpublish", false)
 	}
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
@@ -784,14 +822,21 @@ func (s *Stream) heartbeat(stop chan struct{}) {
 // any. A row group the ring
 // cannot hold is refused: the ring was sized at CreateStream.
 //
-// A connected stream starts a file of the rows it receives, in its own
-// archive: <OwnArchive>/streams/<name>/. Before the first connection
-// the call is noted, and the files begin with the first row received.
-// With no archive of its own the call is an error.
+// A connected stream starts a file of the rows it receives, in its
+// output archive: <OutputArchive>/streams/<name>/. Before the first
+// connection the call is noted, and the files begin with the first row
+// received. With no output archive the call is an error.
 func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	if s.feed != nil {
 		return s.feed.startParquet(label, o)
 	}
+	return s.startParquet(label, o, -1)
+}
+
+// startParquet is StartParquet with the mark at row number mark; a
+// negative mark is after the newest committed row. A relay starts its
+// file at the first row of a message, which is not in its ring yet.
+func (s *Stream) startParquet(label string, o *ParquetOptions, mark int64) error {
 	s.io.Lock()
 	defer s.io.Unlock()
 	s.mu.Lock()
@@ -801,7 +846,7 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 		case s.parquet == nil:
 			o = &ParquetOptions{} // the defaults
 		case s.pw != nil:
-			err := s.pw.start(label)
+			err := s.pw.startAt(label, mark)
 			s.wrote(err)
 			return err
 		default:
@@ -846,14 +891,14 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	}
 	s.pw, s.parquet = pw, &opts
 	s.location.Store(pw.location)
-	err = pw.start(label)
+	err = pw.startAt(label, mark)
 	s.wrote(err)
 	return err
 }
 
 // ParquetOptions answers the options the stream writes its files with:
 // given at CreateStream or to a StartParquet. Nil when it has none. A
-// connected stream: the options of the files of its own archive.
+// connected stream: the options of the files of its output archive.
 func (s *Stream) ParquetOptions() *ParquetOptions {
 	if s.feed != nil {
 		return s.feed.parquetOptions()
@@ -875,9 +920,9 @@ func (s *Stream) ParquetOptions() *ParquetOptions {
 // stream's states; the answer is nil. A stream that is not recording
 // does nothing.
 //
-// A connected stream cuts the files of its own archive, at the last row
-// received, and answers the error of that write. With no archive of
-// its own it has no files, and the call is an error.
+// A connected stream cuts the files of its output archive, at the last
+// row received, as a stream this program writes does. With no output
+// archive it has no files, and the call is an error.
 func (s *Stream) Cut() error { return s.cut(false, "") }
 
 // CutLabel is Cut, and the next file carries label in its name ("" for
@@ -908,7 +953,7 @@ func (s *Stream) cut(setLabel bool, label string) error {
 
 // StopParquet ends the open file, with every row committed up to now in
 // it. The stream keeps its options for the next StartParquet. A
-// connected stream ends the open file of its own archive.
+// connected stream ends the open file of its output archive.
 func (s *Stream) StopParquet() error {
 	if s.feed != nil {
 		return s.feed.stopParquet()
@@ -947,8 +992,8 @@ func (s *Stream) LocalDirRowNumber() int64 {
 // it moves at each archive pass, and after a cut it reaches the cut's
 // last row when the finished file is in the archive. With no local dir
 // it moves at each checkpoint. A fault shows in ArchiveState. A
-// connected stream: the newest row in its own archive
-// (ConnectOptions.OwnArchive); -1 when it has none.
+// connected stream: the newest row in its output archive
+// (ConnectOptions.OutputArchive); -1 when it has none.
 func (s *Stream) ArchiveRowNumber() int64 {
 	if s.feed != nil {
 		return s.feed.writtenRow()
@@ -1020,9 +1065,10 @@ func (s *Stream) isClosed() bool {
 // finished with every committed row in it, the ticket is cleared, and
 // the ring is freed.
 //
-// A connected stream: its feed stops and the open file of its own
-// archive ends. The writer's stream is not closed, also when this
-// stream read its memory in place.
+// A connected stream: its feed stops, and the stream it writes in its
+// output archive closes (the open file ends, the ticket goes). The
+// writer's stream is not closed, also when this stream read its memory
+// in place.
 func (s *Stream) Close() error {
 	if s.feed != nil {
 		return s.feed.close()
@@ -1067,9 +1113,11 @@ func (s *Stream) Close() error {
 	s.unpublish()
 	s.pubMu.Unlock()
 
-	s.proc.mu.Lock()
-	delete(s.proc.streams, s.Name)
-	s.proc.mu.Unlock()
+	if !s.relay {
+		s.proc.mu.Lock()
+		delete(s.proc.streams, s.Name)
+		s.proc.mu.Unlock()
+	}
 	s.ring.Close()
 	s.ownMu.Lock()
 	s.owner.release() // the next writer may start now

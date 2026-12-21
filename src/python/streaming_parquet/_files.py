@@ -1,15 +1,16 @@
 """Files: the rows in memory become parquet files.
 
-One piece, used by a Stream (the files of the stream it writes) and by
-a reader that writes files (a copy of the rows it receives). It holds
+One piece, used by a Stream for the files of the stream it writes: a
+stream that create_stream() made, and the stream that a connected
+stream writes in its output archive (_connect._Output). It holds
 the write plan, pins the rows a write needs, and gives each write to
 the worker pool's parquet lane; nothing slow runs on the caller's
 thread. The rules of the plan (which rows, when, a row group or a tail
 checkpoint) are the stream core's (src/core/sp.h, THE WRITE PLAN).
 
-What differs between the two users comes in as functions: the lock a
-writer of files holds, what follows a write (a stream writes its
-ticket), what a new ParquetWriter or new options mean to the user.
+What is the stream's own comes in as functions: the lock a writer of
+files holds, what follows a write (a stream writes its ticket), what a
+new ParquetWriter or new options mean to it.
 """
 
 import threading

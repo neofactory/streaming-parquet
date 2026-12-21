@@ -96,9 +96,20 @@ func ReadFeedHeader(header []byte) (FeedHeader, error) {
 
 // ---- the reader's side ----
 
+// FeedFirstRow is the row a reader asks for in its REQUEST: with the
+// ring it has from an earlier connection to this run of the writer,
+// that ring's next row; with no ring yet (nil), -1, the writer's next
+// row. The rule is the core's (arrow_ring.h, THE LIVE FEED).
+func FeedFirstRow(r *Ring) int64 {
+	if r == nil {
+		return int64(C.ar_feed_first_row(nil))
+	}
+	return int64(C.ar_feed_first_row(r.c))
+}
+
 // NewFeedRequest is the REQUEST message: the stream's name, the first
-// row wanted (-1: begin at the writer's next row) and the columns
-// wanted, in the order wanted (none: all).
+// row wanted (FeedFirstRow) and the columns wanted, in the order wanted
+// (none: all).
 func NewFeedRequest(name string, firstRow int64, columns []string) ([]byte, error) {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
@@ -151,6 +162,18 @@ func ReadFeedError(msg []byte) (string, error) {
 func (r *Ring) CheckFeed(hello []byte) error {
 	rep := getReport()
 	return readErr(rep, C.ar_feed_check(r.c, bytesPtr(hello), C.int64_t(len(hello)), rep))
+}
+
+// BeginFeed is CheckFeed, and then the ring's next row is the row the
+// HELLO's feed begins at, when that is above it: a new ring begins
+// where its writer is. The ring's writer goroutine calls it.
+func (r *Ring) BeginFeed(hello []byte) error {
+	st := C.ar_feed_begin(r.c, bytesPtr(hello), C.int64_t(len(hello)), r.wr)
+	r.said() // a jump in the row numbers of a ring with rows makes a line
+	if st != C.REPORT_OK {
+		return r.werr()
+	}
+	return nil
 }
 
 // ApplyFeed puts the rows of a ROWS message into the ring, at the row

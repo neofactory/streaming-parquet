@@ -192,7 +192,7 @@ func main() {
 		fmt.Println("served", rows)
 	case "connect-rich":
 		minRows, _ := strconv.Atoi(os.Args[4])
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive, Memory: &streaming.MemoryOptions{Rows: 20000}})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{InputArchive: archive, Memory: &streaming.MemoryOptions{Rows: 20000}})
 		if err != nil {
 			die(err)
 		}
@@ -272,7 +272,7 @@ func main() {
 		fmt.Println("served", rows)
 	case "connect-nx":
 		minRows, _ := strconv.Atoi(os.Args[4])
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{InputArchive: archive})
 		if err != nil {
 			die(err)
 		}
@@ -339,8 +339,8 @@ func main() {
 			parquet = &streaming.ParquetOptions{
 				RowGroupRows: 500, CheckpointSeconds: 0.1}
 		}
-		a, err := streaming.Connect(name, streaming.ConnectOptions{Archive: archive, Parquet: parquet,
-			OwnArchive: pqdir})
+		a, err := streaming.Connect(name, streaming.ConnectOptions{InputArchive: archive, Parquet: parquet,
+			OutputArchive: pqdir})
 		if err != nil {
 			die(err)
 		}

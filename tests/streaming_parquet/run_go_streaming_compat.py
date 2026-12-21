@@ -89,7 +89,7 @@ def _():
         while 'x/gopub' not in sp.list_streams(ROOT):
             assert time.monotonic() < deadline, "no ticket from the Go writer"
             time.sleep(0.05)
-        a = sp.connect('x/gopub', archive=ROOT)
+        a = sp.connect('x/gopub', input_archive=ROOT)
         deadline = time.time() + 20
         while time.time() < deadline:
             if a.connection_state().state == 'streaming' and a._newest_seq >= 0:
@@ -181,7 +181,7 @@ def _():
         [BIN, 'serve-rich', ROOT, 'x/rich-go', '1500', '5'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        a = sp.connect('x/rich-go', archive=ROOT)
+        a = sp.connect('x/rich-go', input_archive=ROOT)
         deadline = time.time() + 25
         while time.time() < deadline:
             if a.connection_state().state == 'streaming' and a._newest_seq >= 1499:
@@ -341,7 +341,7 @@ def _():
         f = t["files"][0]
         assert f["first_row"] == 0 and f["rows"] == t["archived_row"] + 1, t
         assert f["final_rows"] % 500 == 0 and os.path.exists(f["checkpoint"]), t
-        a = sp.connect('x/gopq', archive=ROOT)
+        a = sp.connect('x/gopq', input_archive=ROOT)
         while a.connection_state().state != 'streaming' and time.time() < deadline:
             time.sleep(0.05)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -390,7 +390,7 @@ def _():
     assert [os.path.basename(p[0]) for p in listed] == files, (listed, files)
     assert runs[0][1] == 0 and len({r[0] for r in runs}) == 1 and runs[0][0], runs
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    a = sp.connect('x/gocat', archive=ROOT)       # no writer: the archive alone
+    a = sp.connect('x/gocat', input_archive=ROOT)       # no writer: the archive alone
     rel = a.duckdb_archive(con)
     try:
         got = con.sql(f"SELECT count(*), count(DISTINCT n), min(n), max(n) "
@@ -420,6 +420,152 @@ def _():
     got = con.sql("SELECT count(*), count(DISTINCT n), max(n) FROM lk.data").fetchall()[0]
     con.close()
     assert got == (3002, 3002, 3001), got
+
+
+# A third process in Python: a reader of a stream in an archive. It says
+# STREAMING, waits for the row number it was given, checks that its
+# rows have no gap, and says its first and last n.
+_THIRD = r"""
+import sys, time
+import streaming_parquet as sp
+archive, name, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
+a = sp.connect(name, input_archive=archive)
+deadline = time.monotonic() + 30
+while a.connection_state().state != 'streaming':
+    assert time.monotonic() < deadline, a.connection_state()
+    time.sleep(0.02)
+print('STREAMING', flush=True)
+deadline = time.monotonic() + 30
+while a.get_newest_row_number() < want:
+    assert time.monotonic() < deadline, a.get_newest_row_number()
+    time.sleep(0.02)
+t = a.arrow_table()
+n = t.column('n').to_pylist()
+assert n == list(range(n[0], n[0] + len(n))), 'gap'
+assert t.column('s').to_pylist()[-1] == f'row-{n[-1]}'
+print(n[0], n[-1], flush=True)
+a.close()
+"""
+
+
+def _wait(cond, what, seconds=20.0):
+    deadline = time.monotonic() + seconds
+    while not cond():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def _files_of(archive, name):
+    """(n of every row in the stream's finished files in an archive, in
+    file order; the run each file names)"""
+    folder = os.path.join(archive, 'streams', *name.split('/'))
+    names = sorted(f for f in os.listdir(folder) if f.endswith('.parquet'))
+    n, runs = [], []
+    for f in names:
+        path = os.path.join(folder, f)
+        n += pq.read_table(path).column('n').to_pylist()
+        runs.append(pq.read_schema(path).metadata[b'sp_run'].decode())
+    return n, runs
+
+
+@test("Python writer -> Go Connect with an output archive -> Python "
+      "connect to the output archive: the Go process's ticket and live "
+      "feed, the writer's run, no gap")
+def _():
+    from streaming_parquet import _tickets
+    name = 'x/chain-py'
+    with tempfile.TemporaryDirectory() as out:
+        s = sp.create_stream(name, SCHEMA, archive=ROOT,
+                             memory=sp.MemoryOptions(rows=8000))
+        middle = subprocess.Popen(
+            [BIN, 'connect', ROOT, name, '2500', out, 'CHAIN'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        third = None
+        try:
+            _wait(lambda: _tickets.get_ticket(out, name) is not None
+                  or middle.poll() is not None,
+                  "the Go process's ticket in the output archive")
+            assert middle.poll() is None, middle.stderr.read()
+            t = _tickets.get_ticket(out, name)
+            assert t["run"] == s._run and t["feed_port"] != sp._feed_port, t
+            env = dict(os.environ, PYTHONPATH=os.path.join(REPO, 'src', 'python'))
+            third = subprocess.Popen(
+                [sys.executable, '-c', _THIRD, out, name, '1999'], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            said = third.stdout.readline().strip()
+            assert said == 'STREAMING', (said, third.stderr.read())
+            i = 0
+            for stop in (2000, 3000):
+                while i < stop:
+                    for _ in range(100):
+                        s.append({'n': i, 'x': i * 0.5, 's': f'row-{i}'})
+                        i += 1
+                    time.sleep(0.02)
+                if stop == 2000:
+                    # the Go process still runs (it waits for 2500 rows):
+                    # the third process has every row so far
+                    said = third.stdout.readline().split()
+                    assert said and (int(said[0]), int(said[1])) == (0, 1999), \
+                        (said, third.stderr.read())
+            o, err = middle.communicate(timeout=40)
+            assert middle.returncode == 0, err
+            files = [p[len('file='):] for p in o.split() if p.startswith('file=')]
+            assert files and 'CHAIN' in files[0], o
+        finally:
+            for child in (middle, third):
+                if child is not None and child.poll() is None:
+                    child.kill()
+            run = s._run
+            s.close()
+        n, runs = _files_of(out, name)
+        assert len(n) >= 2500 and n == list(range(0, len(n))), (len(n), n[:3])
+        assert set(runs) == {run}, (runs, run)
+
+
+@test("Go writer -> Python connect with an output archive -> Go Connect "
+      "to the output archive: this process's ticket and live feed, the "
+      "writer's run, no gap, the files and their catalog")
+def _():
+    from streaming_parquet import _tickets
+    name = 'x/chain-go'
+    with tempfile.TemporaryDirectory() as out:
+        writer = subprocess.Popen(
+            [BIN, 'serve', ROOT, name, '10000', '4'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        third = a = None
+        try:
+            _wait(lambda: name in sp.list_streams(ROOT),
+                  "the Go writer's ticket")
+            run = _tickets.get_ticket(ROOT, name)["run"]
+            a = sp.connect(name, input_archive=ROOT, output_archive=out,
+                           memory=sp.MemoryOptions(rows=20000),
+                           parquet=sp.ParquetOptions(row_group_rows=500,
+                                                     checkpoint_seconds=0.1))
+            _wait(lambda: _tickets.get_ticket(out, name) is not None,
+                  "this process's ticket in the output archive")
+            t = _tickets.get_ticket(out, name)
+            assert t["run"] == run and t["feed_port"] == sp._feed_port, t
+            third = subprocess.Popen(
+                [BIN, 'connect', out, name, '10000'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            o, err = third.communicate(timeout=60)
+            assert third.returncode == 0, err
+            first, last = (int(v) for v in o.split()[:2])
+            assert last == 9999, (first, last)   # the Go process checked: no gap
+            _wait(lambda: a.get_archive_row_number() == 9999,
+                  "row 9999 in the output archive")
+        finally:
+            if a is not None:
+                a.close()
+            for child in (writer, third):
+                if child is not None and child.poll() is None:
+                    child.kill()
+        n, runs = _files_of(out, name)
+        assert n and n[-1] == 9999 and n == list(range(n[0], 10000)), \
+            (len(n), n[:3])
+        assert set(runs) == {run}, (runs, run)
+        assert os.path.exists(os.path.join(out, 'streams', 'x', 'chain-go',
+                                           'catalog.sqlite'))
 
 
 @test("the Go packages' copies of the C cores are the cores")

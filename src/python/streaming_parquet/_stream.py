@@ -267,26 +267,27 @@ class Stream:
             return self._shared._run
         return self._feeder._run
 
-    def _own_files(self):
-        """The parquet files of a connected stream's own (_connect._Copy);
-        None when it writes none."""
-        return self._feeder.copy if self._feeder is not None else None
+    def _output(self):
+        """The output archive of a connected stream (_connect._Output),
+        where this program writes the stream; None when it has none."""
+        return self._feeder.output if self._feeder is not None else None
 
-    def _needs_own_files(self, call):
-        """The same, for a call that needs them: the error says why
-        this stream has none."""
-        copy = self._own_files()
-        if copy is None:
+    def _needs_output(self, call):
+        """The same, for a call that needs it: the error says why this
+        stream has none."""
+        output = self._output()
+        if output is None:
             if self._feeder is None:
                 raise ValueError(
                     f"{call}: this connected stream reads a stream of this "
                     f"process in place, and that stream writes the parquet "
-                    f"files; a connected stream writes files of its own "
-                    f"when it is connected with own_archive=")
+                    f"files; a connected stream writes files when it is "
+                    f"connected with output_archive=, from another process")
             raise ValueError(
-                f"{call}: this connected stream has no archive for files: "
-                f"connect({self.name!r}, ..., own_archive=...) names it")
-        return copy
+                f"{call}: this connected stream has no output archive for "
+                f"files: connect({self.name!r}, ..., output_archive=...) "
+                f"names it")
+        return output
 
     def _refuse_write(self, call):
         raise ValueError(
@@ -377,10 +378,10 @@ class Stream:
         """The ParquetOptions this stream writes its files with: given at
         creation or to a start_parquet. None when it was given none and
         no file was ever started. A connected stream: the options of
-        the files of its own archive."""
+        the files of its output archive."""
         if self._connected:
-            copy = self._own_files()
-            return copy.options if copy is not None else None
+            output = self._output()
+            return output.options if output is not None else None
         return self._files.options
 
     @property
@@ -526,16 +527,23 @@ class Stream:
     @property
     def published(self):
         """True when this program writes the stream and other processes
-        can find and read it. False for a connected stream: its writer
-        publishes it."""
-        return (not self._connected) and self._published
+        can find and read it. A connected stream: False, its writer
+        publishes it; with an output archive, whether this program
+        publishes it there now (it does from the first connection on)."""
+        if self._connected:
+            output = self._output()
+            return output is not None and output.published
+        return self._published
 
     def publish(self):
         """Let other processes find the stream (its ticket in the archive)
         and read it (the live feed). Takes the stream's writer lock;
         raises, naming the holder, when another writer has it."""
         if self._connected:
-            self._refuse_write("publish")
+            if self._output() is None:
+                self._refuse_write("publish")
+            self._output().publish(True)
+            return
         if self._closed:
             raise ValueError(f"stream {self.name!r} is closed")
         self._own()
@@ -551,9 +559,15 @@ class Stream:
     def unpublish(self):
         """Make the stream internal: its ticket is deleted and the live
         feed stops serving it. A connected reader sees what it sees
-        when a writer closes. Code in this process still reads it."""
+        when a writer closes. Code in this process still reads it. A
+        connected stream: an error with no output archive; with one,
+        the stream it writes there is made internal, and its files go
+        on."""
         if self._connected:
-            self._refuse_write("unpublish")
+            if self._output() is None:
+                self._refuse_write("unpublish")
+            self._output().publish(False)
+            return
         with self._ticket_lock:
             if not self._published:
                 return
@@ -681,17 +695,12 @@ class Stream:
         wait. With no local dir it is the writes themselves: a failure
         means rows are nowhere but the ring.
 
-        A connected stream: the standing of its own archive
-        (connect(own_archive=)), where the rows it receives are written
-        straight; None when it has none."""
+        A connected stream: the standing of its output archive
+        (connect(output_archive=)), where the rows it receives are
+        written straight; None when it has none."""
         if self._connected:
-            copy = self._own_files()
-            if copy is None:
-                return None
-            w = copy.write_state()
-            return ArchiveState(failing=w.failing, error=w.error,
-                                location=w.location, not_archived=[],
-                                catalog_error=w.catalog_error)
+            output = self._output()
+            return output.archive_state() if output is not None else None
         if self._archive is None:
             return None
         w = self._files.write_state()
@@ -729,11 +738,11 @@ class Stream:
         it moves at each archive pass, and after a cut it reaches the
         cut's last row when the finished file is in the archive. With
         no local dir it moves at each checkpoint. A fault shows in
-        archive_state(). A connected stream: the newest row in its own
-        archive (connect(own_archive=)); -1 when it has none."""
+        archive_state(). A connected stream: the newest row in its
+        output archive (connect(output_archive=)); -1 when it has none."""
         if self._connected:
-            copy = self._own_files()
-            return copy.written_row_number() if copy is not None else -1
+            output = self._output()
+            return output.written_row_number() if output is not None else -1
         if self._archive is None:
             return -1
         if self._local_dir is None:
@@ -746,10 +755,10 @@ class Stream:
         none is: the next committed row then opens a new one (a host
         stamps header state onto the rows it writes while that is so,
         so the state lands in the new file's first records). A
-        connected stream: the open file of its own archive."""
+        connected stream: the open file of its output archive."""
         if self._connected:
-            copy = self._own_files()
-            return copy.write_state().file if copy is not None else None
+            output = self._output()
+            return output.open_file() if output is not None else None
         return self._files.write_state().file
 
     def get_newest_row_number(self):
@@ -824,14 +833,14 @@ class Stream:
     def _rows_only_in_memory(self):
         """Committed rows in no file yet: everything past the last
         checkpoint. On a stream that writes no files, everything. None
-        for a fed stream that writes no files of its own: no file of
-        this program's has any row of it."""
+        for a fed stream with no output archive: no file of this
+        program's has any row of it."""
         if not self._connected:
             return self._files.rows_only_in_memory()
         if self._shared is not None:
             return self._shared._rows_only_in_memory()
-        copy = self._own_files()
-        return copy.rows_only_in_memory() if copy is not None else None
+        output = self._output()
+        return output.rows_only_in_memory() if output is not None else None
 
     def _lost_rows(self):
         """Rows that left memory before they were written to a file."""
@@ -839,8 +848,8 @@ class Stream:
             return self._files.lost_rows
         if self._shared is not None:
             return self._shared._lost_rows()
-        copy = self._own_files()
-        return copy.lost_rows() if copy is not None else 0
+        output = self._output()
+        return output.lost_rows() if output is not None else 0
 
     def memory_state(self):
         """What the stream holds in memory right now (MemoryState)."""
@@ -865,11 +874,11 @@ class Stream:
         start: cut(label=program); its end: cut(label=None)). Triggers
         the pool like commit does; returns at once.
 
-        A connected stream cuts the files of its own archive
-        (connect(own_archive=)), at the last row received; with no
-        archive of its own it has no files, and the call is an error."""
+        A connected stream cuts the files of its output archive
+        (connect(output_archive=)), at the last row received; with no
+        output archive it has no files, and the call is an error."""
         if self._connected:
-            self._needs_own_files("cut").cut(label)
+            self._needs_output("cut").cut(label)
             return
         self._files.cut(label)
 
@@ -892,12 +901,12 @@ class Stream:
         ends the old file and builds what the new one needs.
 
         A connected stream starts a file of the rows it receives, in
-        its own archive: <own_archive>/streams/<name>/. Before the
-        first connection the call is noted, and the files begin with
-        the first row received. With no archive of its own the call is
-        an error."""
+        its output archive: <output_archive>/streams/<name>/. Before
+        the first connection the call is noted, and the files begin
+        with the first row received. With no output archive the call
+        is an error."""
         if self._connected:
-            self._needs_own_files("start_parquet").start(label, options)
+            self._needs_output("start_parquet").start(label, options)
             return
         self._files.start(label, options)
 
@@ -905,9 +914,9 @@ class Stream:
         """End the open file, with every row committed up to now in it.
         Rows still flow to readers and to memory. The stream keeps its
         options for the next start_parquet. A connected stream ends
-        the open file of its own archive."""
+        the open file of its output archive."""
         if self._connected:
-            self._needs_own_files("stop_parquet").stop()
+            self._needs_output("stop_parquet").stop()
             return
         self._files.stop()
 
@@ -1013,7 +1022,7 @@ class Stream:
                 raise ValueError(
                     f"{self.name!r}: the archive views read the archive, and "
                     f"this stream has none: give create_stream() or "
-                    f"connect() an archive=, or pass archive= here")
+                    f"connect() an input_archive=, or pass archive= here")
             return self._source
         feeder = self._feeder
 
@@ -1074,9 +1083,10 @@ class Stream:
         """Final publish + cut, drain tasks, close parquet, stop the
         heartbeat, unregister, clear the retained ticket.
 
-        A connected stream: its feed stops and the open file of its own
-        archive ends. The writer's stream is not closed, also when this
-        stream read its ring in place."""
+        A connected stream: its feed stops, and the stream it writes
+        in its output archive closes (the open file ends, the ticket
+        goes). The writer's stream is not closed, also when this stream
+        read its ring in place."""
         if self._closed:
             return
         self._closed = True

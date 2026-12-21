@@ -35,7 +35,7 @@ calls one of the read calls, and it all just works.
     s.close()
 
     # ---- reading: the same calls on every Stream ----------------------
-    s = sp.connect(name, archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
+    s = sp.connect(name, input_archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
     s.newest_row()                       # one row: row.tv, row.x ...
     for row in s.cursor(): ...           # the rows this reader has not seen
     s.cursor().arrow_table()             #   the same rows as one table
@@ -48,11 +48,13 @@ calls one of the read calls, and it all just works.
                                          #   None on a stream this program writes
     s.commit()                           # an error: this program does not write it
 
-    # ---- a connected stream that writes files of its own --------------
-    s = sp.connect(name, archive=ARCHIVE, own_archive="/data/copies",
+    # ---- a connected stream with an output archive: this program is
+    # ---- the stream's writer there (ticket, live feed, files, catalog)
+    s = sp.connect(name, input_archive=ARCHIVE, output_archive="s3://my-bucket",
             parquet=sp.ParquetOptions(...))      # None = no files until start_parquet
     s.start_parquet(label, options), s.stop_parquet(), s.cut(label)
     s.archive_state(), s.get_archive_row_number()
+    s.published, s.unpublish(), s.publish()
 
     # ---- module ---------------------------------------------------------
     sp.list_streams(archive=ARCHIVE)
@@ -82,7 +84,7 @@ from ._parquet_writer import ParquetWriter
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F401
                        ArchiveState, MemoryState, ConnectionState, View)
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
-from ._connect import Cursor, _Feeder, _Copy  # noqa: F401
+from ._connect import Cursor, _Feeder, _Output  # noqa: F401
 from ._files import _ring_sizes
 from ._feed_server import start_feed_server
 
@@ -97,6 +99,9 @@ _feed_port = None
 _streams = {}        # name -> Stream: the streams this process writes
 _connections = {}    # id -> Stream: the connected streams
 _feeders = {}        # id -> _Feeder: one for each fed stream
+# name -> _Output: the connected streams with an output archive. Each
+# writes its stream there, and the live feed serves one stream of a name.
+_relays = {}
 
 
 def list_streams(archive=None):
@@ -170,14 +175,28 @@ def create_stream(name, schema, archive=None, local_dir=None,
                         f"got {type(parquet).__name__}")
     if archive is None:
         archive = _tickets.resolve_archive(for_write=True)
+    return _make_stream(name, schema, archive, local_dir, memory, parquet,
+                        publish, run_start())
+
+
+def _make_stream(name, schema, archive, local_dir, memory, parquet, publish,
+                 run, relay=False):
+    """A stream this process writes. `run`: the run of its ticket and its
+    files, a writer's start time. `relay`: the stream that a connected
+    stream writes in its output archive (_connect._Output). Its rows
+    come from that reader's feed, with the row numbers and the run their
+    first writer gave them. The reader holds its writer lock; it is not
+    in _streams."""
+    from ._feed_server import one_name_one_stream
     if archive is not None:
         _tickets.parse_archive(archive)      # a whole bucket or directory, or refused now
 
-    run = run_start()                    # the ticket's run, every file's sp_run
     _stall.start()                       # reports process stalls in the log
     with _lock:
-        if name in _streams:
+        if name in _streams and not relay:
             raise ValueError(f"Stream '{name}' already exists")
+        if name in _streams or (name in _relays and not relay):
+            raise ValueError(one_name_one_stream(name))
         server, port = _ensure_feed_server()
     # Own the stream before the writer exists: the writer's recovery at start
     # finishes every leftover checkpoint, which is safe only for the owner.
@@ -194,7 +213,9 @@ def create_stream(name, schema, archive=None, local_dir=None,
     def claim():
         return _owner.claim(name, lock_dir, archive, _get_local_ip(), port, run)
 
-    owner = claim() if publish or parquet is not None else None
+    if relay:
+        claim = None                     # the reader holds the lock
+    owner = claim() if claim and (publish or parquet is not None) else None
 
     def make_writer(options):
         """The stream's ParquetWriter, started: built here at creation,
@@ -218,8 +239,10 @@ def create_stream(name, schema, archive=None, local_dir=None,
     try:
         writer = make_writer(parquet) if parquet is not None else None
         with _lock:
-            if name in _streams:
+            if name in _streams and not relay:
                 raise ValueError(f"Stream '{name}' already exists")
+            if name in _streams or (name in _relays and not relay):
+                raise ValueError(one_name_one_stream(name))
             stream = Stream(name, schema, server, port, run, memory=memory,
                             parquet=parquet, archive=archive,
                             local_dir=local_dir, writer=writer,
@@ -227,7 +250,8 @@ def create_stream(name, schema, archive=None, local_dir=None,
                             nowhere=nowhere, publish=publish, claim=claim)
             if publish:
                 server.register_stream(name, schema, stream)  # readers connect to it
-            _streams[name] = stream
+            if not relay:
+                _streams[name] = stream
     except BaseException:
         if owner is not None:
             owner.release()
@@ -316,15 +340,15 @@ def create_playback_stream(name, parquet_path, *,
     return stream
 
 
-def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
-            parquet=None, own_archive=None):
+def connect(name=None, input_archive=None, memory=None, columns=None,
+            ticket=None, parquet=None, output_archive=None):
     """Connect to a stream for reading (non-blocking). Returns a Stream:
     the same class create_stream() returns, with the same read calls.
     Its write calls are an error: this program does not write it.
 
     Where its rows come from:
-      - If `name` is a stream this process writes (and `archive` names no
-        other archive), the connected stream reads that stream's own
+      - If `name` is a stream this process writes (and `input_archive`
+        names no other archive), the connected stream reads that stream's own
         ring in place. Zero copies, no connection, no threads.
         `memory` is accepted and has no effect: it is the writer's
         ring, as the writer sized it (so the same call works whether
@@ -334,23 +358,27 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
         fills a ring of its own: `memory.rows`
         sizes it (default two DuckDB row groups, 245,760 rows), `columns`
         may request a top-level field subset. The feeder polls the
-        ticket at <archive>/tickets/<name> (archive: the argument, else
+        ticket at <input_archive>/tickets/<name> (the argument, else
         $STREAMING_PARQUET_ARCHIVE, else the public demo bucket) -- or
         takes `ticket` directly, no discovery involved.
 
     `name` may be a fully-qualified stream URI
-    ("s3://bucket/streams/air/dfw"): the archive rides in the name.
+    ("s3://bucket/streams/air/dfw"): the input archive rides in the name.
 
-    A connected stream that writes files: `own_archive` names an archive of
-    its own, and the rows it receives are written to
-    <own_archive>/streams/<name>/ as a stream's are, with the row
-    numbers and the run the writer gave them. `parquet` (a
-    ParquetOptions) writes them from the first row received; without it
-    no file is written until `s.start_parquet(label, options)`. The
-    files are plain parquet files: no ticket and no catalog names them,
-    and they are written straight into the archive (no local_dir). It cannot
-    be the archive the stream is in: that folder is the writer's. Such a
-    stream has memory of its own, also for a stream of this process.
+    `output_archive` makes this program the stream's writer in a second
+    archive. From the first connection on the stream is published there
+    as a stream that create_stream() made is: a ticket that names this
+    process, this process's live feed, and, with parquet on, the files
+    at <output_archive>/streams/<name>/ and their catalog. The rows have
+    the row numbers and the run their first writer gave them. `parquet`
+    (a ParquetOptions) writes the files from the first row received;
+    without it no file is written until `s.start_parquet(label,
+    options)`. The files are written straight into the archive (no
+    local_dir). One writer for a stream in each archive: the input
+    archive is refused here, and so is an archive where the stream has a
+    live writer. A process serves one stream of a name on its live feed:
+    a stream of this process is connected with an output archive from
+    another process.
 
     Check `s.connection_state().state`: "streaming" means rows flow;
     "archive-unreachable", "no-ticket", "waiting", "connecting",
@@ -362,6 +390,7 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
         raise TypeError(f"connect: memory must be a MemoryOptions, got "
                         f"{type(memory).__name__}")
 
+    archive = input_archive
     if name is not None and "://" in name and "/streams/" in name:
         archive, name = _tickets.parse_stream_uri(name)
     if archive is not None:
@@ -370,24 +399,25 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
         raise TypeError(f"connect: parquet must be a ParquetOptions, got "
                         f"{type(parquet).__name__}")
     shown = name if name is not None else ticket.get("name")
-    if parquet is not None and own_archive is None:
+    if parquet is not None and output_archive is None:
         raise ValueError(
             f"connect({shown!r}): a reader with parquet= needs "
-            f"own_archive=: the archive its files go to")
-    if own_archive is not None:
-        _tickets.parse_archive(own_archive)
+            f"output_archive=: the archive its files go to")
+    if output_archive is not None:
+        _tickets.parse_archive(output_archive)
         reads = archive if archive is not None else (
             None if ticket is not None else _tickets.resolve_archive())
-        if reads is not None and _same_archive(own_archive, reads):
+        if reads is not None and _same_archive(output_archive, reads):
             raise ValueError(
-                f"connect({shown!r}): own_archive {own_archive!r} is "
-                f"the archive the stream is in, and streams/{shown}/ there "
-                f"holds its writer's files. Give this reader an archive of "
-                f"its own for its files")
+                f"connect({shown!r}, output_archive={output_archive!r}): "
+                f"the output archive is the stream's input archive. One "
+                f"writer for a stream in each archive: this reader would "
+                f"write the ticket and the files of {shown} over its "
+                f"writer's. Give it another archive")
 
     # Local fast path: the stream is published here, and the caller
     # names no other archive.
-    if ticket is None and name is not None and own_archive is None:
+    if ticket is None and name is not None and output_archive is None:
         with _lock:
             local = _streams.get(name)
         if local is not None and (archive is None or archive == local._archive):
@@ -418,7 +448,7 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
             s = _streams.get(name)
             in_folder = any(n.startswith(folder) for n in _streams)
         if s is not None and (s._closed or columns is not None
-                              or own_archive is not None
+                              or output_archive is not None
                               or not (archive is None or archive == s._archive)):
             s = None
         return s, in_folder
@@ -428,14 +458,33 @@ def connect(name=None, archive=None, memory=None, columns=None, ticket=None,
     # files it writes
     capacity = _ring_sizes(resolved_name, memory.rows,
                            parquet.row_group_rows if parquet else None)[0]
-    copy = (None if own_archive is None else
-            _Copy(resolved_name, own_archive, parquet, capacity))
-    feeder = _Feeder(resolved_name, ticket=ticket, archive=feeder_archive,
-                     capacity=capacity, copy=copy,
-                     columns=columns, segment_bytes=memory.segment_bytes,
-                     local=local if ticket is None else None,
-                     who=(f"connect({name!r})" if ticket is None
-                          else f"connect(ticket={resolved_name!r})"))
+    output = None
+    if output_archive is not None:
+        # this reader is the stream's writer there: the name is its own
+        # in this process, and it holds the stream's writer lock
+        from ._feed_server import one_name_one_stream
+        output = _Output(resolved_name, output_archive, parquet, capacity,
+                         memory.segment_bytes)
+        with _lock:
+            if resolved_name in _streams or resolved_name in _relays:
+                raise ValueError(one_name_one_stream(resolved_name))
+            _relays[resolved_name] = output
+        try:
+            output.take(_ensure_feed_server()[1])
+        except BaseException:
+            _forget_relay(output)
+            raise
+    try:
+        feeder = _Feeder(resolved_name, ticket=ticket, archive=feeder_archive,
+                         capacity=capacity, output=output,
+                         columns=columns, segment_bytes=memory.segment_bytes,
+                         local=local if ticket is None else None,
+                         who=(f"connect({name!r})" if ticket is None
+                              else f"connect(ticket={resolved_name!r})"))
+    except BaseException:
+        if output is not None:
+            output.close()
+        raise
     a = Stream._connect(resolved_name, feeder=feeder,
                         on_close=_forget_connection)
     if feeder_archive is not None:
@@ -463,6 +512,14 @@ def _same_archive(a, b):
         return place(a) == place(b)
     except Exception:
         return False
+
+
+def _forget_relay(output):
+    """Give back the name of a connected stream with an output archive
+    (its _Output's close calls this)."""
+    with _lock:
+        if _relays.get(output.name) is output:
+            _relays.pop(output.name)
 
 
 def _forget_stream(stream):
@@ -588,6 +645,7 @@ def close():
         _streams.clear()
         _connections.clear()
         _feeders.clear()
+        _relays.clear()
 
         server = _feed_server
 

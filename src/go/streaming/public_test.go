@@ -112,7 +112,7 @@ func TestThePublicCalls(t *testing.T) {
 	}
 
 	// a reader in the same process reads the stream in place
-	a, err := streaming.Connect("pub/calls", streaming.ConnectOptions{Archive: archive})
+	a, err := streaming.Connect("pub/calls", streaming.ConnectOptions{InputArchive: archive})
 	if err != nil {
 		t.Fatal(err)
 	}

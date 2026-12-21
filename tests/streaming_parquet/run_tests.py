@@ -1056,7 +1056,7 @@ def _():
     except ValueError as e:
         assert "whole bucket" in str(e), e
     try:
-        sp.connect("v2test/prefix", archive="s3://bucket/some/prefix")
+        sp.connect("v2test/prefix", input_archive="s3://bucket/some/prefix")
         assert False, "a prefix must be refused"
     except ValueError as e:
         assert "whole bucket" in str(e), e
@@ -1080,7 +1080,7 @@ def _():
         with open(tpath, "w") as f:
             _json.dump({"name": "v2test/dead", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 3600, "run": "x"}, f)
-        a = sp.connect("v2test/dead", archive=root, memory=MemoryOptions(rows=500))
+        a = sp.connect("v2test/dead", input_archive=root, memory=MemoryOptions(rows=500))
         wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
         assert a.connection_state().reason and "stale" in a.connection_state().reason, a.connection_state().reason
         con = view_con()
@@ -1103,7 +1103,7 @@ def _():
         with open(path, "w") as f:
             _json.dump({"name": "v2test/stale", "host": "127.0.0.1",
                         "feed_port": 1, "ts": time.time() - 3600}, f)
-        a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), archive=root)
+        a = sp.connect("v2test/stale", memory=MemoryOptions(rows=500), input_archive=root)
         wait_for(lambda: a.connection_state().state == "waiting", what="stale ticket seen")
         a.close()
 
@@ -1905,21 +1905,21 @@ def _():
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 3, "stale_after": 1.0}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), input_archive=root)
         wait_for(lambda: a.connection_state().state == "waiting", what="stale by its own stale_after")
         assert "stale after 1 s" in a.connection_state().reason, a.connection_state().reason
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 20}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), input_archive=root)
         wait_for(lambda: a.connection_state().state in ("connecting", "reconnecting"),
                  what="a 20 s old ticket without stale_after is live")
         a.close()
         with open(path, "w") as f:
             _json.dump({"name": "v2test/st", "host": "127.0.0.1", "feed_port": 1,
                         "ts": time.time() - 40}, f)
-        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), archive=root)
+        a = sp.connect("v2test/st", memory=MemoryOptions(rows=500), input_archive=root)
         wait_for(lambda: a.connection_state().state == "waiting",
                  what="a 40 s old ticket without stale_after is stale")
         assert "stale after 30 s" in a.connection_state().reason, a.connection_state().reason
@@ -2978,7 +2978,7 @@ def _():
                 s.append(pa.record_batch(
                     [pa.array(range(1020 + k * 5, 1025 + k * 5))], schema=flat))
                 time.sleep(0.2)
-            a = sp.connect("v2test/rid", archive=root,
+            a = sp.connect("v2test/rid", input_archive=root,
                            memory=MemoryOptions(rows=500))
             wait_for(lambda: a.connection_state().state == "streaming" and a.newest_row() is not None
                      and a.newest_row().n == 1034, what="the reader has every row")
@@ -3072,7 +3072,7 @@ def _():
             s.cut()
             cat = s._parquet.catalog
             wait_for(lambda: cat.files == 1, what="the first file listed")
-            a = sp.connect("v2test/twice", archive=root,
+            a = sp.connect("v2test/twice", input_archive=root,
                            memory=MemoryOptions(rows=500))
             w = s.duckdb_all(con, name="tw_w")
             r = a.duckdb_archive(con, name="tw_r")
@@ -3125,7 +3125,7 @@ def _():
         _catalog_writer_run(root, flat, [[pa.array(range(10))]],
                             name="v2test/vclose")
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-        a = sp.connect("v2test/vclose", archive=root)
+        a = sp.connect("v2test/vclose", input_archive=root)
         view = a.duckdb_archive(con)
         try:
             assert con.sql(f"SELECT count(*) FROM {view.name}").fetchall() == [(10,)]
@@ -3634,11 +3634,11 @@ def _():
             s.close()
 
 
-print("\n--- a reader that writes files ---")
+print("\n--- a connected stream with an output archive ---")
 
 def _copy_rows(archive, name):
-    """(the rows of every finished file of a reader's copy as one table
-    sorted by tv, the files' names, the files' metadata)."""
+    """(the rows of every finished file of the stream in an archive as
+    one table sorted by tv, the files' names, the files' metadata)."""
     import pyarrow.parquet as pq
     folder = os.path.join(archive, "streams", *name.split("/"))
     names = sorted(f for f in os.listdir(folder) if f.endswith(".parquet"))
@@ -3647,83 +3647,229 @@ def _copy_rows(archive, name):
     return pa.concat_tables(tables).sort_by("tv"), names, meta
 
 
-@test("a reader with own_archive writes the rows it receives to files "
-      "of its own: every row once, the writer's run and row numbers, a "
-      "cut with a label, the archive row number")
+# Another process, for a stream's first writer or for a reader: a process
+# serves one stream of a name on its live feed. It does one command for
+# each line of its input and answers one line.
+_OTHER_PROCESS = r"""
+import sys, time
+import pyarrow as pa
+import streaming_parquet as sp
+from streaming_parquet import MemoryOptions
+
+F = pa.field
+SCHEMA = pa.schema([
+    F('tv', pa.float64(), nullable=False),
+    F('servo', pa.struct([F('pos', pa.int32(), nullable=False),
+                          F('vel', pa.int32(), nullable=False)]),
+      nullable=False),
+    F('mark', pa.int32(), nullable=True),
+    F('label', pa.utf8(), nullable=False),
+])
+kind, name, archive = sys.argv[1:4]
+
+def make():
+    if kind == 'writer':
+        return sp.create_stream(name, SCHEMA, archive=archive,
+                                memory=MemoryOptions(rows=500))
+    return sp.connect(name, input_archive=archive, memory=MemoryOptions(rows=500))
+
+s = make()
+print('READY', s._run if kind == 'writer' else '-', flush=True)
+for line in sys.stdin:
+    c = line.split()
+    try:
+        if c[0] == 'fill':
+            for i in range(int(c[2]), int(c[2]) + int(c[1])):
+                row = s.get_mutable_row(block_s=1.0)
+                row.tv = float(i)
+                row.servo.pos = i * 10
+                row.servo.vel = -i
+                row.mark = i if i % 2 == 0 else None
+                row.label = f'r{i}'
+            s.commit()
+            out = 'OK'
+        elif c[0] == 'again':                 # the writer starts again: a new run
+            s.close()
+            time.sleep(0.01)
+            s = make()
+            out = s._run
+        elif c[0] == 'unpublish':
+            s.unpublish(); out = 'OK'
+        elif c[0] == 'publish':
+            s.publish(); out = 'OK'
+        elif c[0] == 'look':                  # state, rows in memory, newest row number, its tv
+            row = s.newest_row()
+            out = (f"{s.connection_state().state} {s.memory_state().rows} "
+                   f"{s.get_newest_row_number()} "
+                   f"{row.tv if row is not None else -1.0}")
+        elif c[0] == 'output':                # connect with an output archive: refused, or not
+            try:
+                sp.connect(name, input_archive=archive, output_archive=c[1]).close()
+                out = 'TAKEN'
+            except Exception as e:
+                out = 'REFUSED ' + str(e).replace('\n', ' ')
+        elif c[0] == 'close':
+            s.close(); out = 'OK'
+        else:
+            out = 'UNKNOWN'
+    except Exception as e:
+        out = 'ERROR ' + repr(e).replace('\n', ' ')
+    print(out, flush=True)
+"""
+
+
+class OtherProcess:
+    """A stream's first writer ('writer') or a reader ('reader') in a
+    process of its own."""
+
+    def __init__(self, kind, name, archive, log_dir):
+        import subprocess
+        env = dict(os.environ, PYTHONPATH=os.path.join(REPO, "src", "python"),
+                   STREAMING_PARQUET_DIAG_LOG=os.path.join(
+                       log_dir, f"{kind}-{os.path.basename(name)}.log"))
+        env.pop("STREAMING_PARQUET_ARCHIVE", None)
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _OTHER_PROCESS, kind, name, archive],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        ready = self.proc.stdout.readline().split()
+        assert ready and ready[0] == "READY", ready
+        self.run = ready[1]
+
+    def do(self, command):
+        self.proc.stdin.write(command + "\n")
+        self.proc.stdin.flush()
+        out = self.proc.stdout.readline().strip()
+        assert not out.startswith(("ERROR", "UNKNOWN")) and out, (command, out)
+        return out
+
+    def fill(self, count, start=0):
+        self.do(f"fill {count} {start}")
+
+    def look(self):
+        """(state, rows in memory, newest row number, its tv)"""
+        state, rows, newest, tv = self.do("look").split()
+        return state, int(rows), int(newest), float(tv)
+
+    def close(self):
+        try:
+            self.do("close")
+        except Exception:
+            pass
+        self.proc.kill()
+        self.proc.wait()
+
+
+@test("a connected stream with an output archive is the stream's writer "
+      "there: its ticket names this process and the first writer's run, a "
+      "third process reads its live feed, and its files and catalog are a "
+      "writer's")
 def _():
+    from streaming_parquet import _tickets
     with tempfile.TemporaryDirectory() as tmp:
-        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
-        s = sp.create_stream("v2test/copy", SCHEMA, archive=archive,
-                             memory=MemoryOptions(rows=500))
-        a = sp.connect("v2test/copy", archive=archive, own_archive=copies,
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        name = "v2test/copy"
+        w = OtherProcess("writer", name, archive, tmp)
+        a = sp.connect(name, input_archive=archive, output_archive=out,
                        memory=MemoryOptions(rows=500),
                        parquet=ParquetOptions(checkpoint_seconds=0.05))
+        r = None
         try:
-            fill(s, 7)              # before the reader streams: not its rows
-            wait_for(lambda: a.connection_state().state == "streaming", what="the reader streams")
+            assert not a.published      # no columns and no run are known yet
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams")
+            wait_for(lambda: _tickets.get_ticket(out, name) is not None,
+                     what="the ticket in the output archive")
+            t = _tickets.get_ticket(out, name)
+            assert a.published and t["feed_port"] == sp._feed_port and \
+                t["run"] == w.run, (t, sp._feed_port, w.run)
+            assert sp.list_streams(out) == [name]
             assert a.get_archive_row_number() == -1
-            fill(s, 30, start=7)
+            w.fill(7)
+            wait_for(lambda: a.get_archive_row_number() == 6,
+                     what="row 6 in a checkpoint of the output archive")
+            # a third process reads the stream from this process's live feed
+            r = OtherProcess("reader", name, out, tmp)
+            wait_for(lambda: r.look()[0] == "streaming",
+                     what="the third process streams")
+            w.fill(30, start=7)
             wait_for(lambda: a.get_archive_row_number() == 36,
-                     what="row 36 in a checkpoint of the copy")
+                     what="row 36 in a checkpoint of the output archive")
+            wait_for(lambda: r.look()[2:] == (36, 36.0),
+                     what="row 36 at the third process")
             st = a.archive_state()
-            assert not st.failing and st.location.startswith(copies), st
+            assert not st.failing and st.location.startswith(out), st
             assert a.get_in_progress_parquet_file()
             a.cut("second")
-            fill(s, 13, start=37)
+            w.fill(13, start=37)
             wait_for(lambda: a.get_archive_row_number() == 49,
                      what="row 49 in the second file")
+            wait_for(lambda: r.look()[2:] == (49, 49.0),
+                     what="row 49 at the third process")
+            assert r.look()[1] == 43, r.look()      # rows 7 to 49, no gap
             assert a.memory_state().rows_only_in_memory == 0
+            # unpublished, the files go on; published again, the third
+            # process connects again and asks for the row after its rows
+            a.unpublish()
+            assert not a.published and _tickets.get_ticket(out, name) is None
+            w.fill(5, start=50)
+            wait_for(lambda: a.get_archive_row_number() == 54,
+                     what="row 54 in the output archive")
+            a.publish()
+            assert a.published
+            wait_for(lambda: r.look()[1:] == (48, 54, 54.0), timeout=20.0,
+                     what="rows 50 to 54 at the third process, no gap")
         finally:
+            if r is not None:
+                r.close()
             a.close()
-            run = s._run
-            s.close()
-        rows, names, meta = _copy_rows(copies, "v2test/copy")
+            w.close()
+        rows, names, meta = _copy_rows(out, name)
         assert len(names) == 2 and "second" in names[1], names
-        first = rows.column("tv")[0].as_py()
         assert rows.column("tv").to_pylist() == \
-            [float(i) for i in range(int(first), 50)], rows.column("tv")
-        assert first <= 7.0, first              # every row after it joined
-        assert meta[0][b"sp_run"].decode() == run, meta[0]
-        assert int(meta[0][b"sp_base_seq"]) == int(first), meta[0]
+            [float(i) for i in range(0, 55)], rows.column("tv")
+        assert meta[0][b"sp_run"].decode() == w.run, meta[0]
+        assert int(meta[0][b"sp_base_seq"]) == 0, meta[0]
         assert int(meta[1][b"sp_base_seq"]) == 37, meta[1]
-        # no ticket and no catalog name a reader's files
-        assert not os.path.exists(os.path.join(copies, "tickets"))
-        assert not os.path.exists(os.path.join(
-            copies, "streams", "v2test", "copy", "catalog.sqlite"))
+        # as for a writer: a catalog of the finished files, and no ticket
+        # of a stream that closed
+        assert os.path.exists(os.path.join(
+            out, "streams", "v2test", "copy", "catalog.sqlite"))
+        assert _tickets.get_ticket(out, name) is None
 
 
-@test("a reader's start_parquet is a mark: no file before it, the rows "
-      "after it in a file with its label, and stop_parquet ends the file")
+@test("a connected stream's start_parquet is a mark: no file before it, "
+      "the rows after it in a file with its label, and stop_parquet ends "
+      "the file")
 def _():
     with tempfile.TemporaryDirectory() as tmp:
-        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
-        s = sp.create_stream("v2test/copy2", SCHEMA, archive=archive,
-                             memory=MemoryOptions(rows=500))
-        a = sp.connect("v2test/copy2", archive=archive, own_archive=copies,
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        w = OtherProcess("writer", "v2test/copy2", archive, tmp)
+        a = sp.connect("v2test/copy2", input_archive=archive, output_archive=out,
                        memory=MemoryOptions(rows=500))
         try:
             wait_for(lambda: a.connection_state().state == "streaming", what="the reader streams")
-            fill(s, 10)
+            w.fill(10)
             wait_for(lambda: a.memory_state().rows == 10, what="10 rows received")
             assert a.get_in_progress_parquet_file() is None
             a.start_parquet("job", ParquetOptions(checkpoint_seconds=0.05))
-            fill(s, 10, start=10)
+            w.fill(10, start=10)
             wait_for(lambda: a.get_archive_row_number() == 19, what="row 19 archived")
             a.stop_parquet()
-            fill(s, 5, start=20)
+            w.fill(5, start=20)
             wait_for(lambda: a.memory_state().rows == 25, what="25 rows received")
             wait_for(lambda: a.get_in_progress_parquet_file() is None, what="the file ended")
         finally:
             a.close()
-            s.close()
-        rows, names, _meta = _copy_rows(copies, "v2test/copy2")
+            w.close()
+        rows, names, _meta = _copy_rows(out, "v2test/copy2")
         assert len(names) == 1 and "job" in names[0], names
         assert rows.column("tv").to_pylist() == [float(i) for i in range(10, 20)]
 
 
-@test("a reader's files: refused with no archive for them, in the writer's "
-      "archive, on a reader of this process's stream, and for a second "
-      "reader of the same folder")
+@test("an output archive: refused with parquet and none, when it is the "
+      "input archive, in the process that writes the stream, for a second "
+      "one of the name in a process, and for a second writer of the stream "
+      "in it")
 def _():
     def refused(what, fn, part, kind=ValueError):
         try:
@@ -3734,53 +3880,142 @@ def _():
             raise AssertionError(f"{what}: not refused")
 
     with tempfile.TemporaryDirectory() as tmp:
-        archive, copies = os.path.join(tmp, "archive"), os.path.join(tmp, "copies")
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        other = os.path.join(tmp, "other")
         s = sp.create_stream("v2test/copy3", SCHEMA, archive=archive,
                              memory=MemoryOptions(rows=500))
+        w = OtherProcess("writer", "v2test/copy4", archive, tmp)
+        third = OtherProcess("reader", "v2test/copy4", archive, tmp)
         try:
-            refused("parquet with no own_archive",
-                    lambda: sp.connect("v2test/copy3", archive=archive,
+            refused("parquet with no output_archive",
+                    lambda: sp.connect("v2test/copy3", input_archive=archive,
                                        parquet=ParquetOptions()),
-                    "needs own_archive=")
-            refused("the writer's archive",
-                    lambda: sp.connect("v2test/copy3", archive=archive,
-                                       own_archive="file://" + archive + "/"),
-                    "an archive of its own")
+                    "needs output_archive=")
+            refused("the input archive",
+                    lambda: sp.connect("v2test/copy4", input_archive=archive,
+                                       output_archive="file://" + archive + "/"),
+                    "One writer for a stream in each archive")
             refused("a row group the reader's memory cannot hold",
-                    lambda: sp.connect("v2test/copy3", archive=archive,
-                                       own_archive=copies,
+                    lambda: sp.connect("v2test/copy4", input_archive=archive,
+                                       output_archive=out,
                                        memory=MemoryOptions(rows=500),
                                        parquet=ParquetOptions(row_group_rows=300)),
                     "less than two row groups")
-            plain = sp.connect("v2test/copy3", archive=archive)
+            plain = sp.connect("v2test/copy3", input_archive=archive)
             refused("a reader of this process's stream",
                     lambda: plain.start_parquet("x"), "in place")
+            refused("publish of a stream this program reads",
+                    lambda: plain.publish(), "does not write it")
             plain.close()
+            refused("the process that writes the stream",
+                    lambda: sp.connect("v2test/copy3", input_archive=archive,
+                                       output_archive=out),
+                    "a name is one stream")
 
-            a = sp.connect("v2test/copy3", archive=archive, own_archive=copies,
-                           memory=MemoryOptions(rows=500),
-                           parquet=ParquetOptions(checkpoint_seconds=0.05))
-            b = sp.connect("v2test/copy3", archive=archive, own_archive=copies,
+            a = sp.connect("v2test/copy4", input_archive=archive, output_archive=out,
                            memory=MemoryOptions(rows=500),
                            parquet=ParquetOptions(checkpoint_seconds=0.05))
             try:
-                wait_for(lambda: a.connection_state().state == "streaming" and b.connection_state().state == "streaming",
-                         what="both readers stream")
-                fill(s, 10)
-                wait_for(lambda: a.archive_state().failing
-                         or b.archive_state().failing,
-                         what="the second reader of the folder is refused")
-                states = [a.archive_state(), b.archive_state()]
-                bad = [st for st in states if st.failing]
-                assert len(bad) == 1 and "writer.lock" in bad[0].error, states
-                good = a if not a.archive_state().failing else b
-                wait_for(lambda: good.get_archive_row_number() == 9,
-                         what="the first reader's rows archived")
+                refused("a second output archive for the name in this process",
+                        lambda: sp.connect("v2test/copy4", input_archive=archive,
+                                           output_archive=other),
+                        "a name is one stream")
+                refused("a stream of the name in this process",
+                        lambda: sp.create_stream("v2test/copy4", SCHEMA),
+                        "a name is one stream")
+                # another process: the stream's writer lock in the output archive
+                said = third.do(f"output {out}")
+                assert said.startswith("REFUSED") and "writer.lock" in said, said
+                said = w.do(f"output {other}")
+                assert said.startswith("REFUSED") and "a name is one stream" in said, said
+                wait_for(lambda: a.connection_state().state == "streaming",
+                         what="the reader streams")
+                w.fill(10)
+                wait_for(lambda: a.get_archive_row_number() == 9,
+                         what="the rows in the output archive")
             finally:
                 a.close()
-                b.close()
+            # the lock and the name are free again
+            assert third.do(f"output {out}") == "TAKEN"
+            sp.connect("v2test/copy4", input_archive=archive,
+                       output_archive=other).close()
         finally:
+            third.close()
+            w.close()
             s.close()
+
+
+@test("the first writer starts again: its new run is a new stream in the "
+      "output archive, with the new run in its ticket, and each run has "
+      "its file")
+def _():
+    from streaming_parquet import _tickets
+    with tempfile.TemporaryDirectory() as tmp:
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        name = "v2test/again"
+        w = OtherProcess("writer", name, archive, tmp)
+        a = sp.connect(name, input_archive=archive, output_archive=out,
+                       memory=MemoryOptions(rows=500),
+                       parquet=ParquetOptions(checkpoint_seconds=0.05))
+        r = None
+        try:
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams")
+            r = OtherProcess("reader", name, out, tmp)
+            wait_for(lambda: r.look()[0] == "streaming", what="the third process streams")
+            w.fill(10)
+            wait_for(lambda: a.get_archive_row_number() == 9, what="row 9 archived")
+            wait_for(lambda: r.look()[2] == 9, what="row 9 at the third process")
+            run1 = w.run
+            run2 = w.do("again")
+            assert run2 != run1
+            wait_for(lambda: (_tickets.get_ticket(out, name) or {}).get("run") == run2,
+                     timeout=20.0, what="the new run's ticket in the output archive")
+            # the third process drops the earlier run's rows and connects
+            # to the new run's stream
+            wait_for(lambda: r.look()[:2] == ("streaming", 0), timeout=20.0,
+                     what="the third process on the new run")
+            w.fill(5, start=100)                 # the new run's rows 0 to 4
+            wait_for(lambda: a.get_archive_row_number() == 4,
+                     what="the new run in the output archive")
+            wait_for(lambda: r.look()[1:] == (5, 4, 104.0),
+                     what="the new run at the third process")
+        finally:
+            if r is not None:
+                r.close()
+            a.close()
+            w.close()
+        rows, names, meta = _copy_rows(out, name)
+        assert len(names) == 2, names
+        assert [m[b"sp_run"].decode() for m in meta] == [run1, run2], meta
+        assert rows.column("tv").to_pylist() == \
+            [float(i) for i in range(10)] + [float(i) for i in range(100, 105)]
+
+
+@test("a reader that connects again asks for the row after the rows it "
+      "has: the rows its writer committed meanwhile arrive, with no gap")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = os.path.join(tmp, "in")
+        w = OtherProcess("writer", "v2test/nogap", archive, tmp)
+        a = sp.connect("v2test/nogap", input_archive=archive,
+                       memory=MemoryOptions(rows=500))
+        try:
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams")
+            w.fill(10)
+            wait_for(lambda: a.get_newest_row_number() == 9, what="10 rows received")
+            w.do("unpublish")                    # the connection goes
+            w.fill(10, start=10)
+            w.do("publish")
+            wait_for(lambda: a.get_newest_row_number() == 19, timeout=20.0,
+                     what="the reader has the rows again")
+            assert a.memory_state().rows == 20, a.memory_state()
+            assert a.arrow_table().column("tv").to_pylist() == \
+                [float(i) for i in range(20)]
+        finally:
+            a.close()
+            w.close()
 
 
 @test("a view gives DuckDB boto3's keys again when boto3 has renewed them, "
@@ -3943,7 +4178,7 @@ def _():
         with open(path, "w") as f:
             _json.dump({"name": "v2test/oldwriter", "host": "127.0.0.1", "port": 8815,
                         "ts": time.time(), "run": "2026-11-30T00:00:00.000000Z"}, f)
-        a = sp.connect("v2test/oldwriter", memory=MemoryOptions(rows=500), archive=root)
+        a = sp.connect("v2test/oldwriter", memory=MemoryOptions(rows=500), input_archive=root)
         st = a.connection_state()
         assert st.state == "waiting", st
         assert "serves no live feed" in st.reason and "Arrow Flight (port 8815)" in st.reason \
@@ -3976,7 +4211,7 @@ def _():
     with tempfile.TemporaryDirectory() as tmp:
         t0 = time.monotonic()
         try:
-            sp.connect("no/such/place", archive=tmp)
+            sp.connect("no/such/place", input_archive=tmp)
         except ValueError as e:
             assert "connect('no/such/place'): the folder no/such does not exist in the archive " in str(e), e
             assert "made the first time a writer of a stream under no/such runs" in str(e), e
@@ -3985,7 +4220,7 @@ def _():
             raise AssertionError("connect waited for a name in no folder")
         assert time.monotonic() - t0 < 1.0
         # a name with no folder is in the archive itself: it waits
-        a = sp.connect("alone", archive=tmp)
+        a = sp.connect("alone", input_archive=tmp)
         assert a.connection_state().state == "no-ticket", a.connection_state().state
         a.close()
 
@@ -3998,7 +4233,7 @@ def _():
         try:
             with _Lines() as lines:
                 # the folder rd/shop has a ticket: a wrong last part waits
-                a = sp.connect("rd/shop/two", archive=tmp + "/")      # another archive text: not the local path
+                a = sp.connect("rd/shop/two", input_archive=tmp + "/")      # another archive text: not the local path
                 assert a.connection_state().state == "no-ticket", a.connection_state().state
                 assert "no ticket for rd/shop/two" in a.connection_state().reason, a.connection_state().reason
                 time.sleep(2.3)                                     # two more polls
@@ -4009,7 +4244,7 @@ def _():
             s.close()
         # the folder has files and no ticket now: still waits
         os.makedirs(os.path.join(tmp, "streams", "rd", "old", "x"))
-        a = sp.connect("rd/old/y", archive=tmp)
+        a = sp.connect("rd/old/y", input_archive=tmp)
         assert a.connection_state().state == "no-ticket"
         a.close()
 
@@ -4019,7 +4254,7 @@ def _():
     flat = pa.schema([F('n', pa.int64(), nullable=False)])
     with tempfile.TemporaryDirectory() as tmp:
         other = sp.create_stream("rd/late/other", flat, publish=False)    # the folder exists in this process alone
-        a = sp.connect("rd/late/s", archive=tmp)
+        a = sp.connect("rd/late/s", input_archive=tmp)
         assert a.connection_state().state == "no-ticket", a.connection_state().state
         s = sp.create_stream("rd/late/s", flat, archive=tmp, publish=False) # internal: no ticket, no live feed
         s.append(pa.record_batch([pa.array(range(10))], schema=flat))

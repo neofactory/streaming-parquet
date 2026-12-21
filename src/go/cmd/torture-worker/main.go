@@ -216,16 +216,16 @@ func runSub(archive, name, kind string, rate int,
 	stop chan os.Signal) {
 	// a reader's files go to an archive of its own: archdir
 	var parquet *streaming.ParquetOptions
-	ownArchive := ""
+	outputArchive := ""
 	if archdir != "-" {
-		ownArchive = archdir
+		outputArchive = archdir
 		parquet = &streaming.ParquetOptions{
 			RowGroupSeconds: 3, CheckpointSeconds: 0.7,
 			RowGroupRows: int64(rate) * 3}
 	}
 	a, err := streaming.Connect(name, streaming.ConnectOptions{
-		Archive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6},
-		Parquet: parquet, OwnArchive: ownArchive})
+		InputArchive: archive, Memory: &streaming.MemoryOptions{Rows: int64(rate) * 6},
+		Parquet: parquet, OutputArchive: outputArchive})
 	if err != nil {
 		die(err)
 	}

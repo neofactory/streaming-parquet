@@ -14,7 +14,7 @@
 //	s.Commit()
 //
 //	r, _ := streaming.Connect("probe/voltages",
-//	        streaming.ConnectOptions{Archive: "/data/streams"})
+//	        streaming.ConnectOptions{InputArchive: "/data/streams"})
 //	newest, ok := r.NewestRow()
 //
 // Both calls answer a Stream, with the same read calls. A stream gets
@@ -55,9 +55,12 @@ type process struct {
 	feeds   *feedFace
 	archive string // the archive of a call that names none; "" = the environment's
 
-	mu       sync.Mutex
-	streams  map[string]*Stream
-	readers  map[*feed]struct{}
+	mu      sync.Mutex
+	streams map[string]*Stream
+	readers map[*feed]struct{}
+	// the readers with an output archive, by name: each writes its
+	// stream there, and the live feed serves one stream of a name
+	relays   map[string]*feed
 	archives map[string]ticketArchive // the ticket archive of each archive used
 	sinks    map[string]pqc.Sink      // where the files of each archive used go
 }
@@ -72,6 +75,7 @@ type processConfig struct {
 func newProcess(cfg processConfig) (*process, error) {
 	t := &process{log: cfg.Logger, archive: cfg.Archive,
 		streams: map[string]*Stream{}, readers: map[*feed]struct{}{},
+		relays:   map[string]*feed{},
 		archives: map[string]ticketArchive{}, sinks: map[string]pqc.Sink{}}
 	if t.log == nil {
 		t.log = slog.New(slog.NewTextHandler(os.Stderr,
