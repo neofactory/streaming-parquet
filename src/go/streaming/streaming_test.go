@@ -199,3 +199,51 @@ func TestReaderArchivesParquet(t *testing.T) {
 		t.Fatalf("content mismatch at tail")
 	}
 }
+
+// A row and its commit allocate nothing on Go's heap, with parquet off
+// and with parquet on between two writes. With parquet on, each commit
+// asks the core's write plan whether a write is due: the flag the plan
+// hands back stays on the stack ("#cgo noescape" in core.go). Until
+// 2026-12 a row cost two heap objects, and three with parquet on.
+func TestRowAndCommitAllocateNothing(t *testing.T) {
+	tel, err := newProcess(processConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tel.Close()
+	s, err := tel.CreateStream("alloc/row", testSchema(), StreamOptions{Archive: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := s.Column("n")
+	x, _ := s.Column("x")
+	number := int64(0)
+	one := func() {
+		row, err := s.MutableRow(0)
+		if err != nil || row.RowNumber() != number {
+			t.Fatalf("row %d: MutableRow answers %d, %v", number, row.RowNumber(), err)
+		}
+		row.SetI64(n, number)
+		row.SetF64(x, 0.5)
+		if _, err := s.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		number++
+	}
+	if got := testing.AllocsPerRun(5000, one); got != 0 {
+		t.Fatalf("parquet off: a row and its commit allocate %v times", got)
+	}
+	// no write comes due in the test: a row group is 122,880 rows
+	if err := s.StartParquet("a", &ParquetOptions{CheckpointSeconds: 3600, RowGroupSeconds: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	one() // the file begins here
+	waitUntil(t, "the stream's goroutine to have nothing owed", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.pw.queue) == 0
+	})
+	if got := testing.AllocsPerRun(5000, one); got != 0 {
+		t.Fatalf("parquet on: a row and its commit allocate %v times", got)
+	}
+}

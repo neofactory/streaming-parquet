@@ -25,6 +25,14 @@ package ring
 #cgo CFLAGS: -std=c11 -O2
 #cgo linux CFLAGS: -D_POSIX_C_SOURCE=200809L
 #cgo LDFLAGS: -lpthread
+// The two calls of every row. They keep no pointer that Go gives them
+// and call no Go function: said here, the value each hands back (the
+// row number, the count of rows) stays on the caller's stack. Without
+// these lines each value is a heap object for each row.
+#cgo noescape ar_row_begin
+#cgo nocallback ar_row_begin
+#cgo noescape ar_commit
+#cgo nocallback ar_commit
 #include <stdlib.h>
 #include "arrow_ring.h"
 
