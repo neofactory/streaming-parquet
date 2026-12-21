@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/apache/arrow-go/v18/arrow"
 
@@ -37,11 +38,19 @@ type feed struct {
 	mu      sync.Mutex
 	ring    *ring.Ring
 	ownRing bool // this reader made the ring and closes it: it is not a local stream's, and not out's
-	// pending: the ring made for the run in hand, until it takes its
-	// first feed. Then it has the row numbers its rows will have, and
-	// it is the reader's ring (ring).
+	// pending: the ring made for the run in hand, until the reader
+	// first streams the run: the ring took a feed, and has every row up
+	// to that feed's live row (caughtUp). Then it is the reader's ring
+	// (ring), which the program reads.
 	pending  *ring.Ring
 	backfill bool // ConnectOptions.Backfill
+	// streaming: connected, and the ring has every row the writer had
+	// committed when the connection was made (ring.CaughtUp). The read
+	// cursors made while it is not are in waiting, and begin at the
+	// moment it is. where: host:port of the connection in hand.
+	streaming bool
+	waiting   []weak.Pointer[ReadCursor]
+	where     string
 
 	// The output archive (ConnectOptions.OutputArchive). There this
 	// reader is the stream's writer, and out is the stream it writes: a
@@ -121,8 +130,11 @@ type ConnectOptions struct {
 	// Backfill asks the writer for the rows it still holds in memory
 	// from before the connection, as far back as it has them; they are
 	// in this reader's memory for ArrowTable and the DuckDB views.
-	// False: the reader's memory begins with the writer's next row. A
-	// read cursor begins at the current row in both cases
+	// False: the reader's memory begins with the writer's next row. The
+	// stream is streaming (ConnectionState().State) only when the whole
+	// backfill is in memory: until then the program sees no row of it,
+	// as before the connection, and the reason says how many rows are
+	// to come. A read cursor begins at the current row in both cases
 	// (ReadCursorOptions.FromOldest reads the backfill too). The writer
 	// must run a library that sends its live row; an earlier one is
 	// refused, and ConnectionState().Reason says so. With a stream of
@@ -355,8 +367,9 @@ func (a *feed) poll(t *process) readerStep {
 	return a.took(st)
 }
 
-// waitRing waits until the reader has its memory (the schema is known,
-// at the first connection) or timeout.
+// waitRing waits until the reader has its memory (the stream first
+// streams: the schema is known, and the rows from before the connection
+// that were asked for are in) or timeout.
 func (a *feed) waitRing(timeout time.Duration) (*ring.Ring, error) {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -470,14 +483,88 @@ func (a *feed) firstRow() int64 {
 		!a.out.recording() {
 		needed = a.archivedRow + 1
 	}
-	return ring.FeedFirstRow(a.ring, a.backfill, needed)
+	return ring.FeedFirstRow(a.inHand(), a.backfill, needed)
 }
 
-// begun: the pending ring took its first feed: it begins at the row its
-// rows will have, and it is the reader's ring from now. The stream of
-// the output archive is published (its ticket, its live feed), unless
-// Unpublish was called: a reader that connects to it gets those row
-// numbers. Caller holds mu.
+// inHand is the ring of the run in hand: the reader's ring, or the
+// pending one before the reader first streamed the run. Caller holds mu.
+func (a *feed) inHand() *ring.Ring {
+	if a.ring != nil {
+		return a.ring
+	}
+	return a.pending
+}
+
+// caughtUp: after a HELLO, and after each message's rows. When the ring
+// in hand has every row up to the feed's live row, the reader is
+// streaming (ring.CaughtUp). The first time of a run the ring is the
+// program's from then (begun). The read cursors that waited begin.
+// Until then the program sees what it saw before the connection, and
+// the reason says what arrives. Caller holds mu.
+func (a *feed) caughtUp() error {
+	if a.streaming {
+		return nil
+	}
+	r := a.inHand()
+	if !r.CaughtUp() {
+		live := r.LiveRow()
+		a.reason.Store(fmt.Sprintf("connected to %s; the rows the writer "+
+			"committed before this connection are arriving: %d to come, up "+
+			"to row %d", a.where, live-r.NewestSeq()-1, live-1))
+		return nil
+	}
+	if a.ring == nil {
+		if err := a.begun(); err != nil {
+			return err
+		}
+	}
+	a.rules.connected()
+	a.streamingIs(true)
+	a.state.Store("streaming")
+	return nil
+}
+
+// streamingIs: the reader is streaming from now, or no longer. When it
+// is, each read cursor that waited begins, in this step: a cursor made
+// in the same moment waits or finds the stream streaming, and never
+// neither. Caller holds mu.
+func (a *feed) streamingIs(on bool) {
+	a.streaming = on
+	if !on {
+		return
+	}
+	for _, w := range a.waiting {
+		if c := w.Value(); c != nil {
+			c.begin(a.ring, true)
+		}
+	}
+	a.waiting = nil
+}
+
+// cursorMade: a read cursor of this reader's stream. It begins now when
+// the reader is streaming, else at the moment it is.
+func (a *feed) cursorMade(c *ReadCursor) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.streaming {
+		c.begin(a.ring, false)
+		return
+	}
+	kept := a.waiting[:0] // without the cursors the program dropped
+	for _, w := range a.waiting {
+		if w.Value() != nil {
+			kept = append(kept, w)
+		}
+	}
+	a.waiting = append(kept, weak.Make(c))
+}
+
+// begun: the reader streams the run in hand for the first time. The
+// pending ring has the rows its feed began with, up to the live row,
+// and it is the reader's ring from now. The stream of the output
+// archive is published (its ticket, its live feed), unless Unpublish
+// was called: a reader that connects to it gets those row numbers.
+// Caller holds mu.
 func (a *feed) begun() error {
 	a.ring, a.pending = a.pending, nil
 	if a.out != nil && !a.internal {
@@ -672,6 +759,7 @@ func (a *feed) dropRing() error {
 	}
 	a.ring, a.pending, a.out, a.ownRing = nil, nil, nil, false
 	a.found, a.archivedRow = false, -1
+	a.streaming = false
 	a.mu.Unlock()
 	switch {
 	case out != nil:
@@ -727,6 +815,7 @@ func (a *feed) lifecycle(t *process) {
 			local := a.local
 			a.mu.Lock()
 			a.ring = local.ring
+			a.streamingIs(true)
 			a.mu.Unlock()
 			a.state.Store(st.state)
 			for !local.isClosed() {
@@ -787,6 +876,27 @@ func (a *feed) receive(tk *Ticket) error {
 		}
 	}()
 
+	a.mu.Lock()
+	a.where = addr
+	stale := a.ring == nil && a.pending != nil && (tk.Run == "" || tk.Run != a.run)
+	a.mu.Unlock()
+	if stale {
+		// A ring that never streamed (it took no feed, or its backfill
+		// did not all arrive), and the ticket names another run than
+		// the ring's, or none: the writer may have started again, and
+		// a ring is of one run. This connection gets a new one, and
+		// asks for the rows from the start.
+		if err := a.dropRing(); err != nil {
+			a.log.Error(fmt.Sprintf("[%s] the stream in the output archive "+
+				"%s, which was not published: its close failed: %v", a.Name, a.outputArchive, err))
+		}
+	}
+	defer func() { // the connection is over: not streaming
+		a.mu.Lock()
+		a.streaming = false
+		a.mu.Unlock()
+	}()
+
 	// The request: the earliest row that anything here needs. A reader
 	// that connects again asks for the row after the rows it has, and
 	// gets the rows it missed when the writer still holds them.
@@ -821,18 +931,6 @@ func (a *feed) receive(tk *Ticket) error {
 			"cannot be read: %w", a.Name, addr, err)
 	}
 	a.mu.Lock()
-	stale := a.ring == nil && a.pending != nil && (tk.Run == "" || tk.Run != a.run)
-	a.mu.Unlock()
-	if stale {
-		// A ring that took no feed, and the ticket names another run
-		// than the ring's, or none: the writer may have started again,
-		// and a ring is of one run. This connection gets a new one.
-		if err := a.dropRing(); err != nil {
-			a.log.Error(fmt.Sprintf("[%s] the stream in the output archive "+
-				"%s, which took no row: its close failed: %v", a.Name, a.outputArchive, err))
-		}
-	}
-	a.mu.Lock()
 	if a.ring == nil && a.pending == nil {
 		if err := a.newRing(schema, tk.Run); err != nil {
 			a.mu.Unlock()
@@ -852,27 +950,24 @@ func (a *feed) receive(tk *Ticket) error {
 		}
 	}
 	a.mu.Lock()
-	r := a.ring
-	if r == nil {
-		r = a.pending
-	}
+	r := a.inHand()
 	if r == nil { // the feed closed, or its ring was dropped
 		a.mu.Unlock()
 		return fmt.Errorf("stream %s: the reader's memory is gone", a.Name)
 	}
-	// the ring in hand takes this feed's rows; a ring is the reader's
-	// only when it has begun
+	// The ring in hand takes this feed's rows. It is the program's, and
+	// the reader is streaming, when it has every row up to the feed's
+	// live row: at once for a feed that begins there, else when the
+	// rows from before the connection have arrived.
 	err = r.BeginFeed(msg, a.backfill)
-	if err == nil && a.ring == nil {
-		err = a.begun()
+	if err == nil {
+		err = a.caughtUp()
 	}
 	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
 
-	a.rules.connected()
-	a.state.Store("streaming")
 	for {
 		// The writer sends a message at least each ring.FeedQuiet: a
 		// connection with no byte for ring.FeedLost is lost.
@@ -888,7 +983,7 @@ func (a *feed) receive(tk *Ticket) error {
 			// a quiet stream: nothing new yet (the core checks the
 			// message all the same)
 			a.mu.Lock()
-			err := a.ring.ApplyFeed(msg)
+			err := a.inHand().ApplyFeed(msg)
 			a.mu.Unlock()
 			if err != nil {
 				return err
@@ -927,12 +1022,15 @@ func (a *feed) take(msg []byte, h ring.FeedHeader) error {
 				a.started(a.out.startParquet(a.label, nil, -1, -1))
 			}
 		}
-		err := a.ring.ApplyFeed(msg)
+		err := a.inHand().ApplyFeed(msg)
 		if err == nil && a.out != nil {
 			// as after a writer's commit: the readers of this
 			// stream's live feed are woken, and a write that is due
 			// goes to the stream's goroutine
 			a.out.committed()
+		}
+		if err == nil {
+			err = a.caughtUp()
 		}
 		a.mu.Unlock()
 		if err == nil || !ring.IsPinStalled(err) {

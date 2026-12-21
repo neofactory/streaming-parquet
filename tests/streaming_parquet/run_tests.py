@@ -4241,6 +4241,353 @@ def _():
         s.close()
 
 
+class HeldFeed:
+    """A live feed between a reader and the writer `name` of this
+    process, for a test that looks at the reader while rows are still on
+    their way. A reader connects to .port with any name. Messages with
+    rows wait until release(); `live`, when given, is the live row the
+    HELLO says in place of the writer's; drop() ends the connection in
+    hand, as a lost connection; between pause() and resume() a request
+    waits here and does not reach the writer. `asked`: the row each
+    request asked for."""
+
+    def __init__(self, feed_port, name, live=None, released=False):
+        import socket
+        import threading as _th
+        self.feed_port, self.name, self.live = feed_port, name, live
+        self.asked = []
+        self._released = _th.Event()
+        if released:
+            self._released.set()
+        self._paused = _th.Event()
+        self._stop = _th.Event()
+        self._pair = []
+        self._srv = socket.socket()
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self.port = self._srv.getsockname()[1]
+        self._thread = _th.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        import socket
+        import zlib
+        from arrow_ring import _feed
+        from streaming_parquet._feed_server import read_message
+        self._srv.settimeout(0.2)
+        while not self._stop.is_set():
+            try:
+                down, _ = self._srv.accept()
+            except OSError:
+                continue
+            up = None
+            try:
+                down.settimeout(5.0)
+                buf, n, h = read_message(down, bytearray(4096))     # the request
+                while self._paused.is_set() and not self._stop.is_set():
+                    self._stop.wait(0.02)
+                up = socket.create_connection(("127.0.0.1", self.feed_port), timeout=5.0)
+                self._pair = [down, up]
+                up.sendall(_feed.request(self.name, h.row, None))
+                self.asked.append(h.row)
+                up.settimeout(15.0)
+                buf = bytearray(4096)
+                first = True
+                while not self._stop.is_set():
+                    buf, n, h = read_message(up, buf)
+                    message = bytearray(buf[:n])
+                    if first and self.live is not None:
+                        message[6] |= 1
+                        message[32:40] = int(self.live).to_bytes(8, "little")
+                        message[12:16] = bytes(4)
+                        message[12:16] = zlib.crc32(bytes(message)).to_bytes(4, "little")
+                    if not first and h.rows > 0:
+                        while not self._released.wait(0.05):
+                            if self._stop.is_set():
+                                return
+                    first = False
+                    down.sendall(message)
+            except Exception:
+                pass
+            finally:
+                for sock in (down, up):
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+
+    def release(self):
+        self._released.set()
+
+    def hold(self):
+        self._released.clear()
+
+    def pause(self):
+        self._paused.set()
+
+    def resume(self):
+        self._paused.clear()
+
+    def drop(self):
+        import socket
+        for sock in self._pair:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop.set()
+        self.drop()
+        self._thread.join(timeout=3.0)
+        self._srv.close()
+
+
+EARLIER_RUN = "2026-01-01T00-00-00.000000Z"
+
+
+@test("a stream is streaming only when the rows from before the connection "
+      "are in memory: while a backfill arrives the program sees no row, and "
+      "the reason says what is to come; a connection lost in that time goes "
+      "on from the rows received; a read cursor made before the stream is "
+      "streaming begins when it is (the default at the writer's row at the "
+      "connection, from_oldest at the oldest row, since= at its value); the "
+      "same after a lost connection, for the rows of the outage")
+def _():
+    w = sp.create_stream("v2test/held", SCHEMA, publish=True,
+                         memory=MemoryOptions(rows=400))
+    fill(w, 20)
+    feed = HeldFeed(w._ticket["feed_port"], "v2test/held", live=40)
+    ticket = {"name": "v2test/held-copy", "host": "127.0.0.1",
+              "feed_port": feed.port, "run": EARLIER_RUN}
+    a = None
+    try:
+        a = sp.connect(ticket=ticket, backfill=True, memory=MemoryOptions(rows=400))
+        # made before the stream is connected
+        early = a.read_cursor()
+        early_all = a.read_cursor(from_oldest=True)
+        early_since = a.read_cursor(since=("tv", 30.0))
+        wait_for(lambda: "are arriving" in (a.connection_state().reason or ""),
+                 what="the reader says that the backfill is arriving")
+
+        def nothing_yet(*cursors):
+            st = a.connection_state()
+            assert st.state != "streaming" and "to come" in st.reason, st
+            assert a.memory_state().rows == 0 and a.newest_row() is None
+            for c in cursors:
+                assert _tvs(c) == [] and c.arrow_table().num_rows == 0
+        nothing_yet(early, early_all, early_since)
+        assert "40 to come, up to row 39" in a.connection_state().reason, \
+            a.connection_state().reason
+        # made while the backfill arrives
+        mid = a.read_cursor()
+        mid_since = a.read_cursor(since=("tv", 5.0))
+        feed.release()                       # rows 0 to 19 arrive: not all of it
+        wait_for(lambda: "20 to come, up to row 39" in (a.connection_state().reason or ""),
+                 what="half of the backfill")
+        nothing_yet(early, early_all, early_since, mid, mid_since)
+        # the connection is lost: the next one asks for the rows after
+        # the rows received, and the program still sees no row
+        feed.drop()
+        wait_for(lambda: len(feed.asked) == 2, what="the second connection",
+                 timeout=30.0)
+        assert feed.asked == [0, 20], feed.asked
+        wait_for(lambda: "20 to come, up to row 39" in (a.connection_state().reason or ""),
+                 what="half of the backfill, after the second connection")
+        nothing_yet(early, early_all, early_since, mid, mid_since)
+        fill(w, 20, start=20)                # rows 20 to 39: the backfill is in
+        wait_for(lambda: a.connection_state().state == "streaming",
+                 what="streaming, with the backfill in memory")
+        assert a.connection_state().reason is None
+        assert a.memory_state().rows == 40
+        assert _tvs(early_all) == [float(i) for i in range(40)]
+        assert _tvs(early_since) == [float(i) for i in range(30, 40)]
+        assert _tvs(mid_since) == [float(i) for i in range(5, 40)]
+        assert _tvs(early) == [] and _tvs(mid) == []
+        late = a.read_cursor()               # made while it is streaming
+        late_since = a.read_cursor(since=("tv", 38.0))
+        assert _tvs(late) == [] and _tvs(late_since) == [38.0, 39.0]
+        fill(w, 5, start=40)
+        wait_for(lambda: a.get_newest_row_number() == 44, what="row 44")
+        cursors = (early, early_all, early_since, mid, mid_since, late, late_since)
+        for c in cursors:
+            assert _tvs(c) == [40.0, 41.0, 42.0, 43.0, 44.0] and c.lost == 0
+
+        # a lost connection: the rows of the outage arrive after the
+        # next connection, and the stream is streaming when they are in
+        feed.live = None
+        feed.hold()
+        feed.pause()
+        feed.drop()
+        wait_for(lambda: a.connection_state().state != "streaming",
+                 what="the reader sees the lost connection")
+        fill(w, 10, start=45)                # rows 45 to 54, in the outage
+        feed.resume()
+        wait_for(lambda: "are arriving" in (a.connection_state().reason or ""),
+                 what="the rows of the outage are arriving", timeout=30.0)
+        st = a.connection_state()
+        assert st.state != "streaming" and "10 to come, up to row 54" in st.reason, st
+        assert feed.asked == [0, 20, 45], feed.asked
+        assert a.memory_state().rows == 45   # the memory it had stays readable
+        out_since = a.read_cursor(since=("tv", 50.0))
+        out_default = a.read_cursor()
+        out_all = a.read_cursor(from_oldest=True)
+        assert _tvs(out_since) == [] and _tvs(out_default) == [] and _tvs(out_all) == []
+        feed.release()
+        wait_for(lambda: a.connection_state().state == "streaming",
+                 what="streaming again")
+        assert _tvs(out_since) == [float(i) for i in range(50, 55)]
+        assert _tvs(out_all) == [float(i) for i in range(55)]
+        assert _tvs(out_default) == []       # from the connection on
+        for c in cursors:
+            assert _tvs(c) == [float(i) for i in range(45, 55)] and c.lost == 0
+        fill(w, 3, start=55)
+        wait_for(lambda: a.get_newest_row_number() == 57, what="row 57")
+        for c in cursors + (out_since, out_default, out_all):
+            assert _tvs(c) == [55.0, 56.0, 57.0] and c.lost == 0
+    finally:
+        if a is not None:
+            a.close()
+        feed.close()
+        w.close()
+
+
+@test("a read cursor with a column the stream does not have, made before "
+      "the stream is streaming: the error comes at the cursor's first use")
+def _():
+    w = sp.create_stream("v2test/held-err", SCHEMA, publish=True,
+                         memory=MemoryOptions(rows=64))
+    fill(w, 4)
+    feed = HeldFeed(w._ticket["feed_port"], "v2test/held-err")
+    ticket = {"name": "v2test/held-err-copy", "host": "127.0.0.1", "feed_port": feed.port}
+    a = None
+    try:
+        a = sp.connect(ticket=ticket, backfill=True, memory=MemoryOptions(rows=64))
+        bad = a.read_cursor(since=("no_such_column", 1.0))
+        good = a.read_cursor(from_oldest=True)
+        assert _tvs(bad) == []               # not evaluated yet
+        feed.release()
+        wait_for(lambda: a.connection_state().state == "streaming",
+                 what="streaming")
+        assert _tvs(good) == [0.0, 1.0, 2.0, 3.0]
+        try:
+            _tvs(bad)
+        except Exception as e:
+            assert "no_such_column" in str(e), e
+        else:
+            raise AssertionError("a cursor on a column that does not exist gave no error")
+    finally:
+        if a is not None:
+            a.close()
+        feed.close()
+        w.close()
+
+
+@test("a writer that starts again while a reader's backfill arrives: the "
+      "rows received of the earlier run are not kept, and the reader has "
+      "the new run from its first row")
+def _():
+    import json as _json
+    model = sp.create_stream("v2test/half-model", SCHEMA, publish=True,
+                             memory=MemoryOptions(rows=400))
+    fill(model, 20)
+    feed = HeldFeed(model._ticket["feed_port"], "v2test/half-model", live=40,
+                    released=True)
+    name = "v2test/half"
+    a = w = None
+    with tempfile.TemporaryDirectory() as tmp:
+        arch = os.path.join(tmp, "in")
+        tpath = os.path.join(arch, "tickets", "v2test", "half.json")
+        os.makedirs(os.path.dirname(tpath))
+        with open(tpath, "w") as f:          # the earlier writer's ticket
+            _json.dump({"name": name, "host": "127.0.0.1",
+                        "feed_port": feed.port, "ts": time.time(),
+                        "run": EARLIER_RUN}, f)
+        try:
+            a = sp.connect(name, input_archive=arch, backfill=True,
+                           memory=MemoryOptions(rows=400))
+            early_all = a.read_cursor(from_oldest=True)
+            early = a.read_cursor()
+            wait_for(lambda: "20 to come, up to row 39" in (a.connection_state().reason or ""),
+                     what="half of the earlier run's backfill")
+            assert a.memory_state().rows == 0 and _tvs(early_all) == []
+            # the earlier writer goes, and the writer starts again
+            feed.close()
+            os.remove(tpath)
+            w = OtherProcess("writer", name, arch, tmp)
+            w.fill(5)
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams the new run", timeout=40.0)
+            assert a.memory_state().rows == 5, a.memory_state()
+            assert a.get_newest_row_number() == 4
+            assert _tvs(early_all) == [0.0, 1.0, 2.0, 3.0, 4.0] and early_all.lost == 0
+            assert _tvs(early) == []
+            w.fill(2, start=5)
+            wait_for(lambda: a.get_newest_row_number() == 6, what="row 6")
+            assert _tvs(early) == [5.0, 6.0] and _tvs(early_all) == [5.0, 6.0]
+        finally:
+            if a is not None:
+                a.close()
+            if w is not None:
+                w.close()
+            feed.close()
+            model.close()
+
+
+@test("a reader with an output archive and a backfill: the stream in the "
+      "output archive is published when the backfill is in memory, not "
+      "before; a connection lost while the backfill arrives goes on from the "
+      "rows received, and the files hold each row once")
+def _():
+    from streaming_parquet import _tickets
+    w = sp.create_stream("v2test/heldout-model", SCHEMA, publish=True,
+                         memory=MemoryOptions(rows=400))
+    fill(w, 20)
+    feed = HeldFeed(w._ticket["feed_port"], "v2test/heldout-model", live=40,
+                    released=True)
+    name = "v2test/heldout"
+    ticket = {"name": name, "host": "127.0.0.1", "feed_port": feed.port,
+              "run": EARLIER_RUN}
+    a = None
+    with tempfile.TemporaryDirectory() as out:
+        try:
+            a = sp.connect(ticket=ticket, output_archive=out, backfill=True,
+                           memory=MemoryOptions(rows=400),
+                           parquet=ParquetOptions(checkpoint_seconds=0.05))
+            c_all = a.read_cursor(from_oldest=True)
+            wait_for(lambda: "20 to come, up to row 39" in (a.connection_state().reason or ""),
+                     what="half of the backfill")
+            assert a.connection_state().state != "streaming"
+            assert a.memory_state().rows == 0 and _tvs(c_all) == []
+            assert _tickets.get_ticket(out, name) is None, \
+                "the stream is published before its backfill is in memory"
+            feed.drop()                      # lost while the backfill arrives
+            wait_for(lambda: len(feed.asked) == 2, what="the second connection",
+                     timeout=30.0)
+            assert feed.asked == [0, 20], feed.asked
+            assert _tickets.get_ticket(out, name) is None
+            fill(w, 20, start=20)
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="streaming, with the backfill in memory")
+            t = _tickets.get_ticket(out, name)
+            assert t is not None and t["run"] == EARLIER_RUN, t
+            assert a.memory_state().rows == 40 and a.memory_state().lost_rows == 0
+            assert _tvs(c_all) == [float(i) for i in range(40)]
+            wait_for(lambda: a.get_archive_row_number() == 39, what="row 39 archived")
+            a.close()
+            a = None
+            rows, names, meta = _copy_rows(out, name)
+            assert rows.column("tv").to_pylist() == [float(i) for i in range(40)], \
+                rows.column("tv")
+            assert {m[b"sp_run"].decode() for m in meta} == {EARLIER_RUN}, meta
+        finally:
+            if a is not None:
+                a.close()
+            feed.close()
+            w.close()
+
+
 @test("a reader with an output archive whose stream took no row (an "
       "earlier writer refused its backfill), and whose writer then starts "
       "again: the stream in the output archive is of the new run")

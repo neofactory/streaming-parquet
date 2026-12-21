@@ -1061,12 +1061,17 @@ func (s *Stream) NewestRowNumber() int64 {
 
 // ConnectionState is a connected stream's link to its writer.
 //
-// State is "streaming" while rows flow. Else why they do not:
-// "archive-unreachable" (the archive cannot be read), "no-ticket" (the
-// archive has no ticket of that name: no writer yet), "waiting" (the
-// ticket is stale: the writer appears dead), "connecting",
-// "reconnecting" (the connection was lost), or "closed". Reason is the
-// same in words, for a display or a log; "" while streaming.
+// State is "streaming" when the stream is connected and its memory has
+// every row its writer had committed when the connection was made, of
+// those the reader asked for (ConnectOptions.Backfill: the whole
+// backfill; after a lost connection, the rows of the outage). Else why
+// it is not: "archive-unreachable" (the archive cannot be read),
+// "no-ticket" (the archive has no ticket of that name: no writer yet),
+// "waiting" (the ticket is stale: the writer appears dead),
+// "connecting", "reconnecting" (the connection was lost; both also
+// while the rows from before the connection arrive), or "closed".
+// Reason is the same in words, for a display or a log; "" while
+// streaming.
 type ConnectionState struct {
 	State  string
 	Reason string

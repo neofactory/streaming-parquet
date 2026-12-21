@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -172,25 +173,32 @@ func newestRow(r *ring.Ring) (Row, bool) {
 // call, one at a time; ArrowTable gives them as one table. Each read
 // cursor keeps its own place.
 //
-// It begins at the current row: the row after the newest one. On a
-// connected stream that still takes rows from before its connection
-// (ConnectOptions.Backfill) the current row is the live row, the
-// writer's next row when the connection was made: the read cursor
-// gives the rows committed from the connection on, not the backfill.
-// ReadCursorOptions.FromOldest: at the oldest row in memory. A read
-// cursor made before the stream is connected begins when it connects,
-// by the same rule.
+// Where it begins is evaluated once, when the stream is streaming: at
+// once for a cursor made while it is, else at the moment it next is. A
+// connected stream is streaming when it is connected and its memory
+// has every row its writer had committed when the connection was made
+// (ConnectOptions.Backfill: the whole backfill). Before that a read
+// cursor gives no row. It begins at the current row: the row after the
+// newest one; for a cursor that waited, the live row, the writer's
+// next row when the connection was made, so it gives every row
+// committed from the connection on and not the rows from before it.
+// ReadCursorOptions.FromOldest: at the oldest row in memory.
 //
 // Rows that the memory used again before this reader read them are
 // counted in Lost. When the writer starts again (a new run), the read
 // cursor goes on from the oldest row of the new run.
 type ReadCursor struct {
 	source     func() *ring.Ring
-	ring       *ring.Ring
 	fromOldest bool
-	hadRing    bool // it has read a ring: the next one is a new run's
-	next       int64
-	lost       int64
+	// started: where the cursor begins is evaluated (begin). The
+	// reader's goroutine may evaluate it, at the moment the stream is
+	// streaming; it writes ring and next before it sets started, and
+	// not after. The program's goroutine reads them only when started
+	// is set.
+	started atomic.Bool
+	ring    *ring.Ring
+	next    int64
+	lost    int64
 }
 
 // ReadCursorOptions says where a read cursor begins.
@@ -200,31 +208,30 @@ type ReadCursorOptions struct {
 	FromOldest bool
 }
 
-func newReadCursor(source func() *ring.Ring, fromOldest bool) *ReadCursor {
-	c := &ReadCursor{source: source, ring: source(), fromOldest: fromOldest}
-	if c.ring != nil {
-		c.hadRing = true
-		// where a read cursor begins is the core's rule
-		c.next = c.ring.ReadCursorStart(fromOldest, false, c.ring.NewestSeq()+1)
-	}
-	return c
+// begin evaluates where the cursor begins, on the ring of a stream
+// that is streaming. waited: the stream was not streaming when the
+// cursor was made. The core has the rule (arrow_ring.h:
+// ar_read_cursor_start).
+func (c *ReadCursor) begin(r *ring.Ring, waited bool) {
+	c.ring = r
+	c.next = r.ReadCursorStart(c.fromOldest, waited, r.NewestSeq()+1)
+	c.started.Store(true)
 }
 
-// current is the memory the read cursor reads now, nil with none yet.
+// current is the memory the read cursor reads now; nil while the
+// stream was never streaming since the cursor was made, and between
+// two runs of the writer.
 func (c *ReadCursor) current() *ring.Ring {
+	if !c.started.Load() {
+		return nil
+	}
 	r := c.source()
 	if r != c.ring {
 		c.ring, c.next = r, 0
-		switch {
-		case r == nil:
-		case !c.hadRing:
-			// the stream connected after this read cursor was made
-			c.next = r.ReadCursorStart(c.fromOldest, true, 0)
-		default:
+		if r != nil {
 			// a new ring (the writer started again): from its oldest row
 			c.next = r.OldestSeq()
 		}
-		c.hadRing = c.hadRing || r != nil
 	}
 	if r == nil {
 		return nil
@@ -378,17 +385,28 @@ func rowsIn(r *ring.Ring) int64 {
 func (s *Stream) NewestRow() (Row, bool) { return newestRow(s.current()) }
 
 // ReadCursor answers a read cursor on the stream's memory: the rows
-// this program has not read yet. With no options it begins at the
-// current row: the rows committed, or received, from now on; on a
-// connected stream with a backfill, "now" is the moment of the
-// connection. ReadCursorOptions{FromOldest: true} begins at the oldest
-// row in memory.
+// this program has not read yet.
+//
+// Where it begins is evaluated once, when the stream is streaming: at
+// once when it is now, else at the moment it next is
+// (ConnectionState().State == "streaming": connected, and the memory
+// has the rows from before the connection that were asked for). Before
+// that the cursor gives no row. With no options it begins at the
+// current row: the rows committed, or received, from now on; for a
+// cursor made before the stream was streaming, the rows committed from
+// the connection on. ReadCursorOptions{FromOldest: true} begins at the
+// oldest row in memory.
 func (s *Stream) ReadCursor(o ...ReadCursorOptions) *ReadCursor {
-	fromOldest := false
+	c := &ReadCursor{source: s.current}
 	for _, one := range o {
-		fromOldest = fromOldest || one.FromOldest
+		c.fromOldest = c.fromOldest || one.FromOldest
 	}
-	return newReadCursor(s.current, fromOldest)
+	if s.feed != nil {
+		s.feed.cursorMade(c) // now, or when the stream is streaming
+	} else {
+		c.begin(s.ring, false) // a stream this program writes: streaming
+	}
+	return c
 }
 
 // onlyInMemory is the count of committed rows not yet written to a file:
@@ -453,10 +471,12 @@ func (s *Stream) MemoryState() MemoryState {
 		Capacity: s.ringRows, LostRows: s.lostRows()}
 }
 
-// WaitConnected waits until a connected stream has its first
-// connection, so that the stream's columns are known, or returns an
-// error after timeout that says the state of the connection. A stream
-// this program writes is there already: nil at once.
+// WaitConnected waits until a connected stream first streams: it is
+// connected, the stream's columns are known, and its memory has the
+// rows from before the connection that were asked for
+// (ConnectOptions.Backfill: the whole backfill). It returns an error
+// after timeout that says the state of the connection. A stream this
+// program writes is there already: nil at once.
 func (s *Stream) WaitConnected(timeout time.Duration) error {
 	if s.feed == nil {
 		return nil
@@ -481,7 +501,12 @@ func (a *feed) memoryState() MemoryState {
 	out := a.out
 	a.mu.Unlock()
 	if out != nil { // the stream this reader writes in its output archive
-		return out.MemoryState()
+		st := out.MemoryState()
+		if a.current() == nil {
+			// not streaming yet: the rows that are arriving are not shown
+			st.Rows, st.RowsOnlyInMemory = 0, 0
+		}
+		return st
 	}
 	return MemoryState{Rows: rowsIn(a.current()), Capacity: a.capacity}
 }

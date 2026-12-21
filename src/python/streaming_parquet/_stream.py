@@ -298,9 +298,13 @@ class Stream:
     def connection_state(self):
         """The link to the writer of a connected stream
         (ConnectionState: state, reason); None for a stream this
-        program writes. state is "streaming" while rows flow, and
-        reason says in words why they do not. A dashboard shows it; a
-        daemon's check folds it into its own."""
+        program writes. state is "streaming" when the stream is
+        connected and memory has every row its writer had committed
+        when the connection was made, of those the reader asked for
+        (connect(backfill=True): the whole backfill; after a lost
+        connection, the rows of the outage). reason says in words why
+        it is not. A dashboard shows it; a daemon's check folds it into
+        its own."""
         if not self._connected:
             return None
         if self._closed:
@@ -941,12 +945,16 @@ class Stream:
         it for rows, or .arrow_table() for all of them as one table.
         Each read cursor keeps its own place.
 
-        It begins at the current row: the rows committed from now on.
-        On a connected stream that still takes rows from before its
-        connection (connect(backfill=True)), "now" is the moment of the
-        connection. from_oldest=True begins at the oldest row in memory.
-        since=(column, value) begins at the first row at or after that
-        value."""
+        Where it begins is evaluated once, when the stream is
+        streaming: at once when it is now, else at the moment it next
+        is (connection_state().state == "streaming": connected, and
+        memory has the rows from before the connection that were asked
+        for). Before that the cursor gives no row.
+        The default begins at the current row: the rows committed from
+        now on; for a cursor made before the stream was streaming, the
+        rows committed from the connection on. from_oldest=True begins
+        at the oldest row in memory. since=(column, value) begins at
+        the first row at or after that value."""
         return ReadCursor(self, since=since, columns=columns,
                           from_oldest=from_oldest)
 

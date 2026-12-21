@@ -114,12 +114,13 @@ A `cut()` ends the open file and archives it at once: it does not wait for the i
 | **Cut** | End the open file at the last committed row and archive it at once; the next row begins a new file. No row is skipped or written twice. |
 | **Seam** | The exact row boundary where `duckdb_all` switches from the files in the archive to live memory—no gaps, no duplicates. |
 | **Cursor** | The next row to go somewhere. A stream has four, and each is "the next row to": be read by the program (read cursor), be written to a file (file cursor), reach the local dir (local dir cursor), reach the archive (archive cursor). The file cursor is never behind the local dir cursor or the archive cursor; the read cursor is independent of the other three. |
-| **Read cursor** | The next row a program reads from a stream's memory (`read_cursor()`). Each read cursor keeps its own place. A new one begins at the current row; `from_oldest=True` begins at the oldest row in memory. |
+| **Read cursor** | The next row a program reads from a stream's memory (`read_cursor()`). Each read cursor keeps its own place. A new one begins at the current row; `from_oldest=True` begins at the oldest row in memory. Where it begins is evaluated once, when the stream is streaming: at once when it is, else at the moment it next is. |
 | **File cursor** | The next row to be written to a file. It is the running process's own number: the rows before it are in a written piece of a file or in a checkpoint. |
 | **Local dir cursor** | The next row to reach the local dir, for a stream that has one: `get_local_dir_row_number()` + 1. |
 | **Archive cursor** | The next row to reach the archive: `get_archive_row_number()` + 1. The ticket holds it (`archived_row`), and after a restart the catalog's files give it again: a connected stream with an output archive that starts again while its writer runs on writes its files from there. |
 | **Backfill** | The rows a writer still holds in memory from before a reader connected. `connect(backfill=True)` asks for them. |
-| **Live row** | The writer's next row at the moment a reader's connection was made. The rows before it are the backfill. A read cursor made before the connection, or while the backfill still arrives, begins at it. |
+| **Live row** | The writer's next row at the moment a reader's connection was made. The rows before it are the backfill. A read cursor made while the stream is not streaming begins at it. |
+| **Streaming** | The state of a connected stream that is connected to its writer and has in memory every row up to the live row: the rows from before the connection that it asked for (a backfill; after a lost connection, the rows of the outage). `connection_state().state` says it. Before a stream first streams a run, the program sees no row of that run. |
 | **Catalog** | Per-stream DuckLake catalog in a SQLite file (`catalog.sqlite`) indexing finished `.parquet` files with min/max stats for file skipping. |
 
 ### Methods
@@ -128,7 +129,7 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 
 **Module**
 - `create_stream(name, schema, archive, local_dir, memory, parquet, publish)` — create and own a stream (one writer per stream). Returns a `Stream`. `parquet=None` writes no files until a `start_parquet`; `publish=False` makes an internal stream.
-- `connect(name, input_archive, memory, columns, output_archive, parquet, backfill)` — connect to a stream for reading. Returns a `Stream` too: the same read calls, and its write calls are an error. In the program that writes the stream it reads the writer's ring in place, with no copy; else the writer's live feed sends the rows. A stream connected before its writer starts waits for it; a path whose folder does not exist is an error at once. A reader that loses its connection asks for the row after the rows it has when it connects again, so it has no gap when the writer still holds those rows. With `output_archive`, the connected stream is the stream's writer in that second archive. A reader asks its writer for the earliest row that anything in its process needs: by default the writer's next row; with `backfill=True` the rows the writer still holds in memory from before the connection, as far back as it has them (they are in the reader's memory for `arrow_table()` and the views; a read cursor still begins at the current row). `backfill=True` needs a writer whose library sends its live row: an earlier one is refused, and `connection_state().reason` says so.
+- `connect(name, input_archive, memory, columns, output_archive, parquet, backfill)` — connect to a stream for reading. Returns a `Stream` too: the same read calls, and its write calls are an error. In the program that writes the stream it reads the writer's ring in place, with no copy; else the writer's live feed sends the rows. A stream connected before its writer starts waits for it; a path whose folder does not exist is an error at once. A reader that loses its connection asks for the row after the rows it has when it connects again, so it has no gap when the writer still holds those rows. With `output_archive`, the connected stream is the stream's writer in that second archive. A reader asks its writer for the earliest row that anything in its process needs: by default the writer's next row; with `backfill=True` the rows the writer still holds in memory from before the connection, as far back as it has them (they are in the reader's memory for `arrow_table()` and the views; a read cursor still begins at the current row). The stream is streaming only when those rows are in memory: until then the program sees no row of the run, `connection_state().reason` says how many rows are to come, and a reader with an output archive has not published its stream. `backfill=True` needs a writer whose library sends its live row: an earlier one is refused, and `connection_state().reason` says so.
 - `list_streams(archive)` — list stream names with a ticket in the archive.
 - `create_playback_stream(name, parquet_path, ...)` — replay a recorded `.parquet` file as a live stream.
 - `cut(label)` / `start_parquet(label, options)` / `stop_parquet()` — roll, start, or pause the writing of files across all local streams.
@@ -156,7 +157,7 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 
 **Reading (every `Stream`)**
 - `newest_row()` — read the latest committed row in memory.
-- `read_cursor(since, columns, from_oldest)` — a read cursor: iterate the rows not read yet (or grab them as an Arrow table with `.arrow_table()`). It begins at the current row; `from_oldest=True` begins at the oldest row in memory, and `since=(column, value)` at the first row at or after that value. Each read cursor keeps its own place. Until 2026-12 the call was `cursor()`.
+- `read_cursor(since, columns, from_oldest)` — a read cursor: iterate the rows not read yet (or grab them as an Arrow table with `.arrow_table()`). It begins at the current row; `from_oldest=True` begins at the oldest row in memory, and `since=(column, value)` at the first row at or after that value. Where it begins is evaluated once, when the stream is streaming: at once when it is now, else at the moment it next is, and until then the read cursor gives no row. A read cursor that waited begins by the same three rules; its current row is the live row, so it gives every row committed from the connection on. Each read cursor keeps its own place. Until 2026-12 the call was `cursor()`.
 - `arrow_table(columns, rows, since)` — zero-copy PyArrow `Table` over memory.
 - `duckdb_live(con)` — live DuckDB view over memory only: at most the
   newest three quarters of the ring's capacity (a query does not hold the
@@ -169,7 +170,7 @@ These are the Python names. Go has the same concepts: see [Python and Go: the sa
 - `local_dir_state()` / `archive_state()` / `memory_state()` — one state for each place the rows can be: a write fault in the local dir, a fault or a backlog (`not_archived`) of the archive, and what memory holds (with `lost_rows`). A state is `None` when the stream has no such place.
 - `get_newest_row_number()` / `get_local_dir_row_number()` / `get_archive_row_number()` — the number of the last row committed, of the newest row in the local dir, and of the newest row in the archive. A program that must acknowledge its input only when the row is safe compares them.
 - `get_in_progress_parquet_file()` — the name of the file open right now, or `None`.
-- `connection_state()` — a connected stream's link to its writer: `state` (`"streaming"`, or why not: `"no-ticket"`, `"waiting"`, `"connecting"`, `"reconnecting"`, `"archive-unreachable"`, `"closed"`) and `reason`, the same in plain words. `None` on a stream this program writes.
+- `connection_state()` — a connected stream's link to its writer: `state` (`"streaming"`: connected, with the rows from before the connection that the reader asked for in memory; or why not: `"no-ticket"`, `"waiting"`, `"connecting"`, `"reconnecting"`, `"archive-unreachable"`, `"closed"`) and `reason`, the same in plain words. `None` on a stream this program writes.
 
 ## Python and Go: the same shape
 
@@ -203,7 +204,7 @@ The rule: the two languages have the same concepts, the same words and the same 
 | A read cursor from the oldest row in memory | `s.read_cursor(from_oldest=True)` | `s.ReadCursor(streaming.ReadCursorOptions{FromOldest: true})` |
 | One value of a row | `row.x` | `v, null, err := row.F64(x)` |
 | A connected stream's link to its writer, and why it is not streaming | `s.connection_state()`: `.state`, `.reason`; `None` on a stream this program writes | `s.ConnectionState()`: `.State`, `.Reason`; `nil` on a stream this program writes |
-| Wait for a connected stream's first connection | poll `s.connection_state().state` | `s.WaitConnected(timeout)` |
+| Wait until a connected stream first streams | poll `s.connection_state().state` | `s.WaitConnected(timeout)` |
 | DuckDB views | `duckdb_live`, `duckdb_archive`, `duckdb_all` | none: a Go program queries the archive with DuckDB directly |
 | List the streams | `sp.list_streams(archive)` | `streaming.ListStreams(archive)` |
 | Log lines | logger `streaming_parquet`; `sp.log_to_file(path)` | `streaming.SetLogger(logger)`, a `*slog.Logger` |
