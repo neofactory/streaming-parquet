@@ -148,6 +148,13 @@ class ParquetWriter:
         self._ckpt_sink = {}
         self.catalog = None             # _catalog.Catalog, set by create_stream
         self._ticket_catalog = None     # the catalog version the ticket names
+        # The newest row of this run that the archive held before this
+        # process: None until the catalog's first pass, then -1 for
+        # none. Only a reader with an output archive that started again
+        # while its writer ran on finds rows of its run there; its files
+        # go on from the row after (wait_resume_row).
+        self.resume_row = None
+        self._resume_known = threading.Event()
         self.on_ticket = None           # the stream's "write the ticket now"
         self._archive_recovered = False # the archive's half of the recovery
                                         # at a start runs on the first archive pass
@@ -417,8 +424,23 @@ class ParquetWriter:
                     if n in names and self._archive.listed(n)]
             etag = self.catalog.etag if self.catalog is not None else None
             newer = etag != self._ticket_catalog
+            if self.resume_row is None:
+                # the first pass: what this version lists of this run is
+                # from before this process. The ticket says the archive
+                # holds those rows in the step that names the version: a
+                # view does not take them from a ring too.
+                row = (self.catalog.archived_row(self._run)
+                       if self.catalog is not None else -1)
+                if row >= 0:
+                    self._archive.holds(row)
+                    if self._archive_sink is None:
+                        # the writer writes straight into the archive
+                        self.written_row = max(self.written_row, row)
+                    newer = True
+                self.resume_row = row
             self._archive.catalog(etag)
             self._ticket_catalog = etag
+        self._resume_known.set()
         if not done and not newer:
             return
         if self.on_ticket is not None and not self.on_ticket():
@@ -428,6 +450,26 @@ class ParquetWriter:
         with self._archive_lock:
             self._archive.dropped()
         self.discard_due()
+
+    def wait_resume_row(self, stopped):
+        """The newest row of this run that the archive held before this
+        process; -1 for none. It is known after the catalog's first
+        pass, which this waits for. Raises when that pass fails, with
+        the catalog's reason, and when `stopped()` turns true (the
+        caller is closing). A writer with no catalog: -1."""
+        cat = self.catalog
+        if cat is None:
+            return -1
+        while not self._resume_known.wait(0.1):
+            if stopped():
+                raise RuntimeError("closed before the catalog was read")
+            if cat.error is not None:
+                raise RuntimeError(
+                    f"the catalog of {cat.folder} could not be read, so "
+                    f"the rows of this run that the archive holds are "
+                    f"not known: {cat.error}")
+            cat.poke()
+        return self.resume_row
 
     def discard_due(self):
         """Delete the checkpoints of files the ticket dropped at least

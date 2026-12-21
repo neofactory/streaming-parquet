@@ -1155,6 +1155,16 @@ int sp_catalog_lists(const SpCatalog *c, const char *path) {
         "AND end_snapshot IS NULL", path) > 0;
 }
 
+int64_t sp_catalog_archived_row(const SpCatalog *c, const char *run) {
+    if (!c || !run) return -1;
+    /* cat_int answers 0 for no row: the sum is 1 or more for a file */
+    return cat_int((SpCatalog *)c, NULL,
+        "SELECT coalesce(max(sf.first_row + df.record_count), 0) FROM sp_file sf "
+        "JOIN ducklake_data_file df ON df.data_file_id = sf.data_file_id "
+        "WHERE sf.run = %Q AND sf.first_row IS NOT NULL "
+        "AND df.end_snapshot IS NULL", run) - 1;
+}
+
 int64_t sp_catalog_files(const SpCatalog *c) {
     if (!c) return 0;
     return cat_int((SpCatalog *)c, NULL,

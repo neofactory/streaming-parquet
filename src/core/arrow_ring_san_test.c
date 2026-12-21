@@ -66,7 +66,7 @@ static int is_ipc_message(const void *schema, int64_t n) {
 
 /* Rows [lo, lo + n) of src, appended to dst at row number `at`. */
 static int feed(ArRing *src, ArRing *dst, int64_t lo, int64_t n, int64_t at) {
-  ArChunkCursor *cur = NULL;
+  ArChunks *cur = NULL;
   struct ArrowArray batch;
   int64_t first = -1;
   int st = ar_chunks_open(src, lo, lo + n, n, &cur, &R);
@@ -111,7 +111,7 @@ static void *race_writer(void *arg) {
         if (st == REPORT_OK) st = ar_set_i64(w->src, 0, next + i, &rep);
       }
       if (st == REPORT_OK) st = ar_commit(w->src, NULL, &rep);
-      ArChunkCursor *cur = NULL;
+      ArChunks *cur = NULL;
       struct ArrowArray batch;
       if (st == REPORT_OK)
         st = ar_chunks_open(w->src, src_first, src_first + n, n, &cur, &rep);
@@ -641,23 +641,31 @@ static void feed_tests(void) {
     ar_ring_free(tiny);
   }
 
-  /* The row a reader asks for: with no ring the writer's next row, and
-   * with a ring that ring's next row. A reader that was away asks for
-   * the row after the rows it has, and gets the rows it missed. A row
-   * the writer has not written yet is refused: this writer started
-   * again, and the reader's rows are an earlier run's. */
+  /* The row a reader asks for: the earliest row it needs. With a ring
+   * that took a feed, that ring's next row: a reader that was away
+   * asks for the row after the rows it has, and gets the rows it
+   * missed. With no row yet: row 0 for a backfill, else the row its
+   * files go on from, else the writer's next row. A row the writer has
+   * not written yet is refused: this writer started again, and the
+   * reader's rows are an earlier run's. */
   {
-    CHECK(ar_feed_first_row(NULL) == -1, "feed: a reader with no ring asks "
-          "for the writer's next row");
+    CHECK(ar_feed_first_row(NULL, 0, -1) == -1, "feed: a reader with no ring "
+          "asks for the writer's next row");
+    CHECK(ar_feed_first_row(NULL, 1, -1) == 0 && ar_feed_first_row(NULL, 1, 40) == 0,
+          "feed: a backfill asks for row 0");
+    CHECK(ar_feed_first_row(NULL, 0, 40) == 40, "feed: the row the files go on from");
     ArRing *again = mixed_ring(64, 0);
-    CHECK(ar_feed_first_row(again) == 0, "feed: a new ring's next row is 0");
+    CHECK(ar_feed_first_row(again, 0, -1) == -1 && ar_feed_first_row(again, 0, 40) == 40 &&
+          ar_feed_first_row(again, 1, 40) == 0 && ar_feed_live_row(again) == -1,
+          "feed: a ring that took no feed yet asks as no ring does");
     ArFeed *one = open_feed(w, next - 20, NULL, 0, 0, REPORT_OK);
     drain(one, again, 1, NULL);
     ar_feed_close(one);              /* the connection is lost here */
-    CHECK(ar_feed_first_row(again) == next, "feed: the reader's next row");
+    CHECK(ar_feed_first_row(again, 0, -1) == next && ar_feed_first_row(again, 1, 3) == next,
+          "feed: the reader's next row, whatever else it needs");
     for (int i = 0; i < 5; i++) mixed_row(w, next + i);
     OK(ar_commit(w, NULL, &R), w, "feed: commit");
-    ArFeed *two = open_feed(w, ar_feed_first_row(again), NULL, 0, 0, REPORT_OK);
+    ArFeed *two = open_feed(w, ar_feed_first_row(again, 0, -1), NULL, 0, 0, REPORT_OK);
     next += 5;
     CHECK(drain(two, again, 1, NULL) == 1 && ar_oldest_seq(again) == next - 25 &&
           ar_newest_seq(again) == next - 1 &&
@@ -685,11 +693,26 @@ static void feed_tests(void) {
     void *kept = malloc((size_t)hello_len);   /* the feed's buffer is reused */
     memcpy(kept, hello, (size_t)hello_len);
     hello = kept;
-    OK(ar_feed_begin(fresh, hello, hello_len, &R), fresh, "feed: begin");
+    OK(ar_feed_begin(fresh, hello, hello_len, 0, &R), fresh, "feed: begin");
     CHECK(R.lines == 0, "feed: a new ring that begins at the writer's row "
           "says nothing of a gap");
-    CHECK(ar_feed_first_row(fresh) == next && ar_newest_seq(fresh) == next - 1,
+    CHECK(ar_feed_first_row(fresh, 0, -1) == next && ar_newest_seq(fresh) == next - 1,
           "feed: a new ring begins at the row the HELLO names");
+    CHECK(ar_feed_first_row(fresh, 1, 5) == next, "feed: a ring that took a "
+          "feed asks for its next row, before a row arrived");
+    /* a feed from the writer's next row: its live row is its first row */
+    ArFeedHeader hh;
+    OK(ar_feed_header(hello, &hh, &R), fresh, "feed: the HELLO's header");
+    CHECK(hh.row == next && hh.live_row == next && hh.rows == 0 &&
+          ar_feed_live_row(fresh) == next, "feed: the live row of a feed "
+          "from the writer's next row");
+    /* a new read cursor: the live row for one made before the ring;
+     * else the row after the newest, or the live row when that is later */
+    CHECK(ar_read_cursor_start(fresh, 0, 1, 0) == next &&
+          ar_read_cursor_start(fresh, 0, 0, next - 3) == next &&
+          ar_read_cursor_start(fresh, 0, 0, next + 2) == next + 2 &&
+          ar_read_cursor_start(fresh, 1, 0, next + 2) == ar_oldest_seq(fresh) &&
+          ar_read_cursor_start(NULL, 0, 0, 7) == 0, "feed: where a read cursor begins");
     ArFeed *down = open_feed(fresh, next, NULL, 0, 0, REPORT_OK);
     CHECK(down != NULL, "feed: a feed on the new ring for the writer's next row");
     ar_feed_close(down);
@@ -700,11 +723,72 @@ static void feed_tests(void) {
           ar_newest_seq(fresh) == next - 1 &&
           rows_differ(w, fresh, next - 1, next) == 0, "feed: the first row after the HELLO");
     /* a HELLO at the ring's next row, or below it, changes nothing */
-    OK(ar_feed_begin(fresh, hello, hello_len, &R), fresh, "feed: begin again");
-    CHECK(ar_feed_first_row(fresh) == next, "feed: a HELLO below the ring's next row");
+    OK(ar_feed_begin(fresh, hello, hello_len, 0, &R), fresh, "feed: begin again");
+    CHECK(ar_feed_first_row(fresh, 0, -1) == next, "feed: a HELLO below the ring's next row");
     free(kept);
     ar_feed_close(hf);
     ar_ring_free(fresh);
+  }
+
+  /* A backfill: the reader asks for row 0 and its ring takes the rows
+   * the writer still holds. The HELLO's live row is the writer's next
+   * row, so a read cursor made before the ring begins there and does
+   * not give the backfill. A HELLO from a writer of before the live row
+   * (flags 0, bytes 32..39 0) is read; a backfill from it is refused. */
+  {
+    ArRing *back = mixed_ring(64, 0);
+    ArFeed *bf = open_feed(w, ar_feed_first_row(NULL, 1, -1), NULL, 0, 0, REPORT_OK);
+    const void *hello = NULL;
+    int64_t hello_len = 0;
+    OK(ar_feed_hello(bf, 1, &hello, &hello_len, &R), NULL, "backfill: hello");
+    uint8_t *kept = malloc((size_t)hello_len);
+    memcpy(kept, hello, (size_t)hello_len);
+    ArFeedHeader hh;
+    OK(ar_feed_header(kept, &hh, &R), back, "backfill: the HELLO's header");
+    CHECK(hh.row == 0 && hh.live_row == next, "backfill: the feed begins at "
+          "the row asked for, and its live row is the writer's next row");
+    OK(ar_feed_begin(back, kept, hello_len, 1, &R), back, "backfill: begin");
+    CHECK(ar_feed_live_row(back) == next, "backfill: the ring keeps the live row");
+    CHECK(drain(bf, back, 1, NULL) >= 1 && ar_newest_seq(back) == next - 1 &&
+          ar_oldest_seq(back) > 0 && ar_oldest_seq(back) < next - 1 &&
+          rows_differ(w, back, ar_oldest_seq(back), next) == 0,
+          "backfill: the reader's ring has the rows the writer still held");
+    CHECK(ar_read_cursor_start(back, 0, 1, 0) == next &&
+          ar_read_cursor_start(back, 0, 0, ar_newest_seq(back) + 1) == next &&
+          ar_read_cursor_start(back, 1, 1, 0) == ar_oldest_seq(back),
+          "backfill: a read cursor begins at the live row, or at the oldest "
+          "row when asked");
+    ar_feed_close(bf);
+    /* the same HELLO as a writer of before the live row made it */
+    kept[6] = 0;
+    memset(kept + 32, 0, 8);
+    memset(kept + 12, 0, 4);
+    uint32_t crc = ar_test_crc32(kept, hello_len);
+    memcpy(kept + 12, &crc, 4);
+    OK(ar_feed_header(kept, &hh, &R), back, "backfill: an earlier writer's header");
+    CHECK(hh.live_row == -1 && hh.row == 0, "backfill: an earlier writer's "
+          "HELLO says no live row");
+    ArRing *old = mixed_ring(64, 0);
+    CHECK(ar_feed_begin(old, kept, hello_len, 1, &R) == REPORT_UNSUPPORTED &&
+          strstr(R.error, "backfill") != NULL && ar_feed_first_row(old, 0, -1) == -1,
+          "backfill: refused when the writer does not say its live row, and "
+          "the ring took no feed");
+    OK(ar_feed_begin(old, kept, hello_len, 0, &R), old, "backfill: an earlier "
+       "writer's HELLO with no backfill");
+    CHECK(ar_feed_live_row(old) == -1 && ar_read_cursor_start(old, 0, 1, 0) == ar_oldest_seq(old),
+          "backfill: with no live row a read cursor made before the ring "
+          "begins at the ring's oldest row");
+    /* a live row below the feed's first row is not a HELLO */
+    kept[6] = 1;
+    kept[16] = 9;                       /* the feed begins at row 9 */
+    memset(kept + 32, 0, 8);
+    kept[32] = 3;                       /* and its live row is 3 */
+    CHECK(ar_feed_header(kept, &hh, &R) == REPORT_REFUSED &&
+          strstr(R.error, "live row") != NULL, "backfill: a live row below "
+          "the feed's first row is refused");
+    free(kept);
+    ar_ring_free(old);
+    ar_ring_free(back);
   }
 
   /* A row number that no ring has. A header with one is refused, and a
@@ -1055,7 +1139,7 @@ int main(void) {
     OK(ar_commit(src, NULL, &R), src, "gap commit");
     int64_t at[] = { 0, 100 };      /* rows 0..3 at 0, rows 4..7 at 100 */
     for (int k = 0; k < 2; k++) {
-      ArChunkCursor *cur = NULL;
+      ArChunks *cur = NULL;
       OK(ar_chunks_open(src, k * 4, k * 4 + 4, 4, &cur, &R), src, "gap open");
       struct ArrowArray batch;
       int64_t first = -1;

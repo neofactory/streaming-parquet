@@ -89,14 +89,16 @@ int sp_writes_set_options(SpWrites *w, int64_t row_group_rows,
                           const double *checkpoint_seconds,
                           Report *report);
 void sp_writes_start(SpWrites *w, int64_t committed);
+void sp_writes_resume(SpWrites *w, int64_t first_row, int64_t archived_row,
+                      int64_t *hole);
 void sp_writes_stop(SpWrites *w);
 int sp_writes_due(const SpWrites *w, int64_t committed);
 int sp_writes_commit(SpWrites *w, int64_t committed, int *begins);
 void sp_writes_plan(SpWrites *w, int force_row_group, int64_t lo,
                     int64_t hi, SpWrite *out);
 int sp_writes_on(const SpWrites *w);
-int64_t sp_writes_cursor(const SpWrites *w);
-int64_t sp_writes_planned(const SpWrites *w);
+int64_t sp_writes_group_start(const SpWrites *w);
+int64_t sp_writes_file_cursor(const SpWrites *w);
 int64_t sp_writes_lost(const SpWrites *w);
 typedef struct SpArchive SpArchive;
 int sp_archive_new(double keep_seconds, SpArchive **out, Report *report);
@@ -114,6 +116,7 @@ int sp_archive_archived(SpArchive *s, const char *file, int64_t version,
 int sp_archive_finished(SpArchive *s, const char *file, Report *report);
 int sp_archive_awaits(SpArchive *s, const char *file, Report *report);
 int sp_archive_listed(SpArchive *s, const char *file);
+void sp_archive_holds(SpArchive *s, int64_t row);
 int sp_archive_catalog(SpArchive *s, const char *version, Report *report);
 int sp_archive_dropped(SpArchive *s);
 const char *sp_archive_due(const SpArchive *s, int32_t index);
@@ -179,6 +182,7 @@ int sp_catalog_open(const uint8_t *bytes, size_t len, const char *data_path,
                     SpCatalog **out, Report *report);
 void sp_catalog_free(SpCatalog *c);
 int sp_catalog_lists(const SpCatalog *c, const char *path);
+int64_t sp_catalog_archived_row(const SpCatalog *c, const char *run);
 int64_t sp_catalog_files(const SpCatalog *c);
 int sp_catalog_file(const SpCatalog *c, int64_t index, char **out,
                     Report *report);
@@ -465,6 +469,7 @@ class Writes:
         self._w = ffi.gc(out[0], lib.sp_writes_free)
         self._out = ffi.new("SpWrite *")
         self._begins = ffi.new("int *")
+        self._hole = ffi.new("int64_t *")
         self.set_options(row_group_rows, row_group_seconds, checkpoint_seconds)
 
     def set_options(self, row_group_rows, row_group_seconds, checkpoint_seconds):
@@ -478,6 +483,16 @@ class Writes:
 
     def start(self, committed):
         lib.sp_writes_start(self._w, committed)
+
+    def resume(self, first_row, archived_row):
+        """Turn the plan on for files that go on from an earlier
+        process's: at the later of `first_row` (the first row the host
+        has) and the row after `archived_row` (the newest row of this
+        run the archive holds already; -1: none). Returns the count of
+        rows between the two that are not to be had: a hole in the
+        files, counted as lost."""
+        lib.sp_writes_resume(self._w, first_row, archived_row, self._hole)
+        return self._hole[0]
 
     def stop(self):
         lib.sp_writes_stop(self._w)
@@ -501,12 +516,14 @@ class Writes:
         return bool(lib.sp_writes_on(self._w))
 
     @property
-    def cursor(self):
-        return lib.sp_writes_cursor(self._w)
+    def group_start(self):
+        """The first row not yet planned as a row group."""
+        return lib.sp_writes_group_start(self._w)
 
     @property
-    def planned(self):
-        return lib.sp_writes_planned(self._w)
+    def file_cursor(self):
+        """The file cursor: the next row to be written to a file."""
+        return lib.sp_writes_file_cursor(self._w)
 
     @property
     def lost(self):
@@ -565,6 +582,13 @@ class Archive:
         """True when the file was awaiting its catalog: it leaves the
         ticket."""
         return bool(lib.sp_archive_listed(self._s, file.encode()))
+
+    def holds(self, row):
+        """The archive holds this run's rows up to `row` from before
+        this process, in files the catalog lists: the newest archived
+        row moves up to it. In the same step as catalog() for the
+        version that lists those files."""
+        lib.sp_archive_holds(self._s, row)
 
     def catalog(self, version):
         """The catalog version the ticket names from now on; in the same
@@ -869,6 +893,11 @@ class Catalog:
 
     def lists(self, path):
         return bool(lib.sp_catalog_lists(self._c, path.encode()))
+
+    def archived_row(self, run):
+        """The newest row of the run `run` in the files the catalog
+        lists; -1 when it lists none of that run."""
+        return lib.sp_catalog_archived_row(self._c, str(run).encode())
 
     def files(self):
         """The full paths of the files the catalog lists."""

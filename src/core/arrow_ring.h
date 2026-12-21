@@ -2,7 +2,7 @@
  *
  * A recycling builder over column-major ring storage. Writers fill
  * mutable slots; commit freezes them; frozen regions are honest
- * zero-copy Arrow data, because pins prevent the write cursor from
+ * zero-copy Arrow data, because pins prevent the writer from
  * recycling a region while anyone holds it.
  *
  * Boundary language: the Arrow C Data Interface. Schemas come in as
@@ -339,7 +339,7 @@ void ar_recordset_release(ArRecordSet *rs);
  * forget publish paths. Call exactly one of release/detach. */
 void ar_recordset_detach(ArRecordSet *rs);
 
-/* ---- read side: chunk cursor (a pin per chunk, nothing between) --------- */
+/* ---- read side: chunks (a pin per chunk, nothing between) --------------- */
 
 /* A chunkwise read of [lo, hi), for a consumer that pulls batches one at
  * a time (a DuckDB scan). Nothing is pinned at open. The range is fixed
@@ -354,12 +354,12 @@ void ar_recordset_detach(ArRecordSet *rs);
  * writer recycled before the read reached it ends the read with
  * REPORT_STALE naming the rows: the read was lapped. At the end `out`
  * has release == NULL. *first_seq is the batch's first row. */
-typedef struct ArChunkCursor ArChunkCursor;
+typedef struct ArChunks ArChunks;
 int  ar_chunks_open(ArRing *ring, int64_t lo, int64_t hi,
-                    int64_t chunk_rows, ArChunkCursor **out, Report *report);
-int  ar_chunks_next(ArChunkCursor *cursor, struct ArrowArray *out,
+                    int64_t chunk_rows, ArChunks **out, Report *report);
+int  ar_chunks_next(ArChunks *chunks, struct ArrowArray *out,
                     int64_t *first_seq, Report *report);
-void ar_chunks_free(ArChunkCursor *cursor);
+void ar_chunks_free(ArChunks *chunks);
 
 /* ---- the live feed: a ring's rows as messages for a reader's ring -------
  *
@@ -378,31 +378,44 @@ void ar_chunks_free(ArChunkCursor *cursor);
  *   bytes  0..3   "SPLF"
  *          4      the version, AR_FEED_VERSION
  *          5      the kind (ArFeedKind)
- *          6..7   0
+ *          6      flags, by kind (HELLO, below); 0 in the other kinds
+ *          7      0
  *          8..11  the length of the body in bytes
  *          12..15 the CRC-32 (zlib's) of the header with these four
  *                 bytes 0, and the body
  *          16..23 a row number (below, by kind); -1 for none
  *          24..31 the writer's ticket revision
- *          32..35 the count of rows
+ *          32..35 the count of rows (ROWS)
  *          36..39 0
+ *          32..39 in a HELLO whose flags have bit 0: its live row
  *
  * The kinds, in the order of a connection:
  *
  *   REQUEST  reader to writer, once. The header's row: the first row
  *            the reader wants; -1 for "begin at the writer's next row".
- *            A reader asks for the row after the rows it has
- *            (ar_feed_first_row), so a reader that connects again gets
- *            the rows it missed, when the writer still holds them. A
- *            row above the writer's next row is refused: no writer
- *            takes a row back, so this writer started again and the
- *            reader's rows are an earlier run's.
+ *            A reader asks for the earliest row it needs
+ *            (ar_feed_first_row): the row after the rows it has, so a
+ *            reader that connects again gets the rows it missed; with
+ *            no row yet, row 0 for a backfill (every row the writer
+ *            still holds), or the row its files go on from. The writer
+ *            sends from that row, or from the oldest row a feed sends
+ *            (THE MARGIN) when that is later. A row above the writer's
+ *            next row is refused: no writer takes a row back, so this
+ *            writer started again and the reader's rows are an earlier
+ *            run's.
  *            Body: the stream's name, the count of columns wanted
  *            (2 bytes; 0 for all), and each column's name. A text is a
  *            2-byte length and its bytes.
  *   HELLO    writer to reader, once. The header's row: the row the feed
  *            begins at; a reader's new ring begins there too
- *            (ar_feed_begin). Body: the count of the feed's leaves (4 bytes);
+ *            (ar_feed_begin). Its live row (flags bit 0, bytes 32..39):
+ *            the writer's next row when it opened the feed. The rows
+ *            before it were committed before this connection; a new
+ *            read cursor of the reader begins at it. A writer from
+ *            before the live row sends flags 0 and these bytes 0; its
+ *            reader does not know the live row, and a backfill from it
+ *            is refused (ar_feed_begin). A reader from before the live
+ *            row does not read these bytes. Body: the count of the feed's leaves (4 bytes);
  *            for each leaf 12 bytes (kind, flags, class, 0, the item
  *            size and the width as 4 bytes each); the length of the
  *            schema (4 bytes) and the schema: an Arrow IPC schema
@@ -511,6 +524,7 @@ typedef struct {
   int64_t row;
   int64_t revision;
   int64_t rows;
+  int64_t live_row;         /* a HELLO's; -1 when its writer does not say */
 } ArFeedHeader;
 
 /* Read a header: AR_FEED_HEADER_BYTES at `header`. REPORT_REFUSED when
@@ -524,10 +538,37 @@ void ar_feed_free(void *message);
 
 /* -- the reader's side -- */
 
-/* The row a reader asks for in its REQUEST. With the ring it has from
- * an earlier connection to this run of the writer: that ring's next
- * row. With no ring yet (NULL): -1, the writer's next row. */
-int64_t ar_feed_first_row(const ArRing *ring);
+/* The row a reader asks for in its REQUEST: the earliest row that
+ * anything in its process needs from the writer.
+ *
+ * With a ring that took a feed of this run of the writer
+ * (ar_feed_begin): that ring's next row. The rows before it are in the
+ * ring.
+ * With no ring yet (NULL), or a ring that took no feed yet:
+ *   backfill              row 0: every row the writer still holds
+ *   else needed_row >= 0  that row: the row the reader's files go on
+ *                         from (a reader with an output archive)
+ *   else                  -1: the writer's next row. */
+int64_t ar_feed_first_row(const ArRing *ring, int backfill,
+                          int64_t needed_row);
+
+/* The live row of the feed the ring took last (HELLO, above); -1 when
+ * its writer did not say, and for a ring that took no feed. */
+int64_t ar_feed_live_row(const ArRing *ring);
+
+/* The row a new read cursor of `ring` begins at.
+ *   from_oldest   the oldest row the ring holds
+ *   before_ring   the cursor was made before the ring was (a reader not
+ *                 yet connected): the live row, so the cursor gives the
+ *                 rows committed from the connection on and not a
+ *                 backfill; the ring's oldest row when the writer did
+ *                 not say its live row
+ *   else          next_row (the row after the newest row the host
+ *                 shows), or the live row when that is later: a reader
+ *                 that still takes the rows from before its connection.
+ * A NULL ring: 0. */
+int64_t ar_read_cursor_start(const ArRing *ring, int from_oldest,
+                             int before_ring, int64_t next_row);
 
 /* The REQUEST message in *out (ar_feed_free it). columns: the top-level
  * columns wanted, in the order wanted; n_columns 0 for all of them. */
@@ -549,13 +590,16 @@ int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
 
 /* The reader's ring takes the feed of a HELLO: ar_feed_check, and then
  * the ring's next row is the row the feed begins at, when that is above
- * it. So a new ring begins where its writer is, before the first row
+ * it. So a new ring begins where its feed does, before the first row
  * arrives: ar_feed_first_row and a feed that another process opens on
  * this ring (a reader with an output archive serves one) see the row
- * numbers that the rows will have. The writer's thread of the reader's
- * ring calls this: one thread. */
+ * numbers that the rows will have. The ring keeps the HELLO's live row
+ * (ar_feed_live_row). backfill: the reader asked for one;
+ * REPORT_UNSUPPORTED when the HELLO does not say its live row (a writer
+ * from before it). The writer's thread of the reader's ring calls
+ * this: one thread. */
 int ar_feed_begin(ArRing *ring, const void *hello, int64_t len,
-                  Report *report);
+                  int backfill, Report *report);
 
 /* Put the rows of a ROWS message into the reader's ring, at the row
  * numbers the message gives, and commit them. A message with no rows

@@ -182,7 +182,7 @@ def _():
         assert x.get_newest_row_number() == 19
         assert x.arrow_table(rows=5).column("tv").to_pylist() == [15.0, 16.0, 17.0, 18.0, 19.0]
         assert x.memory_state().rows >= 10
-    c = [x.cursor() for x in (s, local, fed)]
+    c = [x.read_cursor() for x in (s, local, fed)]
     fill(s, 3, start=20)
     wait_for(lambda: fed.get_newest_row_number() == 22, what="three more rows")
     for cur in c:
@@ -792,7 +792,7 @@ def _():
     s = sp.create_stream("v2test/cursor", SCHEMA, memory=MemoryOptions(rows=32))
     fill(s, 10)
     a = sp.connect("v2test/cursor")
-    c = a.cursor()                       # starts at the newest row
+    c = a.read_cursor()                       # starts at the newest row
     assert [r.tv for r in c] == []
     fill(s, 5, start=10)
     assert [r.tv for r in c] == [10.0, 11.0, 12.0, 13.0, 14.0]
@@ -807,10 +807,10 @@ def _():
     got = [r.tv for r in c]
     assert c.lost > 0 and got[-1] == 77.0 and got[0] == 78.0 - len(got), (c.lost, got[:3])
     # since: start at the first row at or after a value, as far back as memory holds
-    c2 = s.cursor(since=('tv', 70.0))
+    c2 = s.read_cursor(since=('tv', 70.0))
     assert [r.tv for r in c2][:3] == [70.0, 71.0, 72.0]
     # since a value not yet reached: the cursor begins with the next row
-    c3 = s.cursor(since=('tv', 1000.0))
+    c3 = s.read_cursor(since=('tv', 1000.0))
     fill(s, 2, start=1000)
     assert [r.tv for r in c3] == [1000.0, 1001.0]
 
@@ -965,13 +965,17 @@ def _():
     message, h = read()
     assert h.kind == _feed.HELLO and h.row == 100 and h.revision == s._ticket_revision, h
     assert schema_from_bytes(_feed.hello_schema(message, len(message))).equals(SCHEMA)
+    # its live row: the writer's next row when it opened the feed
+    assert h.live_row == 100 and message[6] == 1 and \
+        int.from_bytes(message[32:40], "little") == 100, (h, message[:40])
     sock.close()
     # a request from row 0: one message with all 100 rows
     sock, read = feed_client(port, "v2test/pull", first_row=0)
     hello, h = read()
-    assert h.kind == _feed.HELLO and h.row == 0, h
+    assert h.kind == _feed.HELLO and h.row == 0 and h.live_row == 100, h
     message, h = read()
     assert (h.kind, h.row, h.rows, h.revision) == (_feed.ROWS, 0, 100, s._ticket_revision), h
+    assert h.live_row == -1 and message[6] == 0, h       # a HELLO's alone
     mine = arrow_ring.Ring(SCHEMA, 128)
     mine.check_feed(hello, len(hello))
     mine.apply_feed(message, len(message))
@@ -3671,6 +3675,10 @@ def make():
     if kind == 'writer':
         return sp.create_stream(name, SCHEMA, archive=archive,
                                 memory=MemoryOptions(rows=500))
+    if kind == 'copier':                      # a reader with an output archive, files on
+        return sp.connect(name, input_archive=archive, output_archive=sys.argv[4],
+                          memory=MemoryOptions(rows=500),
+                          parquet=sp.ParquetOptions(checkpoint_seconds=0.05))
     return sp.connect(name, input_archive=archive, memory=MemoryOptions(rows=500))
 
 s = make()
@@ -3708,6 +3716,8 @@ for line in sys.stdin:
                 out = 'TAKEN'
             except Exception as e:
                 out = 'REFUSED ' + str(e).replace('\n', ' ')
+        elif c[0] == 'archived':              # the newest row in the archive
+            out = str(s.get_archive_row_number())
         elif c[0] == 'close':
             s.close(); out = 'OK'
         else:
@@ -3722,14 +3732,15 @@ class OtherProcess:
     """A stream's first writer ('writer') or a reader ('reader') in a
     process of its own."""
 
-    def __init__(self, kind, name, archive, log_dir):
+    def __init__(self, kind, name, archive, log_dir, out=None):
         import subprocess
         env = dict(os.environ, PYTHONPATH=os.path.join(REPO, "src", "python"),
                    STREAMING_PARQUET_DIAG_LOG=os.path.join(
                        log_dir, f"{kind}-{os.path.basename(name)}.log"))
         env.pop("STREAMING_PARQUET_ARCHIVE", None)
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", _OTHER_PROCESS, kind, name, archive],
+            [sys.executable, "-c", _OTHER_PROCESS, kind, name, archive]
+            + ([out] if out is not None else []),
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         ready = self.proc.stdout.readline().split()
         assert ready and ready[0] == "READY", ready
@@ -3755,6 +3766,11 @@ class OtherProcess:
             self.do("close")
         except Exception:
             pass
+        self.proc.kill()
+        self.proc.wait()
+
+    def kill(self):
+        """The process ends at once: it closes nothing."""
         self.proc.kill()
         self.proc.wait()
 
@@ -4096,6 +4112,377 @@ def _():
             s.close()
 
 
+print("\n--- the cursors: a backfill, the read cursor, a reader's files that go on ---")
+
+
+def _tvs(rows):
+    return [r.tv for r in rows]
+
+
+@test("connect(backfill=True): the reader's memory has the rows the writer "
+      "still held; a read cursor begins at the row of the connection, and "
+      "read_cursor(from_oldest=True) at the oldest row; without backfill "
+      "memory begins at the writer's next row")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        name = "v2test/back"
+        w = OtherProcess("writer", name, tmp, tmp)
+        b = p = None
+        try:
+            w.fill(40)                           # rows 0 to 39, before any reader
+            b = sp.connect(name, input_archive=tmp, backfill=True,
+                           memory=MemoryOptions(rows=500))
+            early = b.read_cursor()              # made before the connection
+            early_all = b.read_cursor(from_oldest=True)
+            wait_for(lambda: b.connection_state().state == "streaming",
+                     what="the backfill reader streams")
+            wait_for(lambda: b.memory_state().rows == 40,
+                     what="the 40 rows from before the connection")
+            assert b.arrow_table(rows=40).column("tv").to_pylist() == \
+                [float(i) for i in range(40)]
+            # the read cursors: the current row is the row of the connection
+            late, late_all = b.read_cursor(), b.read_cursor(from_oldest=True)
+            assert _tvs(early) == [] and _tvs(late) == []
+            assert _tvs(early_all) == [float(i) for i in range(40)]
+            assert _tvs(late_all) == [float(i) for i in range(40)]
+            assert late_all.arrow_table().num_rows == 0
+            w.fill(5, start=40)
+            wait_for(lambda: b.get_newest_row_number() == 44, what="row 44")
+            for c in (early, late, early_all, late_all):
+                assert _tvs(c) == [40.0, 41.0, 42.0, 43.0, 44.0] and c.lost == 0, \
+                    (_tvs(c), c.lost)
+            # no backfill: memory begins at the writer's next row
+            p = sp.connect(name, input_archive=tmp, memory=MemoryOptions(rows=500))
+            c = p.read_cursor()
+            c_all = p.read_cursor(from_oldest=True)
+            wait_for(lambda: p.connection_state().state == "streaming",
+                     what="the plain reader streams")
+            assert p.memory_state().rows == 0 and _tvs(c) == [] and _tvs(c_all) == []
+            w.fill(3, start=45)
+            wait_for(lambda: p.get_newest_row_number() == 47, what="row 47")
+            assert _tvs(c) == [45.0, 46.0, 47.0] and _tvs(c_all) == [45.0, 46.0, 47.0]
+            assert p.memory_state().rows == 3 and b.memory_state().rows == 48
+        finally:
+            for x in (b, p):
+                if x is not None:
+                    x.close()
+            w.close()
+
+
+@test("a backfill from a writer whose HELLO does not say its live row (a "
+      "library from before it) is refused in words; without backfill the "
+      "same writer is read")
+def _():
+    import socket
+    import threading as _th
+    import zlib
+    from arrow_ring import _feed
+    from streaming_parquet._feed_server import read_message
+    s = sp.create_stream("v2test/oldhello", SCHEMA, publish=True,
+                         memory=MemoryOptions(rows=64))
+    fill(s, 3)
+    sock, read = feed_client(s._ticket["feed_port"], "v2test/oldhello")
+    hello, h = read()
+    sock.close()
+    # the same HELLO as a writer from before the live row sent it
+    old = bytearray(hello)
+    old[6] = 0
+    old[32:40] = bytes(8)
+    old[12:16] = bytes(4)
+    old[12:16] = zlib.crc32(bytes(old)).to_bytes(4, "little")
+    assert _feed.header(old).live_row == -1 and _feed.header(old).row == 3
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    stop = _th.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                c.settimeout(2.0)
+                read_message(c, bytearray(4096))     # the request
+                c.sendall(old)
+                stop.wait(1.0)
+            except Exception:
+                pass
+            finally:
+                c.close()
+    t = _th.Thread(target=serve, daemon=True)
+    t.start()
+    ticket = {"name": "v2test/oldhello-copy", "host": "127.0.0.1",
+              "feed_port": srv.getsockname()[1]}
+    a = b = None
+    try:
+        b = sp.connect(ticket=ticket, backfill=True, memory=MemoryOptions(rows=64))
+        wait_for(lambda: "backfill" in (b.connection_state().reason or ""),
+                 what="the refusal of the backfill")
+        why = b.connection_state().reason
+        assert "does not say its live row" in why and "from before" in why, why
+        assert b.connection_state().state != "streaming"
+        b.close()
+        b = None
+        a = sp.connect(ticket=ticket, memory=MemoryOptions(rows=64))
+        c = a.read_cursor()
+        wait_for(lambda: a.connection_state().state == "streaming",
+                 what="the same writer with no backfill")
+        assert _tvs(c) == [] and a.memory_state().rows == 0
+    finally:
+        stop.set()
+        for x in (a, b):
+            if x is not None:
+                x.close()
+        t.join(timeout=3.0)
+        srv.close()
+        s.close()
+
+
+@test("a reader with an output archive whose stream took no row (an "
+      "earlier writer refused its backfill), and whose writer then starts "
+      "again: the stream in the output archive is of the new run")
+def _():
+    import json as _json
+    import socket
+    import threading as _th
+    import zlib
+    from streaming_parquet import _tickets
+    from streaming_parquet._feed_server import read_message
+    model = sp.create_stream("v2test/norow-model", SCHEMA, publish=True,
+                             memory=MemoryOptions(rows=64))
+    sock, read = feed_client(model._ticket["feed_port"], "v2test/norow-model")
+    hello, _h = read()
+    sock.close()
+    model.close()
+    old = bytearray(hello)               # as a writer from before the live row sent it
+    old[6] = 0
+    old[32:40] = bytes(8)
+    old[12:16] = bytes(4)
+    old[12:16] = zlib.crc32(bytes(old)).to_bytes(4, "little")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    stop = _th.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                c.settimeout(2.0)
+                read_message(c, bytearray(4096))     # the request
+                c.sendall(old)
+                stop.wait(1.0)
+            except Exception:
+                pass
+            finally:
+                c.close()
+    t = _th.Thread(target=serve, daemon=True)
+    t.start()
+    name = "v2test/norow"
+    a = w = None
+    with tempfile.TemporaryDirectory() as tmp:
+        arch, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        os.makedirs(out)
+        tpath = os.path.join(arch, "tickets", "v2test", "norow.json")
+        os.makedirs(os.path.dirname(tpath))
+        with open(tpath, "w") as f:          # the earlier writer's ticket
+            _json.dump({"name": name, "host": "127.0.0.1",
+                        "feed_port": srv.getsockname()[1], "ts": time.time(),
+                        "run": "2026-01-01T00-00-00.000000Z"}, f)
+        try:
+            a = sp.connect(name, input_archive=arch, output_archive=out,
+                           backfill=True, memory=MemoryOptions(rows=64),
+                           parquet=sp.ParquetOptions(checkpoint_seconds=0.05))
+            wait_for(lambda: "backfill" in (a.connection_state().reason or ""),
+                     what="the refusal of the backfill")
+            assert _tickets.get_ticket(out, name) is None, \
+                "a stream that took no row is published"
+            # the earlier writer goes, and the writer starts again
+            stop.set()
+            t.join(timeout=3.0)
+            srv.close()
+            os.remove(tpath)
+            w = OtherProcess("writer", name, arch, tmp)
+            w.fill(5)
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams the new run", timeout=40.0)
+            wait_for(lambda: a.get_archive_row_number() == 4,
+                     what="row 4 in the output archive")
+            ticket = _tickets.get_ticket(out, name)
+            assert ticket is not None and ticket["run"] == w.run, (ticket, w.run)
+            assert a.memory_state().rows == 5 and a.memory_state().lost_rows == 0
+            a.close()
+            a = None
+            folder = os.path.join(out, "streams", "v2test", "norow")
+            files = sorted(f for f in os.listdir(folder) if f.endswith(".parquet"))
+            assert len(files) == 1, files
+            path = os.path.join(folder, files[0])
+            assert pq.read_schema(path).metadata[b"sp_run"].decode() == w.run
+            assert pq.read_table(path).column("tv").to_pylist() == \
+                [0.0, 1.0, 2.0, 3.0, 4.0]
+        finally:
+            stop.set()
+            if a is not None:
+                a.close()
+            if w is not None:
+                w.close()
+            t.join(timeout=3.0)
+            srv.close()
+
+
+@test("a reader with an output archive that starts again while its writer "
+      "runs on: its files go on from the row after the rows the archive "
+      "holds; no row is in the files twice and none is missed; its ticket "
+      "says what the archive holds of the run")
+def _():
+    from streaming_parquet import _tickets
+    with tempfile.TemporaryDirectory() as tmp:
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        name = "v2test/goon"
+        w = OtherProcess("writer", name, archive, tmp)
+        a = None
+
+        def copier():
+            return sp.connect(name, input_archive=archive, output_archive=out,
+                              memory=MemoryOptions(rows=500),
+                              parquet=ParquetOptions(checkpoint_seconds=0.05))
+        try:
+            a = copier()
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams")
+            w.fill(20)
+            wait_for(lambda: a.get_archive_row_number() == 19, what="row 19 archived")
+            a.close()                            # its file ends with rows 0 to 19
+            w.fill(15, start=20)                 # rows 20 to 34: no reader has them
+            a = copier()
+            c = a.read_cursor()                  # the current row: the row of the connection
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the second reader streams")
+            # the rows it missed: asked of the writer, and written
+            wait_for(lambda: a.get_archive_row_number() == 34, what="row 34 archived")
+            t = _tickets.get_ticket(out, name)
+            assert t["run"] == w.run and t["archived_row"] >= 19, t
+            assert a.memory_state().rows == 15 and a.memory_state().lost_rows == 0, \
+                a.memory_state()
+            assert _tvs(c) == []                 # a read cursor does not read them
+            w.fill(5, start=35)
+            wait_for(lambda: a.get_archive_row_number() == 39, what="row 39 archived")
+            assert _tvs(c) == [35.0, 36.0, 37.0, 38.0, 39.0]
+            a.close()
+            a = None
+            rows, names, meta = _copy_rows(out, name)
+            assert rows.column("tv").to_pylist() == [float(i) for i in range(40)], \
+                rows.column("tv")
+            assert [int(m[b"sp_base_seq"]) for m in meta] == [0, 20], meta
+            assert {m[b"sp_run"].decode() for m in meta} == {w.run}, meta
+            # a third start with a backfill: the rows from before the
+            # archive cursor are in memory, and not in a file again
+            w.fill(4, start=40)
+            a = sp.connect(name, input_archive=archive, output_archive=out,
+                           memory=MemoryOptions(rows=500), backfill=True,
+                           parquet=ParquetOptions(checkpoint_seconds=0.05))
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the third reader streams")
+            wait_for(lambda: a.get_archive_row_number() == 43, what="row 43 archived")
+            assert a.memory_state().rows == 44 and a.memory_state().lost_rows == 0, \
+                a.memory_state()
+            assert a.memory_state().rows_only_in_memory == 0, a.memory_state()
+            a.close()
+            a = None
+            rows, names, meta = _copy_rows(out, name)
+            assert rows.column("tv").to_pylist() == [float(i) for i in range(44)], \
+                rows.column("tv")
+            assert [int(m[b"sp_base_seq"]) for m in meta] == [0, 20, 40], meta
+        finally:
+            if a is not None:
+                a.close()
+            w.close()
+
+
+@test("a reader with an output archive that was killed: the next one "
+      "finishes its file and goes on from the row after it")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        name = "v2test/killed"
+        w = OtherProcess("writer", name, archive, tmp)
+        k = OtherProcess("copier", name, archive, tmp, out=out)
+        a = None
+        try:
+            wait_for(lambda: k.look()[0] == "streaming", what="the first reader streams")
+            w.fill(20)
+            wait_for(lambda: k.do("archived") == "19", what="row 19 in a checkpoint")
+            k.kill()                             # no close: a checkpoint and a ticket stay
+            w.fill(15, start=20)
+            a = sp.connect(name, input_archive=archive, output_archive=out,
+                           memory=MemoryOptions(rows=500),
+                           parquet=ParquetOptions(checkpoint_seconds=0.05))
+            wait_for(lambda: a.connection_state().state == "streaming", timeout=30.0,
+                     what="the second reader streams")
+            wait_for(lambda: a.get_archive_row_number() == 34, what="row 34 archived")
+            assert a.memory_state().lost_rows == 0, a.memory_state()
+            a.close()
+            a = None
+            rows, names, meta = _copy_rows(out, name)
+            assert rows.column("tv").to_pylist() == [float(i) for i in range(35)], \
+                rows.column("tv")
+            assert [int(m[b"sp_base_seq"]) for m in meta] == [0, 20], meta
+        finally:
+            if a is not None:
+                a.close()
+            w.close()
+
+
+@test("a reader with an output archive that starts again after the writer "
+      "reused the rows it missed: the hole is counted and said, and the "
+      "file goes on from the first row received")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        archive, out = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+        name = "v2test/hole"
+        w = OtherProcess("writer", name, archive, tmp)
+        a = None
+
+        def copier():
+            return sp.connect(name, input_archive=archive, output_archive=out,
+                              memory=MemoryOptions(rows=1000),
+                              parquet=ParquetOptions(checkpoint_seconds=0.05))
+        try:
+            a = copier()
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the reader streams")
+            w.fill(20)
+            wait_for(lambda: a.get_archive_row_number() == 19, what="row 19 archived")
+            a.close()
+            for start in range(20, 920, 100):    # the writer's ring holds 500 rows
+                w.fill(100, start=start)
+            a = copier()
+            wait_for(lambda: a.connection_state().state == "streaming",
+                     what="the second reader streams")
+            wait_for(lambda: a.get_archive_row_number() == 919, what="row 919 archived")
+            first = 920 - a.memory_state().rows  # the first row received
+            assert 420 <= first < 919, first     # the writer held rows 420 to 919
+            assert a.memory_state().lost_rows == first - 20, (a.memory_state(), first)
+            a.close()
+            a = None
+            rows, names, meta = _copy_rows(out, name)
+            assert rows.column("tv").to_pylist() == \
+                [float(i) for i in range(20)] + [float(i) for i in range(first, 920)], \
+                (first, rows.num_rows)
+            assert [int(m[b"sp_base_seq"]) for m in meta] == [0, first], meta
+        finally:
+            if a is not None:
+                a.close()
+            w.close()
+
+
 print("\n--- the stream core, side by side ---")
 
 @test("the ticket in the archive is the core's text, with every member")
@@ -4262,7 +4649,7 @@ def _():
         wait_for(lambda: a.connection_state().state == "streaming", what="the reader finds the local stream")
         assert a.connection_state().reason is None
         assert a.arrow_table().num_rows == 10
-        cur = a.cursor()
+        cur = a.read_cursor()
         s.append(pa.record_batch([pa.array(range(10, 15))], schema=flat))
         s.commit()
         assert [r.n for r in cur] == [10, 11, 12, 13, 14]

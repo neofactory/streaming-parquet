@@ -9,7 +9,7 @@
  * writes nowhere, calls no host function and never waits.
  *
  * C11. Single writer thread per ring; readers on any thread; pins are
- * mutex-guarded; cursors are atomics so readers see committed counts
+ * mutex-guarded; the row counts are atomics so readers see committed counts
  * without locks.
  */
 
@@ -176,6 +176,8 @@ struct ArRing {
   int32_t *nullable_leaves; int32_t n_nullable;
   int64_t capacity;
   atomic_llong pending, committed;
+  atomic_int fed;            /* 1: the ring took a feed (ar_feed_begin) */
+  atomic_llong live_row;     /* of the feed it took last; -1: not known */
   atomic_llong read_floor;   /* seqs below this are unreadable: rows
                                 skipped by a gap-advance (never
                                 received locally), and rows a batch
@@ -591,6 +593,8 @@ int ar_ring_new(const struct ArrowSchema *schema, int64_t capacity,
   atomic_init(&r->refs, 1);
   atomic_init(&r->pending, 0);
   atomic_init(&r->committed, 0);
+  atomic_init(&r->fed, 0);
+  atomic_init(&r->live_row, -1);
   pthread_mutex_init(&r->pin_mu, NULL);
   pthread_mutex_init(&r->seg_mu, NULL);
   r->capacity = capacity;
@@ -1496,9 +1500,9 @@ static void stream_release(struct ArrowArrayStream *s) {
   s->release = NULL;
 }
 
-/* ---- export: chunk cursor (a pin per chunk, nothing between) ----------------------- */
+/* ---- export: chunks (a pin per chunk, nothing between) ----------------------------- */
 
-struct ArChunkCursor {
+struct ArChunks {
   ArRing *r;
   int64_t hi;          /* as asked; lowered to committed at the first next */
   int64_t next;        /* the next row to hand out */
@@ -1507,15 +1511,15 @@ struct ArChunkCursor {
 };
 
 int ar_chunks_open(ArRing *r, int64_t lo, int64_t hi, int64_t chunk_rows,
-                        ArChunkCursor **out, Report *report) {
+                        ArChunks **out, Report *report) {
   BEGIN(report);
   *out = NULL;
   if (lo < 0 || hi < lo || chunk_rows <= 0)
     return err(report, REPORT_INVALID, "ar_chunks_open: bad range [%lld, %lld) or "
                "chunk_rows %lld", (long long)lo, (long long)hi,
                (long long)chunk_rows);
-  ArChunkCursor *c = calloc(1, sizeof(*c));
-  if (!c) return err(report, REPORT_NO_MEMORY, "chunk cursor");
+  ArChunks *c = calloc(1, sizeof(*c));
+  if (!c) return err(report, REPORT_NO_MEMORY, "chunks");
   c->r = r;
   ring_ref(r);
   c->hi = hi;
@@ -1525,7 +1529,7 @@ int ar_chunks_open(ArRing *r, int64_t lo, int64_t hi, int64_t chunk_rows,
   return REPORT_OK;
 }
 
-int ar_chunks_next(ArChunkCursor *c, struct ArrowArray *out,
+int ar_chunks_next(ArChunks *c, struct ArrowArray *out,
                         int64_t *first_seq, Report *report) {
   BEGIN(report);
   ArRing *r = c->r;
@@ -1575,7 +1579,7 @@ int ar_chunks_next(ArChunkCursor *c, struct ArrowArray *out,
   return REPORT_OK;
 }
 
-void ar_chunks_free(ArChunkCursor *c) {
+void ar_chunks_free(ArChunks *c) {
   if (c == NULL) return;
   ring_unref(c->r);
   free(c);
@@ -2023,18 +2027,26 @@ static const char *feed_kind_name(int kind) {
 
 /* The header of the message at m, whose body of `body` bytes is in
  * place after it: the CRC is over both. */
+#define FEED_HAS_LIVE_ROW 1   /* byte 6 of a HELLO: bytes 32..39 are its live row */
+
+/* rows: the count of rows of a ROWS message; of a HELLO, its live row. */
 static void header_put(uint8_t *m, int kind, int64_t body, int64_t row,
                        int64_t revision, int64_t rows) {
   memcpy(m, "SPLF", 4);
   m[4] = AR_FEED_VERSION;
   m[5] = (uint8_t)kind;
-  m[6] = m[7] = 0;
+  m[6] = kind == AR_FEED_HELLO ? FEED_HAS_LIVE_ROW : 0;
+  m[7] = 0;
   put_u32(m + 8, (uint32_t)body);
   put_u32(m + 12, 0);
   put_i64(m + 16, row);
   put_i64(m + 24, revision);
-  put_u32(m + 32, (uint32_t)rows);
-  put_u32(m + 36, 0);
+  if (kind == AR_FEED_HELLO) {
+    put_i64(m + 32, rows);
+  } else {
+    put_u32(m + 32, (uint32_t)rows);
+    put_u32(m + 36, 0);
+  }
   put_u32(m + 12, crc32_more(0, m, (size_t)(AR_FEED_HEADER_BYTES + body)));
 }
 
@@ -2054,10 +2066,23 @@ static int header_get(const uint8_t *m, ArFeedHeader *h, Report *report) {
   h->row = get_i64(m + 16);
   h->revision = get_i64(m + 24);
   h->rows = get_u32(m + 32);
+  h->live_row = -1;
+  if (h->kind == AR_FEED_HELLO) {
+    /* a writer from before the live row leaves these bytes 0 */
+    h->rows = 0;
+    if (m[6] & FEED_HAS_LIVE_ROW) h->live_row = get_i64(m + 32);
+  }
   if (h->row < -1 || h->row > AR_FEED_MOST_ROW)
     return err(report, REPORT_REFUSED, "live feed: a %s message whose row "
                "number is %lld; a row number is -1 for none, or 0 to %lld",
                feed_kind_name(h->kind), (long long)h->row,
+               (long long)AR_FEED_MOST_ROW);
+  if (h->live_row < -1 || h->live_row > AR_FEED_MOST_ROW ||
+      (h->live_row >= 0 && h->live_row < h->row))
+    return err(report, REPORT_REFUSED, "live feed: a HELLO message whose "
+               "live row is %lld and whose feed begins at row %lld; a live "
+               "row is the feed's first row or a later one, up to %lld",
+               (long long)h->live_row, (long long)h->row,
                (long long)AR_FEED_MOST_ROW);
   if (h->body_bytes > AR_FEED_MOST_BODY_BYTES)
     return err(report, REPORT_REFUSED, "live feed: a %s message with a body "
@@ -2122,8 +2147,24 @@ struct ArFeedRequest {
   char **columns;
 };
 
-int64_t ar_feed_first_row(const ArRing *r) {
-  return r ? atomic_load(&r->pending) : -1;
+int64_t ar_feed_first_row(const ArRing *r, int backfill, int64_t needed_row) {
+  if (r && atomic_load(&((ArRing *)r)->fed))
+    return atomic_load(&((ArRing *)r)->pending);
+  if (backfill) return 0;
+  return needed_row >= 0 ? needed_row : -1;
+}
+
+int64_t ar_feed_live_row(const ArRing *r) {
+  return r ? atomic_load(&((ArRing *)r)->live_row) : -1;
+}
+
+int64_t ar_read_cursor_start(const ArRing *r, int from_oldest, int before_ring,
+                             int64_t next_row) {
+  if (r == NULL) return 0;
+  if (from_oldest) return ar_oldest_seq(r);
+  int64_t live = atomic_load(&((ArRing *)r)->live_row);
+  if (before_ring) return live >= 0 ? live : ar_oldest_seq(r);
+  return live > next_row ? live : next_row;
 }
 
 int ar_feed_request(const char *name, int64_t first_row,
@@ -2282,6 +2323,7 @@ struct ArFeed {
   int64_t row_bytes;     /* one row's bytes in the fixed-width leaves, and
                             its lengths in the variable-width ones */
   int64_t next;          /* the next row to send */
+  int64_t live;          /* the ring's next row when the feed was opened */
   uint8_t *buf;
   int64_t cap;
   Pin pin;               /* the feed's own pin: linked for a copy alone */
@@ -2396,6 +2438,7 @@ int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
                (long long)committed);
   }
   f->next = q->first_row >= 0 ? q->first_row : committed;
+  f->live = committed;
   f->ring = r;
   ring_ref(r);
   *out = f;
@@ -2700,7 +2743,7 @@ int ar_feed_hello(ArFeed *f, int64_t revision, const void **msg, int64_t *len,
   put_u32(p, (uint32_t)schema_len); p += 4;
   memcpy(p, schema, (size_t)schema_len);
   free(schema);
-  header_put(f->buf, AR_FEED_HELLO, body, f->next, revision, 0);
+  header_put(f->buf, AR_FEED_HELLO, body, f->next, revision, f->live);
   *msg = f->buf;
   *len = AR_FEED_HEADER_BYTES + body;
   return REPORT_OK;
@@ -2771,12 +2814,21 @@ int ar_feed_check(const ArRing *r, const void *hello, int64_t len,
   return REPORT_OK;
 }
 
-int ar_feed_begin(ArRing *r, const void *hello, int64_t len, Report *report) {
+int ar_feed_begin(ArRing *r, const void *hello, int64_t len, int backfill,
+                  Report *report) {
   int st = ar_feed_check(r, hello, len, report);
   if (st != REPORT_OK) return st;
   ArFeedHeader h;
   st = ar_feed_header(hello, &h, report);
   if (st != REPORT_OK) return st;
+  if (backfill && h.live_row < 0)
+    return err(report, REPORT_UNSUPPORTED, "live feed: this reader asks for "
+               "a backfill, and the writer's HELLO does not say its live "
+               "row: the writer's library is from before the backfill. "
+               "Connect without the backfill, or run the writer with this "
+               "version of the library or a later one");
+  atomic_store(&r->live_row, h.live_row);
+  atomic_store(&r->fed, 1);
   if (h.row <= atomic_load(&r->pending)) return REPORT_OK;
   int64_t pending = 0;
   return append_begin(r, h.row, 0, &pending, report);   /* the jump alone */
@@ -3087,5 +3139,6 @@ int ar_feed_apply(ArRing *r, const void *msg, int64_t len, Report *report) {
     if (st != REPORT_OK) return st;
   }
   append_end(r, pending, n);
+  atomic_store(&r->fed, 1);
   return REPORT_OK;
 }

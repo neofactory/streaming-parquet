@@ -68,6 +68,7 @@ type FeedHeader struct {
 	Row       int64 // by kind: the first row wanted, the row the feed begins at, a message's first row
 	Revision  int64 // the writer's ticket revision
 	Rows      int64
+	LiveRow   int64 // a HELLO's: the writer's next row when it opened the feed; -1 when it does not say
 }
 
 // bytesPtr is the address of b's first byte for a call into the core,
@@ -91,20 +92,46 @@ func ReadFeedHeader(header []byte) (FeedHeader, error) {
 		return FeedHeader{}, err
 	}
 	return FeedHeader{Kind: int(h.kind), BodyBytes: int64(h.body_bytes),
-		Row: int64(h.row), Revision: int64(h.revision), Rows: int64(h.rows)}, nil
+		Row: int64(h.row), Revision: int64(h.revision), Rows: int64(h.rows),
+		LiveRow: int64(h.live_row)}, nil
 }
 
 // ---- the reader's side ----
 
-// FeedFirstRow is the row a reader asks for in its REQUEST: with the
-// ring it has from an earlier connection to this run of the writer,
-// that ring's next row; with no ring yet (nil), -1, the writer's next
-// row. The rule is the core's (arrow_ring.h, THE LIVE FEED).
-func FeedFirstRow(r *Ring) int64 {
-	if r == nil {
-		return int64(C.ar_feed_first_row(nil))
+// FeedFirstRow is the row a reader asks for in its REQUEST: the
+// earliest row that anything in its process needs. With a ring that
+// took a feed of this run of the writer, that ring's next row. With no
+// ring yet (nil), or one that took no feed: row 0 for a backfill; else
+// neededRow when it is 0 or more (the row the reader's files go on
+// from); else -1, the writer's next row. The rule is the core's
+// (arrow_ring.h, THE LIVE FEED).
+func FeedFirstRow(r *Ring, backfill bool, neededRow int64) int64 {
+	b := C.int(0)
+	if backfill {
+		b = 1
 	}
-	return int64(C.ar_feed_first_row(r.c))
+	if r == nil {
+		return int64(C.ar_feed_first_row(nil, b, C.int64_t(neededRow)))
+	}
+	return int64(C.ar_feed_first_row(r.c, b, C.int64_t(neededRow)))
+}
+
+// LiveRow is the live row of the feed this ring took last: its writer's
+// next row when the connection was made. -1 when the writer did not
+// say, and for a ring that took no feed.
+func (r *Ring) LiveRow() int64 { return int64(C.ar_feed_live_row(r.c)) }
+
+// ReadCursorStart is the row a new read cursor of this ring begins at
+// (arrow_ring.h: ar_read_cursor_start).
+func (r *Ring) ReadCursorStart(fromOldest, beforeRing bool, nextRow int64) int64 {
+	o, b := C.int(0), C.int(0)
+	if fromOldest {
+		o = 1
+	}
+	if beforeRing {
+		b = 1
+	}
+	return int64(C.ar_read_cursor_start(r.c, o, b, C.int64_t(nextRow)))
 }
 
 // NewFeedRequest is the REQUEST message: the stream's name, the first
@@ -166,9 +193,16 @@ func (r *Ring) CheckFeed(hello []byte) error {
 
 // BeginFeed is CheckFeed, and then the ring's next row is the row the
 // HELLO's feed begins at, when that is above it: a new ring begins
-// where its writer is. The ring's writer goroutine calls it.
-func (r *Ring) BeginFeed(hello []byte) error {
-	st := C.ar_feed_begin(r.c, bytesPtr(hello), C.int64_t(len(hello)), r.wr)
+// where its feed does. The ring keeps the HELLO's live row. backfill:
+// the reader asked for one; an error when the HELLO does not say its
+// live row (a writer from before it). The ring's writer goroutine
+// calls it.
+func (r *Ring) BeginFeed(hello []byte, backfill bool) error {
+	b := C.int(0)
+	if backfill {
+		b = 1
+	}
+	st := C.ar_feed_begin(r.c, bytesPtr(hello), C.int64_t(len(hello)), b, r.wr)
 	r.said() // a jump in the row numbers of a ring with rows makes a line
 	if st != C.REPORT_OK {
 		return r.werr()

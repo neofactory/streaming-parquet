@@ -287,7 +287,7 @@ int main(void) {
 
         /* on at row 500: the earlier rows are not planned */
         sp_writes_start(w, 500);
-        CHECK(sp_writes_on(w) && sp_writes_cursor(w) == 500);
+        CHECK(sp_writes_on(w) && sp_writes_group_start(w) == 500);
         CHECK(t_writes_commit(w, 500, 1, &begins) == SP_W_NOTHING && !begins);
         /* the first pending row starts the clock; the answer is from before */
         CHECK(t_writes_commit(w, 510, 1, &begins) == SP_W_NOTHING && begins);
@@ -297,7 +297,7 @@ int main(void) {
         CHECK(t_writes_due(w, 520, 3.0) == SP_W_CHECKPOINT);
         t_writes_plan(w, 0, 500, 520, 3.0, &o);
         CHECK(o.kind == SP_W_CHECKPOINT && o.lo == 500 && o.hi == 520 && o.lost == 0);
-        CHECK(sp_writes_cursor(w) == 500 && sp_writes_planned(w) == 520);
+        CHECK(sp_writes_group_start(w) == 500 && sp_writes_file_cursor(w) == 520);
         /* no new rows: nothing to claim, however long */
         CHECK(t_writes_due(w, 520, 9.0) == SP_W_NOTHING);
         /* new rows: the interval runs from the last planned write */
@@ -310,7 +310,7 @@ int main(void) {
         CHECK(t_writes_due(w, 600, 4.0) == SP_W_ROW_GROUP);
         t_writes_plan(w, 0, 500, 640, 4.0, &o);
         CHECK(o.kind == SP_W_ROW_GROUP && o.lo == 500 && o.hi == 640 && o.lost == 0);
-        CHECK(sp_writes_cursor(w) == 640 && sp_writes_planned(w) == 640);
+        CHECK(sp_writes_group_start(w) == 640 && sp_writes_file_cursor(w) == 640);
         /* the clock starts again with the next pending row */
         CHECK(t_writes_commit(w, 640, 30, &begins) == SP_W_NOTHING && !begins);
         /* (and after an idle spell the first new row is claimed at once) */
@@ -329,23 +329,23 @@ int main(void) {
         CHECK(t_writes_due(w, 700, 42) == SP_W_CHECKPOINT);
         t_writes_plan(w, 0, 670, 700, 42, &o);
         CHECK(o.kind == SP_W_NOTHING && o.lost == 0 && sp_writes_lost(w) == 0);
-        CHECK(sp_writes_cursor(w) == 650 && sp_writes_planned(w) == 650);
+        CHECK(sp_writes_group_start(w) == 650 && sp_writes_file_cursor(w) == 650);
         /* ... the next row group counts them and goes on */
         t_writes_plan(w, 0, 670, 760, 43, &o);
         CHECK(o.kind == SP_W_ROW_GROUP && o.lo == 670 && o.hi == 760 && o.lost == 20);
-        CHECK(sp_writes_lost(w) == 20 && sp_writes_cursor(w) == 760);
+        CHECK(sp_writes_lost(w) == 20 && sp_writes_group_start(w) == 760);
         /* every pinned row lost: counted, no write */
         t_writes_plan(w, 1, 900, 900, 44, &o);
-        CHECK(o.kind == SP_W_NOTHING && o.lost == 140 && sp_writes_cursor(w) == 900);
-        CHECK(sp_writes_lost(w) == 160 && sp_writes_planned(w) == 900);
+        CHECK(o.kind == SP_W_NOTHING && o.lost == 140 && sp_writes_group_start(w) == 900);
+        CHECK(sp_writes_lost(w) == 160 && sp_writes_file_cursor(w) == 900);
 
         /* stop: off; a second start is at the new row */
         sp_writes_stop(w);
         CHECK(!sp_writes_on(w) && t_writes_due(w, 5000, 99) == SP_W_NOTHING);
         sp_writes_start(w, 5000);
-        CHECK(sp_writes_cursor(w) == 5000 && sp_writes_planned(w) == 5000);
+        CHECK(sp_writes_group_start(w) == 5000 && sp_writes_file_cursor(w) == 5000);
         sp_writes_start(w, 6000);                 /* on already: no change */
-        CHECK(sp_writes_cursor(w) == 5000);
+        CHECK(sp_writes_group_start(w) == 5000);
 
         /* no intervals: only rows make a write due */
         CHECK(t_writes_set_options(w, 100, NULL, NULL, err, sizeof err) == 0);
@@ -358,13 +358,60 @@ int main(void) {
         CHECK(t_writes_due(w, 5050, 102) == SP_W_CHECKPOINT);
         sp_writes_free(w);
 
+        /* files that go on from an earlier process's: the plan is on at
+         * the later of the first row the host has and the row after
+         * the archived row */
+        int64_t hole = -5;
+        w = t_writes_new();
+        CHECK(w != NULL);
+        CHECK(t_writes_set_options(w, 100, NULL, NULL, err, sizeof err) == 0);
+        /* nothing of the run in the archive: at the first row, no hole */
+        sp_writes_resume(w, 700, -1, &hole);
+        CHECK(sp_writes_on(w) && sp_writes_group_start(w) == 700 &&
+              sp_writes_file_cursor(w) == 700 && hole == 0 && sp_writes_lost(w) == 0);
+        sp_writes_resume(w, 900, 950, &hole);       /* on already: no change */
+        CHECK(sp_writes_group_start(w) == 700 && hole == 0);
+        sp_writes_stop(w);
+        /* the host has rows from before the archive cursor (a backfill):
+         * they are not planned, whatever the count of them */
+        sp_writes_resume(w, 300, 999, &hole);
+        CHECK(sp_writes_group_start(w) == 1000 && sp_writes_file_cursor(w) == 1000 &&
+              hole == 0 && sp_writes_lost(w) == 0);
+        CHECK(t_writes_commit(w, 400, 1, &begins) == SP_W_NOTHING && !begins);
+        CHECK(t_writes_commit(w, 1000, 2, &begins) == SP_W_NOTHING && !begins);
+        t_writes_plan(w, 1, 300, 1000, 2, &o);
+        CHECK(o.kind == SP_W_NOTHING && o.lost == 0);
+        CHECK(t_writes_commit(w, 1100, 3, &begins) == SP_W_ROW_GROUP && begins);
+        t_writes_plan(w, 0, 1000, 1100, 3, &o);
+        CHECK(o.kind == SP_W_ROW_GROUP && o.lo == 1000 && o.hi == 1100 && o.lost == 0);
+        sp_writes_stop(w);
+        /* the first row is exactly the archive cursor */
+        sp_writes_resume(w, 1100, 1099, &hole);
+        CHECK(sp_writes_group_start(w) == 1100 && hole == 0 && sp_writes_lost(w) == 0);
+        sp_writes_stop(w);
+        /* the first row is after the archive cursor: a hole, counted as
+         * lost, and the plan goes on from the first row at once (a
+         * checkpoint is not held back) */
+        sp_writes_resume(w, 1500, 1099, &hole);
+        CHECK(sp_writes_group_start(w) == 1500 && sp_writes_file_cursor(w) == 1500 &&
+              hole == 400 && sp_writes_lost(w) == 400);
+        t_writes_set_options(w, 100, NULL, &cs, err, sizeof err);
+        CHECK(t_writes_commit(w, 1510, 10, &begins) == SP_W_NOTHING && begins);
+        CHECK(t_writes_due(w, 1510, 12) == SP_W_CHECKPOINT);
+        t_writes_plan(w, 0, 1500, 1510, 12, &o);
+        CHECK(o.kind == SP_W_CHECKPOINT && o.lo == 1500 && o.hi == 1510 && o.lost == 0);
+        sp_writes_resume(NULL, 1, 1, &hole);
+        CHECK(hole == 0);
+        sp_writes_resume(NULL, 1, 1, NULL);
+        sp_writes_free(w);
+
         /* NULL is taken everywhere */
         CHECK(t_writes_due(NULL, 1, 1) == SP_W_NOTHING);
         CHECK(t_writes_commit(NULL, 1, 1, NULL) == SP_W_NOTHING);
         t_writes_plan(NULL, 1, 0, 1, 1, &o);
         CHECK(o.kind == SP_W_NOTHING);
         sp_writes_start(NULL, 1); sp_writes_stop(NULL); sp_writes_free(NULL);
-        CHECK(sp_writes_cursor(NULL) == 0 && sp_writes_on(NULL) == 0);
+        CHECK(sp_writes_group_start(NULL) == 0 && sp_writes_on(NULL) == 0);
 
         /* a long random run: the rows planned as row groups are every
          * row from the start, once, in order, less the lost ones */
@@ -382,7 +429,7 @@ int main(void) {
             int due = t_writes_commit(w, committed, now, &begins);
             int force = (seed >> 20) % 50 == 0;
             if (!due && !force) continue;
-            int64_t lo = sp_writes_cursor(w);
+            int64_t lo = sp_writes_group_start(w);
             if ((seed >> 30) % 97 == 0) lo += (int64_t)((seed >> 40) % 30);
             if (lo > committed) lo = committed;
             t_writes_plan(w, force, lo, committed, now, &o);
@@ -395,8 +442,8 @@ int main(void) {
             } else {
                 next += o.lost;
             }
-            CHECK(sp_writes_cursor(w) == next);
-            CHECK(sp_writes_planned(w) >= next && sp_writes_planned(w) <= committed);
+            CHECK(sp_writes_group_start(w) == next);
+            CHECK(sp_writes_file_cursor(w) >= next && sp_writes_file_cursor(w) <= committed);
         }
         CHECK(sp_writes_lost(w) == lost && lost > 0 && next > 1000000);
         sp_writes_free(w);
@@ -413,6 +460,19 @@ int main(void) {
         char *text = t_ticket_write(k, NULL);
         CHECK(strstr(text, "\"archived_row\": -1") && strstr(text, "\"archived_at\": null"));
         CHECK(strstr(text, "\"files\": []") && strstr(text, "\"keep_seconds\": 600"));
+        sp_free(text);
+
+        /* the archive holds rows of this run from before this process:
+         * the ticket says so, with no time; an earlier row changes nothing */
+        sp_archive_holds(st, 899);
+        CHECK(sp_archive_archived_row(st) == 899 && !sp_archive_archived_at(st, &at));
+        sp_archive_holds(st, 100);
+        sp_archive_holds(st, -1);
+        sp_archive_holds(NULL, 5);
+        CHECK(sp_archive_archived_row(st) == 899);
+        CHECK(t_archive_fill(st, k, "s3://b/x/", err, sizeof err) == 0);
+        text = t_ticket_write(k, NULL);
+        CHECK(strstr(text, "\"archived_row\": 899") && strstr(text, "\"archived_at\": null"));
         sp_free(text);
 
         /* file b begins at row 1000; two versions written, the first archived */

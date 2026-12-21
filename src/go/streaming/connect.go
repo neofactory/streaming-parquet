@@ -37,6 +37,11 @@ type feed struct {
 	mu      sync.Mutex
 	ring    *ring.Ring
 	ownRing bool // this reader made the ring and closes it: it is not a local stream's, and not out's
+	// pending: the ring made for the run in hand, until it takes its
+	// first feed. Then it has the row numbers its rows will have, and
+	// it is the reader's ring (ring).
+	pending  *ring.Ring
+	backfill bool // ConnectOptions.Backfill
 
 	// The output archive (ConnectOptions.OutputArchive). There this
 	// reader is the stream's writer, and out is the stream it writes: a
@@ -59,6 +64,12 @@ type feed struct {
 	refused    bool   // a start of the files failed: tried again at the next StartParquet
 	startError string // why it failed, for ArchiveState
 	written    int64  // the newest row in the output archive when an earlier run's stream ended; -1 for none
+	// The newest row of the run in hand that the output archive held
+	// before this process, when the files were on at the run's first
+	// connection (findArchivedRow); -1 for none. An earlier process of
+	// this reader wrote those rows: the files go on from the row after.
+	archivedRow int64
+	found       bool // findArchivedRow found it for the run in hand
 
 	capacity int64
 	columns  []string
@@ -97,9 +108,27 @@ type ConnectOptions struct {
 	// is refused here, and so is an archive where the stream has a
 	// live writer.
 	OutputArchive string
-	// Parquet writes the files from the first row received. Nil: no
-	// file until a StartParquet. It needs OutputArchive.
+	// Parquet writes the files from the first row received. When the
+	// output archive holds rows of the writer's run already (an earlier
+	// process of this reader wrote them, and the writer ran on), the
+	// files go on from the row after them: the reader asks the writer
+	// for that row, no row is written twice, and rows the writer no
+	// longer gives are a hole in the files, counted in
+	// MemoryState().LostRows and said in the log. Nil: no file until a
+	// StartParquet, and the file then begins at the current row. It
+	// needs OutputArchive.
 	Parquet *ParquetOptions
+	// Backfill asks the writer for the rows it still holds in memory
+	// from before the connection, as far back as it has them; they are
+	// in this reader's memory for ArrowTable and the DuckDB views.
+	// False: the reader's memory begins with the writer's next row. A
+	// read cursor begins at the current row in both cases
+	// (ReadCursorOptions.FromOldest reads the backfill too). The writer
+	// must run a library that sends its live row; an earlier one is
+	// refused, and ConnectionState().Reason says so. With a stream of
+	// this process (read in place) it has no effect: its memory is the
+	// writer's.
+	Backfill bool
 }
 
 // Connect answers a stream to read: a Stream whose rows come from a
@@ -132,6 +161,7 @@ func (t *process) Connect(name string, o ConnectOptions) (*Stream, error) {
 			"needs ConnectOptions.OutputArchive: the archive its files go to", who)
 	}
 	a := &feed{Name: name, capacity: ringRows, columns: o.Columns,
+		backfill: o.Backfill, archivedRow: -1,
 		parquetOpt: parquetOpt, armed: o.Parquet != nil, written: -1,
 		closed: make(chan struct{}), log: t.log,
 		proc: t, root: root, tickets: tickets}
@@ -350,9 +380,10 @@ func (a *feed) waitRing(timeout time.Duration) (*ring.Ring, error) {
 }
 
 // newRing makes the reader's memory for a run of the writer, from the
-// schema the writer sent. With an output archive it is the ring of the
-// stream this reader writes there, which is made here: its ticket and
-// its live feed begin. Caller holds mu.
+// schema the writer sent: the pending ring, which is the reader's ring
+// when it has taken its first feed (begun). With an output archive it
+// is the ring of the stream this reader writes there, which is made
+// here, not published yet: begun publishes it. Caller holds mu.
 func (a *feed) newRing(schema *arrow.Schema, run string) error {
 	if a.outputArchive == "" {
 		// this goroutine is the ring's writer and may do output: the
@@ -361,13 +392,13 @@ func (a *feed) newRing(schema *arrow.Schema, run string) error {
 		if err != nil {
 			return err
 		}
-		a.ring, a.ownRing, a.run = r, true, run
+		a.pending, a.ownRing, a.run = r, true, run
 		return nil
 	}
 	a.owner.note(lockRecord(os.Getpid(), localIP(), a.proc.feeds.port, run))
 	out, err := a.proc.makeStream(a.Name, schema, StreamOptions{
 		Archive: a.outputArchive, Memory: &MemoryOptions{Rows: a.capacity},
-		Internal: a.internal}, run, true)
+		Internal: true}, run, true)
 	if err != nil {
 		return fmt.Errorf("the stream in the output archive %s: %w", a.outputArchive, err)
 	}
@@ -378,9 +409,87 @@ func (a *feed) newRing(schema *arrow.Schema, run string) error {
 		out.parquet = &o
 		out.mu.Unlock()
 	}
-	a.out, a.ring, a.ownRing, a.run = out, out.ring, false, run
+	a.out, a.pending, a.ownRing, a.run = out, out.ring, false, run
+	a.found, a.archivedRow = false, -1
 	return nil
 }
+
+// findArchivedRow: after newRing, before the run's first row, for a
+// reader whose files are on. It finds the newest row of this run that
+// the output archive holds already. An earlier process of this reader
+// that was connected to the same run of the writer wrote those rows;
+// this one's files go on from the row after (firstRow, take). The
+// files' writer is built for it, so what that process left unfinished
+// is finished, and the catalog's first pass is waited for. When that
+// fails the files do not start, and it is said: with the rows the
+// archive holds not known, a file could hold a row a second time.
+func (a *feed) findArchivedRow() {
+	a.mu.Lock()
+	out, want := a.out, a.out != nil && a.armed && !a.refused && !a.found
+	a.mu.Unlock()
+	if !want {
+		return
+	}
+	row := int64(-1)
+	cat, err := out.readyParquet()
+	if err == nil && cat != nil {
+		row, err = cat.waitResumeRow(a.closed)
+	}
+	select {
+	case <-a.closed:
+		return
+	default:
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.out != out {
+		return
+	}
+	if err != nil {
+		a.started(err)
+		return
+	}
+	a.archivedRow, a.found = row, true
+	if row >= 0 {
+		a.log.Info(fmt.Sprintf("[%s] the output archive %s holds this run's "+
+			"rows up to row %d: the files go on from row %d", a.Name,
+			a.outputArchive, row, row+1))
+	}
+}
+
+// firstRow is the row to ask the writer for: the earliest row that
+// anything in this process needs (ring.FeedFirstRow). With a ring that
+// took a feed of this run, the row after its rows; else row 0 for a
+// backfill, else the row this reader's files go on from, else the
+// writer's next row.
+func (a *feed) firstRow() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	needed := int64(-1)
+	if a.out != nil && a.armed && !a.refused && a.found && a.archivedRow >= 0 &&
+		!a.out.recording() {
+		needed = a.archivedRow + 1
+	}
+	return ring.FeedFirstRow(a.ring, a.backfill, needed)
+}
+
+// begun: the pending ring took its first feed: it begins at the row its
+// rows will have, and it is the reader's ring from now. The stream of
+// the output archive is published (its ticket, its live feed), unless
+// Unpublish was called: a reader that connects to it gets those row
+// numbers. Caller holds mu.
+func (a *feed) begun() error {
+	a.ring, a.pending = a.pending, nil
+	if a.out != nil && !a.internal {
+		return a.out.Publish()
+	}
+	return nil
+}
+
+// errAskAgain: the connection was dropped before a row was taken,
+// because this reader's files need an earlier row than the row it
+// asked for; the next connection asks for that row.
+var errAskAgain = errors.New("the reader asks again, for an earlier row")
 
 // started notes the outcome of a start of the files. Caller holds mu.
 func (a *feed) started(err error) error {
@@ -421,6 +530,9 @@ func (a *feed) publish(call string, on bool) error {
 	a.mu.Lock()
 	a.internal = !on
 	out := a.out
+	if a.ring == nil {
+		out = nil // not begun: begun publishes it
+	}
 	a.mu.Unlock()
 	switch {
 	case out == nil:
@@ -454,10 +566,10 @@ func (a *feed) startParquet(label string, o *ParquetOptions) error {
 		a.parquetOpt, given = &opts, &opts
 	}
 	a.label, a.armed, a.refused = label, true, false
-	if a.out == nil {
+	if a.out == nil || a.ring == nil {
 		return nil // noted: the files begin with the first row received
 	}
-	return a.started(a.out.startParquet(label, given, -1))
+	return a.started(a.out.startParquet(label, given, -1, -1))
 }
 
 // stopParquet ends the open file, with every row received up to now in
@@ -555,7 +667,11 @@ func (a *feed) writtenRow() int64 {
 func (a *feed) dropRing() error {
 	a.mu.Lock()
 	out, r, own := a.out, a.ring, a.ownRing
-	a.ring, a.out, a.ownRing = nil, nil, false
+	if r == nil {
+		r = a.pending // a ring that took no feed
+	}
+	a.ring, a.pending, a.out, a.ownRing = nil, nil, nil, false
+	a.found, a.archivedRow = false, -1
 	a.mu.Unlock()
 	switch {
 	case out != nil:
@@ -626,6 +742,9 @@ func (a *feed) lifecycle(t *process) {
 			// row numbers start again at 0, and the ring rightly refuses
 			// a row number that goes back.
 			err := a.receive(a.lastTicket.Load())
+			if errors.Is(err, errAskAgain) {
+				err = a.receive(a.lastTicket.Load())
+			}
 			select {
 			case <-a.closed:
 				a.state.Store("closed")
@@ -668,10 +787,11 @@ func (a *feed) receive(tk *Ticket) error {
 		}
 	}()
 
-	// The request: the row after the rows this reader has, so a reader
-	// that connects again gets the rows it missed, when the writer
-	// still holds them; with no ring yet, the writer's next row.
-	req, err := ring.NewFeedRequest(a.Name, ring.FeedFirstRow(a.current()), a.columns)
+	// The request: the earliest row that anything here needs. A reader
+	// that connects again asks for the row after the rows it has, and
+	// gets the rows it missed when the writer still holds them.
+	asked := a.firstRow()
+	req, err := ring.NewFeedRequest(a.Name, asked, a.columns)
 	if err != nil {
 		return err
 	}
@@ -701,13 +821,51 @@ func (a *feed) receive(tk *Ticket) error {
 			"cannot be read: %w", a.Name, addr, err)
 	}
 	a.mu.Lock()
-	if a.ring == nil {
+	stale := a.ring == nil && a.pending != nil && (tk.Run == "" || tk.Run != a.run)
+	a.mu.Unlock()
+	if stale {
+		// A ring that took no feed, and the ticket names another run
+		// than the ring's, or none: the writer may have started again,
+		// and a ring is of one run. This connection gets a new one.
+		if err := a.dropRing(); err != nil {
+			a.log.Error(fmt.Sprintf("[%s] the stream in the output archive "+
+				"%s, which took no row: its close failed: %v", a.Name, a.outputArchive, err))
+		}
+	}
+	a.mu.Lock()
+	if a.ring == nil && a.pending == nil {
 		if err := a.newRing(schema, tk.Run); err != nil {
 			a.mu.Unlock()
 			return err
 		}
 	}
-	err = a.ring.BeginFeed(msg) // the ring in hand takes this feed's rows
+	a.mu.Unlock()
+	if a.outputArchive != "" {
+		// The files of the stream this reader writes may go on from an
+		// earlier process's: what they need of the writer is known
+		// only now, and when it is an earlier row than the row asked
+		// for, this connection is dropped and the next one asks for
+		// that row.
+		a.findArchivedRow()
+		if a.firstRow() != asked {
+			return errAskAgain
+		}
+	}
+	a.mu.Lock()
+	r := a.ring
+	if r == nil {
+		r = a.pending
+	}
+	if r == nil { // the feed closed, or its ring was dropped
+		a.mu.Unlock()
+		return fmt.Errorf("stream %s: the reader's memory is gone", a.Name)
+	}
+	// the ring in hand takes this feed's rows; a ring is the reader's
+	// only when it has begun
+	err = r.BeginFeed(msg, a.backfill)
+	if err == nil && a.ring == nil {
+		err = a.begun()
+	}
 	a.mu.Unlock()
 	if err != nil {
 		return err
@@ -757,8 +915,17 @@ func (a *feed) take(msg []byte, h ring.FeedHeader) error {
 	for {
 		a.mu.Lock()
 		if a.out != nil && a.armed && !a.refused && !a.out.recording() {
-			// the files are on: this message's first row begins one
-			a.started(a.out.startParquet(a.label, nil, h.Row))
+			// the files are on: this message's first row begins one, or
+			// the row after the rows of this run that the output
+			// archive holds already, when that is later. Files turned
+			// on after the run's first connection was made
+			// (StartParquet, before its first row) begin at the
+			// current row: what the archive holds was not looked for.
+			if a.found {
+				a.started(a.out.startParquet(a.label, nil, h.Row, a.archivedRow))
+			} else {
+				a.started(a.out.startParquet(a.label, nil, -1, -1))
+			}
 		}
 		err := a.ring.ApplyFeed(msg)
 		if err == nil && a.out != nil {

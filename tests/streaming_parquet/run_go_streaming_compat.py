@@ -568,6 +568,134 @@ def _():
                                            'catalog.sqlite'))
 
 
+@test("a backfill across languages: a Go reader gets the rows a Python "
+      "writer held before the connection, and a Python reader a Go "
+      "writer's; a read cursor begins at the row of the connection")
+def _():
+    name = 'x/back-py'
+    s = sp.create_stream(name, SCHEMA, archive=ROOT,
+                         memory=sp.MemoryOptions(rows=8000))
+    try:
+        for i in range(1500):
+            s.append({'n': i, 'x': i * 0.5, 's': f'row-{i}'})
+        r = subprocess.run([BIN, 'connect-backfill', ROOT, name, '1499'],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        # oldest row, newest row, rows of a read cursor, rows of one from
+        # the oldest row
+        assert r.stdout.split() == ['0', '1499', '0', '1500'], r.stdout
+    finally:
+        s.close()
+    name = 'x/back-go'
+    writer = subprocess.Popen([BIN, 'serve', ROOT, name, '3000', '4'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True)
+    first = a = late = None
+    try:
+        _wait(lambda: name in sp.list_streams(ROOT), "the Go writer's ticket")
+        first = sp.connect(name, input_archive=ROOT)
+        _wait(lambda: first.get_newest_row_number() >= 800, "row 800")
+        a = sp.connect(name, input_archive=ROOT, backfill=True,
+                       memory=sp.MemoryOptions(rows=8000))
+        late = sp.connect(name, input_archive=ROOT,     # no backfill
+                          memory=sp.MemoryOptions(rows=8000))
+        cursor, everything = a.read_cursor(), a.read_cursor(from_oldest=True)
+        _wait(lambda: a.get_newest_row_number() == 2999, "row 2999")
+        n = a.arrow_table().column('n').to_pylist()
+        assert n == list(range(3000)), (n[:3], len(n))
+        assert [r.n for r in everything] == n
+        got = [r.n for r in cursor]
+        assert got == list(range(3000 - len(got), 3000)) and len(got) <= 2200, \
+            (got[:3], len(got))
+        _wait(lambda: late.get_newest_row_number() == 2999, "row 2999")
+        plain = late.arrow_table().column('n').to_pylist()
+        assert plain and plain[0] > 800 and plain == list(range(plain[0], 3000)), \
+            (plain[:3], len(plain))
+    finally:
+        for x in (first, a, late):
+            if x is not None:
+                x.close()
+        if writer.poll() is None:
+            writer.kill()
+
+
+@test("a reader with an output archive that starts again, across "
+      "languages: a Go reader of a Python writer and a Python reader of a "
+      "Go writer go on from the rows their archive holds; no row is in "
+      "the files twice and none is missed")
+def _():
+    from streaming_parquet import _tickets
+    name = 'x/goon-py'
+    with tempfile.TemporaryDirectory() as out:
+        s = sp.create_stream(name, SCHEMA, archive=ROOT,
+                             memory=sp.MemoryOptions(rows=8000))
+        child = None
+        try:
+            i = 0
+
+            def write(stop):
+                nonlocal i
+                while i < stop:
+                    for _ in range(100):
+                        s.append({'n': i, 'x': i * 0.5, 's': f'row-{i}'})
+                        i += 1
+                    time.sleep(0.02)
+
+            for label, upto, want in (('ONE', 1000, 1000), ('TWO', 2500, 2500)):
+                child = subprocess.Popen(
+                    [BIN, 'connect', ROOT, name, str(want), out, label],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                if label == 'ONE':
+                    # the Go reader is connected before the first row
+                    _wait(lambda: _tickets.get_ticket(out, name) is not None
+                          or child.poll() is not None,
+                          "the Go process's ticket in the output archive")
+                    assert child.poll() is None, child.stderr.read()
+                write(upto)
+                o, err = child.communicate(timeout=40)
+                assert child.returncode == 0, err
+                assert f'{label}' in o, o
+                write(upto + 500)               # rows no reader has
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+            run = s._run
+            s.close()
+        n, runs = _files_of(out, name)
+        assert len(n) >= 2500 and n == list(range(len(n))), \
+            (len(n), n[:3], [k for k in range(1, len(n)) if n[k] != n[k - 1] + 1][:5])
+        assert set(runs) == {run} and len(runs) == 2, (runs, run)
+
+    name = 'x/goon-go'
+    with tempfile.TemporaryDirectory() as out:
+        writer = subprocess.Popen([BIN, 'serve', ROOT, name, '10000', '4'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        a = None
+        try:
+            _wait(lambda: name in sp.list_streams(ROOT), "the Go writer's ticket")
+            for stop in (3000, 9999):
+                a = sp.connect(name, input_archive=ROOT, output_archive=out,
+                               memory=sp.MemoryOptions(rows=20000),
+                               parquet=sp.ParquetOptions(row_group_rows=500,
+                                                         checkpoint_seconds=0.1))
+                _wait(lambda: a.get_archive_row_number() >= stop,
+                      f"row {stop} in the output archive")
+                assert a.memory_state().lost_rows == 0, a.memory_state()
+                a.close()
+                a = None
+                time.sleep(0.4)                 # rows no reader has
+        finally:
+            if a is not None:
+                a.close()
+            if writer.poll() is None:
+                writer.kill()
+        n, runs = _files_of(out, name)
+        assert n and n[-1] == 9999 and n == list(range(n[0], 10000)), \
+            (len(n), n[:3], [k for k in range(1, len(n)) if n[k] != n[k - 1] + 1][:5])
+        assert len(runs) == 2 and len(set(runs)) == 1, runs
+
+
 @test("the Go packages' copies of the C cores are the cores")
 def _():
     assert not sync_core.differing(), sync_core.differing()

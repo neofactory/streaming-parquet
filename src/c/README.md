@@ -23,6 +23,8 @@ A process in Go or Python connects to the stream with an **output archive**. The
 
 The readers connect to the receiver, so they need no path to the sender. The receiver finds the sender by the ticket in the directory. On another machine it reads that directory (a shared file system), or it gets a direct ticket: the sender's address and `sp_sender_port`.
 
+A receiver that starts again while the sender runs on asks the sender for the row after the rows its output archive holds, and its files go on from there: no row twice, and none missed while the sender's ring still holds them. For that the receiver finds the sender by the ticket in the directory, which names the sender's run; a direct ticket names no run, and such a receiver begins at the sender's next row. A reader with `backfill=True` (Go: `Backfill: true`) gets the rows the sender still holds from before its connection.
+
 ## The calls ([`sp_sender.h`](sp_sender.h))
 
 ```c

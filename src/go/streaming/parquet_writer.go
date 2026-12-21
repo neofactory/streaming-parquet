@@ -566,12 +566,12 @@ func (a *parquetWriter) plan() error {
 	return a.enqueue(false, committed)
 }
 
-// enqueue pins the rows [cursor, committed) and queues the write the
-// plan names for them: a final row group, or a checkpoint of the tail,
-// which leaves the cursor where it is so the next row group writes the
-// same rows. force: a row group whatever is due.
+// enqueue pins the rows [group start, committed) and queues the write
+// the plan names for them: a final row group, or a checkpoint of the
+// tail, which leaves the group start where it is so the next row group
+// writes the same rows. force: a row group whatever is due.
 func (a *parquetWriter) enqueue(force bool, committed int64) error {
-	cursor := a.wp.cursor()
+	cursor := a.wp.groupStart()
 	if committed <= cursor {
 		return nil
 	}
@@ -755,12 +755,17 @@ func sliceRecords(recs []arrow.RecordBatch, offset, rows int64) []arrow.RecordBa
 // start is the mark of a new file: rows committed from THIS moment land
 // in a fresh file labeled `label`. A file that is open ends here, with
 // every row committed before the mark in it.
-func (a *parquetWriter) start(label string) error { return a.startAt(label, -1) }
+func (a *parquetWriter) start(label string) error { return a.startAt(label, -1, -1) }
 
 // startAt is start with the mark at row number mark: for a ring whose
-// first row is still to come (a reader's). A negative mark is after the
-// newest committed row.
-func (a *parquetWriter) startAt(label string, mark int64) error {
+// first row is still to come (a reader's). A negative mark is the
+// current row: after the newest committed row, or, on a reader's ring
+// that still takes rows from before its connection, the live row.
+// archivedRow: the files go on from an earlier process's, and this is
+// the newest row of this run that the archive holds already (-1: none):
+// the file begins after it, and rows the writer's live feed no longer
+// gave between it and the mark are a hole, counted as lost and said.
+func (a *parquetWriter) startAt(label string, mark, archivedRow int64) error {
 	var err error
 	if a.wp.on() {
 		err = a.flushAll()
@@ -777,9 +782,16 @@ func (a *parquetWriter) startAt(label string, mark int64) error {
 	if !a.wp.on() {
 		// off until now: the rows before the mark are not planned
 		if mark < 0 {
-			mark = a.ring.NewestSeq() + 1
+			mark = a.ring.ReadCursorStart(false, false, a.ring.NewestSeq()+1)
 		}
-		a.wp.start(mark)
+		if hole := a.wp.resume(mark, archivedRow); hole > 0 {
+			a.log.Error(fmt.Sprintf("[%s] ROWS NOT IN THE FILES: the archive "+
+				"holds this run's rows up to row %d, and the first row "+
+				"received is row %d: the writer's live feed no longer gave "+
+				"the %d rows [%d, %d), and they are in no file. The file "+
+				"goes on from row %d", a.name, archivedRow, mark, hole,
+				archivedRow+1, mark, mark))
+		}
 	}
 	return nil
 }

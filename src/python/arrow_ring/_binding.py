@@ -108,12 +108,12 @@ struct ArrowArray {
     void (*release)(struct ArrowArray *);
     void *private_data;
 };
-typedef struct ArChunkCursor ArChunkCursor;
+typedef struct ArChunks ArChunks;
 int ar_chunks_open(ArRing *ring, int64_t lo, int64_t hi,
-                   int64_t chunk_rows, ArChunkCursor **out, Report *report);
-int ar_chunks_next(ArChunkCursor *cursor, struct ArrowArray *out,
+                   int64_t chunk_rows, ArChunks **out, Report *report);
+int ar_chunks_next(ArChunks *chunks, struct ArrowArray *out,
                    int64_t *first_seq, Report *report);
-void ar_chunks_free(ArChunkCursor *cursor);
+void ar_chunks_free(ArChunks *chunks);
 int ar_append_batch(ArRing *ring, void *batch, Report *report);
 int ar_append_batch_at(ArRing *ring, void *batch, int64_t first_seq,
                        Report *report);
@@ -138,10 +138,15 @@ typedef struct {
   int64_t row;
   int64_t revision;
   int64_t rows;
+  int64_t live_row;
 } ArFeedHeader;
 int ar_feed_header(const void *header, ArFeedHeader *out, Report *report);
 void ar_feed_free(void *message);
-int64_t ar_feed_first_row(const ArRing *ring);
+int64_t ar_feed_first_row(const ArRing *ring, int backfill,
+                          int64_t needed_row);
+int64_t ar_feed_live_row(const ArRing *ring);
+int64_t ar_read_cursor_start(const ArRing *ring, int from_oldest,
+                             int before_ring, int64_t next_row);
 int ar_feed_request(const char *name, int64_t first_row,
                     const char *const *columns, int32_t n_columns,
                     void **out, int64_t *out_len, Report *report);
@@ -151,7 +156,7 @@ int ar_feed_hello_read(const void *message, int64_t len,
 int ar_feed_check(const ArRing *ring, const void *hello, int64_t len,
                   Report *report);
 int ar_feed_begin(ArRing *ring, const void *hello, int64_t len,
-                  Report *report);
+                  int backfill, Report *report);
 int ar_feed_apply(ArRing *ring, const void *message, int64_t len,
                   Report *report);
 int ar_feed_error_read(const void *message, int64_t len, const char **text,
@@ -539,7 +544,7 @@ class Ring:
         reaches it raises StaleReadError naming the rows: the read was
         lapped. This is what the DuckDB views read through, so a scan
         holds only its current chunk however long the query runs."""
-        out = ffi.new("ArChunkCursor **")
+        out = ffi.new("ArChunks **")
         r = _report()
         _check(lib.ar_chunks_open(self._c, int(lo),
                                   INT64_MAX if hi is None else int(hi),
@@ -625,20 +630,37 @@ class Ring:
         r = _report()
         _check(lib.ar_feed_check(self._c, ffi.from_buffer(hello), length, r), r)
 
-    def begin_feed(self, hello, length):
+    def begin_feed(self, hello, length, backfill=False):
         """check_feed, and then the ring's next row is the row the
         HELLO's feed begins at, when that is above it: a new ring begins
-        where its writer is. The ring's writer thread calls it."""
+        where its feed does. The ring keeps the HELLO's live row.
+        backfill: the reader asked for one; raises when the HELLO does
+        not say its live row (a writer from before it). The ring's
+        writer thread calls it."""
         wr = self._wr
-        st = lib.ar_feed_begin(self._c, ffi.from_buffer(hello), length, wr)
+        st = lib.ar_feed_begin(self._c, ffi.from_buffer(hello), length,
+                               1 if backfill else 0, wr)
         if wr.lines or wr.dropped:
             self._lines.take(wr)         # a jump in a ring with rows makes a line
         _check(st, wr)
 
-    def feed_first_row(self):
-        """The row a reader with this ring asks for in its REQUEST: the
-        ring's next row (_feed.first_row)."""
-        return lib.ar_feed_first_row(self._c)
+    def feed_first_row(self, backfill=False, needed_row=-1):
+        """The row a reader with this ring asks for in its REQUEST
+        (_feed.first_row)."""
+        return lib.ar_feed_first_row(self._c, 1 if backfill else 0, needed_row)
+
+    @property
+    def live_row(self):
+        """The live row of the feed this ring took last: its writer's
+        next row when the connection was made. -1 when the writer did
+        not say, and for a ring that took no feed."""
+        return lib.ar_feed_live_row(self._c)
+
+    def read_cursor_start(self, from_oldest, before_ring, next_row):
+        """The row a new read cursor of this ring begins at
+        (arrow_ring.h: ar_read_cursor_start)."""
+        return lib.ar_read_cursor_start(self._c, 1 if from_oldest else 0,
+                                        1 if before_ring else 0, next_row)
 
     def apply_feed(self, message, length):
         """Put the rows of a ROWS message (the first `length` bytes of

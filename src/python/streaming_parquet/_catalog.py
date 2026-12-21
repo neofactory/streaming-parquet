@@ -282,6 +282,12 @@ class Catalog:
 
     # ---- what the stream calls -------------------------------------------
 
+    def archived_row(self, run):
+        """The newest row of the run `run` in the files the catalog of
+        the last pass lists; -1 when it lists none of that run. Called
+        on the catalog thread (on_listed)."""
+        return self._cat.archived_row(run) if self._cat is not None else -1
+
     def set_interval(self, retry_s, copy_s):
         """The retry wait and the dated copies' interval, from now on."""
         self._retry_s = retry_s

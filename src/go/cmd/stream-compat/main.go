@@ -385,6 +385,50 @@ func main() {
 			}
 		}
 		fmt.Println(out)
+	case "connect-backfill":
+		// A reader that asks for the rows from before its connection.
+		// It prints the row number of the oldest row in its memory, of
+		// the newest, the count of rows a read cursor made before the
+		// connection gave, and the count one from the oldest row gave.
+		lastRow, _ := strconv.Atoi(os.Args[4])
+		a, err := streaming.Connect(name, streaming.ConnectOptions{InputArchive: archive,
+			Backfill: true, Memory: &streaming.MemoryOptions{Rows: 20000}})
+		if err != nil {
+			die(err)
+		}
+		defer a.Close()
+		early := a.ReadCursor()
+		all := a.ReadCursor(streaming.ReadCursorOptions{FromOldest: true})
+		table := waitRows(a, lastRow+1)
+		defer table.Release()
+		oldest, lastN := int64(-1), int64(-1)
+		nl, _ := a.Column("n")
+		count := func(c *streaming.ReadCursor) (rows int64) {
+			for {
+				row, ok := c.Next()
+				if !ok {
+					return rows
+				}
+				n, _, err := row.I64(nl)
+				if err != nil {
+					die(err)
+				}
+				if n != row.RowNumber() {
+					die(fmt.Errorf("row %d has n %d", row.RowNumber(), n))
+				}
+				rows++
+			}
+		}
+		rowsOf(table, func(rec arrow.RecordBatch, i int) {
+			v := column(rec, "n").(*array.Int64).Value(i)
+			if oldest < 0 {
+				oldest = v
+			} else if v != lastN+1 {
+				die(fmt.Errorf("gap: n %d -> %d", lastN, v))
+			}
+			lastN = v
+		})
+		fmt.Println(oldest, lastN, count(early), count(all))
 	default:
 		os.Exit(2)
 	}

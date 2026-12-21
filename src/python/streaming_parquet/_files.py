@@ -160,9 +160,14 @@ class Files:
         return self.plan.on
 
     @property
-    def cursor(self):
+    def group_start(self):
         """The first row not yet planned as a row group."""
-        return self.plan.cursor
+        return self.plan.group_start
+
+    @property
+    def file_cursor(self):
+        """The file cursor: the next row to be written to a file."""
+        return self.plan.file_cursor
 
     @property
     def lost_rows(self):
@@ -171,7 +176,7 @@ class Files:
     def rows_only_in_memory(self):
         """Committed rows in no file yet: everything past the last
         checkpoint. With no file ever started, everything."""
-        return max(0, self._ring.newest_seq + 1 - self.plan.planned)
+        return max(0, self._ring.newest_seq + 1 - self.plan.file_cursor)
 
     def intervals(self):
         """The seconds of the time-driven writes, for the thread that
@@ -262,7 +267,7 @@ class Files:
         """Pin the pending rows and submit the write the plan names:
         a row group or a tail checkpoint. Under the lock: the plan
         moves here."""
-        rel = self._data.pin(self.cursor, committed)
+        rel = self._data.pin(self.group_start, committed)
         table = rel.detach()
         with self._lock:
             self._write_planned(rel, table, committed, force=False)
@@ -282,7 +287,7 @@ class Files:
         committed) and submit it. `table` is the detached table of the
         pin. force: a row group whatever is due (a cut, a start's mark,
         a stop). Caller holds the lock."""
-        before = self.plan.cursor
+        before = self.plan.group_start
         kind, lo, hi, lost = self.plan.plan(force, rel.lo, committed)
         if lost:
             _diag.error(
@@ -352,16 +357,57 @@ class Files:
         if not self.recording:
             return
         committed = self._ring.newest_seq + 1
-        rel = self._data.pin(self.cursor, committed)
+        rel = self._data.pin(self.group_start, committed)
         table = rel.detach()
         with self._lock:
             self._write_planned(rel, table, committed, force=True)
         self._pool.submit("parquet", self.name, self._do_cut, label)
 
-    def start(self, label=None, options=None, mark=None):
+    def make_ready(self, options, stopped):
+        """Build the writer now and answer the newest row of this run
+        that the archive holds already (-1: none). The writer's recovery
+        at start has then finished what an earlier process left, and
+        the catalog's first pass has listed it. For a user whose files
+        go on from an earlier process's (a reader with an output
+        archive), before its first row. The plan stays off; start()
+        turns it on. The writer is built on the parquet lane, as a
+        start builds it. `stopped`: () -> the caller is closing: the
+        wait ends, with an error. Raises when the writer cannot be
+        built or the catalog cannot be read."""
+        if options is None:
+            options = self.options or ParquetOptions()
+        _ring_sizes(self.name, self._ring_rows, options.row_group_rows)
+        if self.writer is None and self._nowhere is not None:
+            raise ValueError(self._nowhere)
+        self._own()                     # one writer of these files
+        done = threading.Event()
+        failed = []
+
+        def build():
+            try:
+                self._build_writer(options)
+            except Exception as e:
+                failed.append(e)
+            finally:
+                done.set()
+        self._pool.submit("parquet", self.name, build)
+        while not done.wait(0.1):
+            if stopped():
+                raise RuntimeError("closed before the writer was built")
+        if failed:
+            raise failed[0]
+        return self.writer.wait_resume_row(stopped)
+
+    def start(self, label=None, options=None, mark=None, archived_row=-1):
         """Start a new file now: a mark in the rows. `mark`: the row
         number the mark is at, for a ring whose first row is still to
-        come (a reader's); None = after the newest committed row."""
+        come (a reader's); None = the current row: after the newest
+        committed row, or, on a reader's ring that still takes rows from
+        before its connection, the live row. `archived_row`: the files
+        go on from an earlier process's, and this is the newest row of
+        this run that the archive holds already (make_ready): the file
+        begins after it, and rows the writer no longer had between it
+        and the mark are a hole, counted in lost_rows and said."""
         if options is not None and not isinstance(options, ParquetOptions):
             raise TypeError(f"start_parquet: options must be a "
                             f"ParquetOptions, got {type(options).__name__}")
@@ -375,7 +421,7 @@ class Files:
         committed = self._ring.newest_seq + 1
         rel = table = None
         if self.recording:
-            rel = self._data.pin(self.cursor, committed)
+            rel = self._data.pin(self.group_start, committed)
             table = rel.detach()
         # One hold of the lock for the mark and the task: no write of a
         # row after the mark can reach the lane ahead of the task that
@@ -385,8 +431,18 @@ class Files:
                 # the open file ends at the mark: what cut does
                 self._write_planned(rel, table, committed, force=True)
             else:
-                self.plan.start(self._ring.newest_seq + 1 if mark is None
-                                else mark)
+                if mark is None:
+                    mark = self._ring.read_cursor_start(
+                        False, False, self._ring.newest_seq + 1)
+                hole = self.plan.resume(mark, archived_row)
+                if hole:
+                    _diag.error(
+                        f"[{self.name}] ROWS NOT IN THE FILES: the archive "
+                        f"holds this run's rows up to row {archived_row}, "
+                        f"and the first row received is row {mark}: the "
+                        f"writer's live feed no longer gave the {hole} rows "
+                        f"[{archived_row + 1}, {mark}), and they are in no "
+                        f"file. The file goes on from row {mark}")
             self._pool.submit("parquet", self.name, self._do_start,
                               label, options)
 
@@ -396,7 +452,7 @@ class Files:
         if not self.recording:
             return
         committed = self._ring.newest_seq + 1
-        rel = self._data.pin(self.cursor, committed)
+        rel = self._data.pin(self.group_start, committed)
         table = rel.detach()
         with self._lock:
             if not self.recording:      # another thread's stop came first
@@ -423,20 +479,26 @@ class Files:
 
     # --- the parquet lane's tasks ----------------------------------------------
 
+    def _build_writer(self, options):
+        """The writer of a user created with none, built on the parquet
+        lane. True when this call built it."""
+        if self.writer is not None:
+            return False
+        writer = self._make_writer(options)
+        with self._lock:
+            self.writer = writer
+            self._writer_made(writer)
+            if self._next_open is not None:
+                # rows committed before the writer was built
+                # begin its first file
+                writer.set_next_open(self._next_open)
+                self._next_open = None
+        return True
+
     def _do_start(self, label, options):
         try:
-            if self.writer is None:
-                # the first start of a user created with no writer
-                writer = self._make_writer(options)
-                with self._lock:
-                    self.writer = writer
-                    self._writer_made(writer)
-                    if self._next_open is not None:
-                        # rows committed before the writer was built
-                        # begin its first file
-                        writer.set_next_open(self._next_open)
-                        self._next_open = None
-            else:
+            # the first start of a user created with no writer builds it
+            if not self._build_writer(options):
                 self.writer.rotate()
                 self._ended()
             self.set_options(options)
