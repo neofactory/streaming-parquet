@@ -34,6 +34,7 @@ import re
 import socket
 import threading
 import time
+import weakref
 
 import pyarrow as pa
 
@@ -68,15 +69,19 @@ class ReadCursor:
     pass, as rows; arrow_table() gives them as one table. Each read
     cursor keeps its own place.
 
-    Where it begins: at the current row, the row after the newest one.
-    On a connected stream that still takes rows from before its
-    connection (connect(backfill=True)) the current row is the live
-    row, the writer's next row when the connection was made: the read
-    cursor gives the rows committed from the connection on, not the
-    backfill. `from_oldest=True`: at the oldest row in memory.
-    `since=(column, value)`: at the first row at or after that value.
-    A read cursor made before the stream is connected begins when it
-    connects, by the same rule.
+    Where it begins is evaluated once, when the stream is streaming: at
+    once for a cursor made while it is, else at the moment it next is.
+    A connected stream is streaming when it is connected and its memory
+    has every row its writer had committed when the connection was
+    made (connect(backfill=True): the whole backfill). Before that a
+    read cursor gives no row.
+      default            the current row. For a cursor that waited: the
+                         writer's next row when the connection was
+                         made, so it gives every row committed from the
+                         connection on, and not the rows from before it.
+      from_oldest=True   the oldest row in memory.
+      since=(column, value)   the first row at or after that value; the
+                         current row when memory has no such row yet.
 
     Rows recycled before this reader saw them are counted in `lost`. On
     a writer restart (a new run) the stream's row numbers start again
@@ -87,35 +92,48 @@ class ReadCursor:
         self._a = stream
         self._columns = list(columns) if columns else None
         self._from_oldest = bool(from_oldest)
+        self._since = None if from_oldest else since
         self.lost = 0
-        d = stream._resolve()
-        self._data = d
-        self._had_ring = d is not None
+        self._data = None
         self._next = 0
-        if d is not None:
-            newest = d.newest_visible_seq()
-            seq = -1
-            if since is not None and not from_oldest:
-                column, value = since
-                seq = d.seq_at_or_after(column, value)
-            # where a read cursor begins is the core's rule
-            self._next = seq if seq >= 0 else d.ring.read_cursor_start(
-                self._from_oldest, False, newest + 1)
+        self._started = False            # where it begins is evaluated
+        self._error = None               # why that failed, for the next use
+        feeder = stream._feeder
+        if feeder is None:
+            self._begin(False)           # a stream of this process: streaming
+        else:
+            feeder.cursor_made(self)     # now, or when the stream is streaming
+
+    def _begin(self, waited):
+        """Evaluate where the cursor begins: the stream is streaming.
+        waited: it was not when the cursor was made. The core has the
+        rule (arrow_ring.h: ar_read_cursor_start)."""
+        d = self._a._resolve()
+        if d is None:
+            return
+        newest = d.newest_visible_seq()
+        seq = -1
+        if self._since is not None:
+            column, value = self._since
+            seq = d.seq_at_or_after(column, value)
+        # since= with no such row in memory yet: the current row, also
+        # for a cursor that waited (the rows from the live row on are
+        # before the value)
+        self._next = seq if seq >= 0 else d.ring.read_cursor_start(
+            self._from_oldest, waited and self._since is None, newest + 1)
+        self._data = d
+        self._started = True
 
     def _current(self):
+        if self._error is not None:
+            raise self._error
+        if not self._started:
+            return None                  # the stream was not streaming yet
         d = self._a._resolve()
         if d is not self._data:
+            # a fresh ring (the writer started again): from its oldest
             self._data = d
-            if d is None:
-                self._next = 0
-            elif not self._had_ring:
-                # the stream connected after this read cursor was made
-                self._next = d.ring.read_cursor_start(self._from_oldest,
-                                                      True, 0)
-            else:
-                # a fresh ring (the writer started again): from its oldest
-                self._next = d.oldest_seq
-            self._had_ring = self._had_ring or d is not None
+            self._next = d.oldest_seq if d is not None else 0
         return d
 
     def __iter__(self):
@@ -221,12 +239,12 @@ class _Output:
         """The first connection of a run of the writer: make the stream
         of the output archive, and answer its memory (_StreamData), which
         is the reader's. The stream is not published yet: begun()
-        publishes it, when its ring has the row numbers its rows will
-        have. A reader whose files are on finds here what its output
-        archive holds of this run already (find_archived_row). A second
-        call answers the same memory when the stream took no feed yet
-        and the ticket names the same run. With another run, or with a
-        ticket that names none, the stream that took no feed is closed
+        publishes it, when the reader first streams the run. A reader
+        whose files are on finds here what its output archive holds of
+        this run already (find_archived_row). A second call answers the
+        same memory when the reader did not stream the run yet and the
+        ticket names the same run. With another run, or with a ticket
+        that names none, the stream that was not published is closed
         and a new one is made: the writer may have started again, and a
         stream is of one run. `stopped`: () -> the reader is closing."""
         from . import _core, _make_stream
@@ -257,10 +275,11 @@ class _Output:
         return data
 
     def begun(self):
-        """The ring took its first feed: it begins at the row its rows
-        will have. The stream is published in the output archive from
-        now (its ticket, its live feed), unless unpublish() was called:
-        a reader that connects to it gets those row numbers."""
+        """The reader streams the run for the first time: the ring has
+        the rows its feed began with, up to the live row. The stream is
+        published in the output archive from now (its ticket, its live
+        feed), unless unpublish() was called: a reader that connects to
+        it gets those row numbers."""
         with self._guard:
             s = self.stream
             first = not self._begun
@@ -489,7 +508,24 @@ class _Feeder:
         self._reason = None              # why not streaming, in words
         self._run = None                 # the writer's run streamed from
         self._local_stream = None        # the local stream read in place
-        self.data = None                 # _StreamData, built on first connect
+        # The memory the program reads (_StreamData): the ring of the run
+        # in hand, from the moment the reader first streamed it.
+        self.data = None
+        # A ring of the run in hand that is not the program's yet: it
+        # took no feed, or it has not caught up (a backfill that still
+        # arrives). _pending_run: the run the ticket named when it was
+        # made. _taking: the memory this connection's rows go to.
+        self._pending = None
+        self._pending_run = None
+        self._taking = None
+        # Streaming: connected, and the memory has every row the writer
+        # had committed when the connection was made (arrow_ring.h:
+        # ar_feed_caught_up). Read cursors made while it is not wait in
+        # _cursors, and begin at the moment it is.
+        self._streaming = False
+        self._cursors = weakref.WeakSet()
+        self._cursor_lock = threading.Lock()
+        self._where = None               # host:port of the connection in hand
         self.output = output             # _Output: the stream this reader writes in its output archive, or None
         self._closed = False
         self._sock = None                # the connection to the writer
@@ -609,15 +645,71 @@ class _Feeder:
         ring that took a feed of this run, the row after its rows; else
         row 0 for a backfill, else the row this reader's files go on
         from, else the writer's next row."""
+        data = self.data if self.data is not None else self._pending
         return _feed.first_row(
-            self.data.ring if self.data is not None else None,
+            data.ring if data is not None else None,
             self._backfill,
             self.output.needed_row() if self.output is not None else -1)
+
+    def _caught_up(self):
+        """After a HELLO, and after each message's rows: when the ring
+        in hand has every row up to the feed's live row, the reader is
+        streaming (arrow_ring.h: ar_feed_caught_up). The first time of a
+        run the ring is the program's from then, and the stream of an
+        output archive is published. The read cursors that waited
+        begin. Until then the program sees what it saw before the
+        connection, and the reason says what arrives."""
+        if self._streaming:
+            return
+        data = self._taking
+        ring = data.ring
+        if not ring.caught_up:
+            live = ring.live_row
+            self._reason = (
+                f"connected to {self._where}; the rows the writer committed "
+                f"before this connection are arriving: "
+                f"{live - ring.newest_seq - 1} to come, up to row {live - 1}")
+            return
+        if self.data is None:
+            self.data = data
+            self._pending = None
+            if self.output is not None:
+                self.output.begun()
+        self._core.connected()
+        self._streaming_is(True)
+        self._state, self._reason = "streaming", None
+
+    def _streaming_is(self, on):
+        """The reader is streaming from now, or no longer. When it is,
+        each read cursor that waited begins (ReadCursor._begin), in this
+        step: a cursor made in the same moment waits or finds the
+        stream streaming, and never neither."""
+        with self._cursor_lock:
+            self._streaming = on
+            if not on:
+                return
+            waiting = list(self._cursors)
+            self._cursors.clear()
+            for cursor in waiting:
+                try:
+                    cursor._begin(True)
+                except Exception as e:
+                    cursor._error = e    # raised at the cursor's next use
+
+    def cursor_made(self, cursor):
+        """A read cursor of this reader's stream: it begins now when the
+        reader is streaming, else at the moment it is."""
+        with self._cursor_lock:
+            if self._streaming:
+                cursor._begin(False)
+            else:
+                self._cursors.add(cursor)
 
     def _drop_ring(self):
         if self.output is not None and self._local_stream is None:
             self.output.ring_dropped()   # the stream of the run that is over
         old, self.data = self.data, None
+        self._pending = self._taking = None
         if old is not None and self._local_stream is None:
             old.mark_closed()            # a holder fails loudly, it does
                                          # not read a run that is over
@@ -642,8 +734,10 @@ class _Feeder:
                 if self.data is not None and self.data is not local._data:
                     self.data.mark_closed()
                 self.data = local._data
+                self._streaming_is(True)
                 while not self._closed and not local._data.closed:
                     self._stop_event.wait(timeout=TICKET_POLL_INTERVAL)
+                self._streaming_is(False)
                 if self._closed:
                     break
                 self._local_stream = None
@@ -656,7 +750,7 @@ class _Feeder:
             # them to the old ring is the livelock (the ring rightly
             # refuses a row number that goes back).
             ticket = self._ticket
-            where = f"{ticket.get('host')}:{ticket.get('feed_port')}"
+            where = self._where = f"{ticket.get('host')}:{ticket.get('feed_port')}"
             why = None
             again = True                 # one more connection, for an earlier row
             while again and not self._closed:
@@ -670,6 +764,16 @@ class _Feeder:
                         if self._closed:
                             break
                         self._sock = sock
+                    # A ring that never streamed (it took no feed, or
+                    # its backfill did not all arrive) is kept for this
+                    # connection only when the ticket names the same
+                    # run: a ring is of one run, and the writer may have
+                    # started again. Else this connection gets a new
+                    # one, and asks for the rows from the start.
+                    run = self._core.run or ticket.get("run")
+                    if self.data is None and self._pending is not None and (
+                            not run or run != self._pending_run):
+                        self._drop_ring()
                     # The request: the earliest row that anything here
                     # needs. A reader that connects again asks for the
                     # row after the rows it has, and gets the rows it
@@ -698,32 +802,35 @@ class _Feeder:
                         # now, and when it is an earlier row than the
                         # row asked for, this connection is dropped and
                         # the next one asks for that row.
-                        data = self.output.ring_made(
-                            schema, self._core.run or ticket.get("run"),
-                            lambda: self._closed)
+                        data = self._pending = self.output.ring_made(
+                            schema, run, lambda: self._closed)
+                        self._pending_run = run
                         if self._closed:
                             break
                         if self._first_row() != asked:
                             again = True
                             continue
                     elif data is None:
-                        data = _StreamData(
-                            self.name, schema, capacity=self._capacity,
-                            segment_bytes=self._segment_bytes)
-                    # the ring in hand takes this feed's rows; a ring
-                    # is the reader's only when it has begun
+                        if self._pending is None:
+                            self._pending = _StreamData(
+                                self.name, schema, capacity=self._capacity,
+                                segment_bytes=self._segment_bytes)
+                            self._pending_run = run
+                        data = self._pending
+                    # The ring in hand takes this feed's rows. It is
+                    # the program's, and the reader is streaming, when
+                    # it has every row up to the feed's live row: at
+                    # once for a feed that begins there, else when the
+                    # rows from before the connection have arrived.
                     data.ring.begin_feed(self._buf, n, self._backfill)
-                    if self.data is None:
-                        self.data = data
-                        if self.output is not None:
-                            self.output.begun()
-
-                    self._core.connected()
-                    self._state, self._reason = "streaming", None
+                    self._taking = data
+                    self._caught_up()
                     why = self._receive(sock, h.row)
                 except Exception as e:
                     why = f"connect to {where} failed: {e}"
                 finally:
+                    self._streaming_is(False)
+                    self._taking = None
                     with self._lock:
                         self._sock = None
                     if sock is not None:
@@ -753,7 +860,7 @@ class _Feeder:
                 if h.rows == 0:
                     # a quiet stream: the revision only (the core checks
                     # the message all the same)
-                    self.data.ring.apply_feed(self._buf, n)
+                    self._taking.ring.apply_feed(self._buf, n)
                 else:
                     messages += 1
                     rows += h.rows
@@ -793,7 +900,7 @@ class _Feeder:
             if self.output is not None:
                 self.output.before_rows(h.row)   # a file begins here
             try:
-                self.data.ring.apply_feed(self._buf, n)
+                self._taking.ring.apply_feed(self._buf, n)
             except PinStalledError as e:
                 if self._closed:
                     return
@@ -813,4 +920,5 @@ class _Feeder:
                 continue
             if self.output is not None:
                 self.output.after_rows()
+            self._caught_up()
             return

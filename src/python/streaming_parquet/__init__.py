@@ -370,8 +370,12 @@ def connect(name=None, input_archive=None, memory=None, columns=None,
     memory from before the connection, as far back as it has them; they
     are in this reader's memory for arrow_table() and the DuckDB views.
     Without it (the default) the reader's memory begins with the
-    writer's next row. A read cursor begins at the current row in both
-    cases (read_cursor(from_oldest=True) reads the backfill too). The
+    writer's next row. The stream is streaming
+    (connection_state().state) only when the whole backfill is in
+    memory: until then the program sees no row of it, as before the
+    connection, and the reason says how many rows are to come. A read
+    cursor begins at the current row in both cases
+    (read_cursor(from_oldest=True) reads the backfill too). The
     writer must run a library that sends its live row; an earlier one
     is refused, and connection_state().reason says so. With a stream of
     this process (read in place) it has no effect: its memory is the

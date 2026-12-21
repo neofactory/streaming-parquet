@@ -556,19 +556,31 @@ int64_t ar_feed_first_row(const ArRing *ring, int backfill,
  * its writer did not say, and for a ring that took no feed. */
 int64_t ar_feed_live_row(const ArRing *ring);
 
-/* The row a new read cursor of `ring` begins at.
+/* 1 when the ring has every row up to the live row of the feed it took
+ * last: the rows its writer had committed when the connection was made
+ * have arrived (a backfill; after a lost connection, the rows of the
+ * outage). From then a host says that its reader is streaming, and
+ * shows the ring to the program. 1 also when the writer did not say its
+ * live row, and for a ring that took no feed: nothing is waited for.
+ * A NULL ring: 0. */
+int ar_feed_caught_up(const ArRing *ring);
+
+/* The row a read cursor of `ring` begins at. A host evaluates it once,
+ * when the stream is streaming (ar_feed_caught_up): at once for a
+ * cursor made while it is, else at the moment it next is.
  *   from_oldest   the oldest row the ring holds
- *   before_ring   the cursor was made before the ring was (a reader not
- *                 yet connected): the live row, so the cursor gives the
- *                 rows committed from the connection on and not a
- *                 backfill; the ring's oldest row when the writer did
- *                 not say its live row
+ *   waited        the cursor was made while the stream was not
+ *                 streaming: the live row, the writer's next row when
+ *                 the connection was made. The cursor gives every row
+ *                 committed from the connection on, and not the rows
+ *                 from before it. next_row when the writer did not say
+ *                 its live row, and for a ring that took no feed (a
+ *                 reader in the writer's own process).
  *   else          next_row (the row after the newest row the host
- *                 shows), or the live row when that is later: a reader
- *                 that still takes the rows from before its connection.
+ *                 shows), or the live row when that is later.
  * A NULL ring: 0. */
 int64_t ar_read_cursor_start(const ArRing *ring, int from_oldest,
-                             int before_ring, int64_t next_row);
+                             int waited, int64_t next_row);
 
 /* The REQUEST message in *out (ar_feed_free it). columns: the top-level
  * columns wanted, in the order wanted; n_columns 0 for all of them. */

@@ -121,14 +121,20 @@ func FeedFirstRow(r *Ring, backfill bool, neededRow int64) int64 {
 // say, and for a ring that took no feed.
 func (r *Ring) LiveRow() int64 { return int64(C.ar_feed_live_row(r.c)) }
 
-// ReadCursorStart is the row a new read cursor of this ring begins at
-// (arrow_ring.h: ar_read_cursor_start).
-func (r *Ring) ReadCursorStart(fromOldest, beforeRing bool, nextRow int64) int64 {
+// CaughtUp reports whether this ring has every row up to the live row
+// of the feed it took last (arrow_ring.h: ar_feed_caught_up): its
+// reader is streaming from then.
+func (r *Ring) CaughtUp() bool { return C.ar_feed_caught_up(r.c) != 0 }
+
+// ReadCursorStart is the row a read cursor of this ring begins at
+// (arrow_ring.h: ar_read_cursor_start). waited: the cursor was made
+// while the stream was not streaming.
+func (r *Ring) ReadCursorStart(fromOldest, waited bool, nextRow int64) int64 {
 	o, b := C.int(0), C.int(0)
 	if fromOldest {
 		o = 1
 	}
-	if beforeRing {
+	if waited {
 		b = 1
 	}
 	return int64(C.ar_read_cursor_start(r.c, o, b, C.int64_t(nextRow)))

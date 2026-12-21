@@ -35,6 +35,8 @@ SOURCES = ("arrow_ring.c", "pqc.c", "pqc_upload.c", "sp.c", "sp_catalog.c")
 #: question about a value the object holds, and cannot fail. A new one
 #: is added here with its reason, or it takes a Report.
 INT_WITHOUT_REPORT = {
+    # arrow_ring.h
+    "ar_feed_caught_up": "a yes or no",
     # pqc.h
     "pqc_reader_chunk": "reads the idx-th entry; -1 past the last",
     "pqc_ckpt_object_parse": "a yes or no, with the parts of the name",

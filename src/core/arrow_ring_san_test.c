@@ -706,8 +706,14 @@ static void feed_tests(void) {
     CHECK(hh.row == next && hh.live_row == next && hh.rows == 0 &&
           ar_feed_live_row(fresh) == next, "feed: the live row of a feed "
           "from the writer's next row");
-    /* a new read cursor: the live row for one made before the ring;
+    /* such a ring has caught up at once: nothing is waited for */
+    CHECK(ar_feed_caught_up(fresh) == 1 && ar_feed_caught_up(w) == 1 &&
+          ar_feed_caught_up(NULL) == 0, "feed: a ring whose feed begins at "
+          "the live row has caught up; so has a ring that took no feed");
+    /* a read cursor: the live row for one that waited for the stream;
      * else the row after the newest, or the live row when that is later */
+    CHECK(ar_read_cursor_start(w, 0, 1, 17) == 17, "feed: a read cursor that "
+          "waited, on a ring that took no feed, begins at the next row");
     CHECK(ar_read_cursor_start(fresh, 0, 1, 0) == next &&
           ar_read_cursor_start(fresh, 0, 0, next - 3) == next &&
           ar_read_cursor_start(fresh, 0, 0, next + 2) == next + 2 &&
@@ -749,10 +755,14 @@ static void feed_tests(void) {
           "the row asked for, and its live row is the writer's next row");
     OK(ar_feed_begin(back, kept, hello_len, 1, &R), back, "backfill: begin");
     CHECK(ar_feed_live_row(back) == next, "backfill: the ring keeps the live row");
+    CHECK(ar_feed_caught_up(back) == 0, "backfill: the ring has not caught "
+          "up before its rows arrived");
     CHECK(drain(bf, back, 1, NULL) >= 1 && ar_newest_seq(back) == next - 1 &&
           ar_oldest_seq(back) > 0 && ar_oldest_seq(back) < next - 1 &&
           rows_differ(w, back, ar_oldest_seq(back), next) == 0,
           "backfill: the reader's ring has the rows the writer still held");
+    CHECK(ar_feed_caught_up(back) == 1, "backfill: the ring has caught up "
+          "when it has the rows up to the live row");
     CHECK(ar_read_cursor_start(back, 0, 1, 0) == next &&
           ar_read_cursor_start(back, 0, 0, ar_newest_seq(back) + 1) == next &&
           ar_read_cursor_start(back, 1, 1, 0) == ar_oldest_seq(back),
@@ -775,9 +785,10 @@ static void feed_tests(void) {
           "the ring took no feed");
     OK(ar_feed_begin(old, kept, hello_len, 0, &R), old, "backfill: an earlier "
        "writer's HELLO with no backfill");
-    CHECK(ar_feed_live_row(old) == -1 && ar_read_cursor_start(old, 0, 1, 0) == ar_oldest_seq(old),
-          "backfill: with no live row a read cursor made before the ring "
-          "begins at the ring's oldest row");
+    CHECK(ar_feed_live_row(old) == -1 && ar_feed_caught_up(old) == 1 &&
+          ar_read_cursor_start(old, 0, 1, 5) == 5,
+          "backfill: with no live row the ring has caught up at once, and a "
+          "read cursor that waited begins at the next row");
     /* a live row below the feed's first row is not a HELLO */
     kept[6] = 1;
     kept[16] = 9;                       /* the feed begins at row 9 */

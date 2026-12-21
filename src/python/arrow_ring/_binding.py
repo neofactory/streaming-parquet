@@ -145,8 +145,9 @@ void ar_feed_free(void *message);
 int64_t ar_feed_first_row(const ArRing *ring, int backfill,
                           int64_t needed_row);
 int64_t ar_feed_live_row(const ArRing *ring);
+int ar_feed_caught_up(const ArRing *ring);
 int64_t ar_read_cursor_start(const ArRing *ring, int from_oldest,
-                             int before_ring, int64_t next_row);
+                             int waited, int64_t next_row);
 int ar_feed_request(const char *name, int64_t first_row,
                     const char *const *columns, int32_t n_columns,
                     void **out, int64_t *out_len, Report *report);
@@ -656,11 +657,19 @@ class Ring:
         not say, and for a ring that took no feed."""
         return lib.ar_feed_live_row(self._c)
 
-    def read_cursor_start(self, from_oldest, before_ring, next_row):
-        """The row a new read cursor of this ring begins at
-        (arrow_ring.h: ar_read_cursor_start)."""
+    @property
+    def caught_up(self):
+        """True when this ring has every row up to the live row of the
+        feed it took last (arrow_ring.h: ar_feed_caught_up): its reader
+        is streaming from then."""
+        return bool(lib.ar_feed_caught_up(self._c))
+
+    def read_cursor_start(self, from_oldest, waited, next_row):
+        """The row a read cursor of this ring begins at (arrow_ring.h:
+        ar_read_cursor_start). waited: the cursor was made while the
+        stream was not streaming."""
         return lib.ar_read_cursor_start(self._c, 1 if from_oldest else 0,
-                                        1 if before_ring else 0, next_row)
+                                        1 if waited else 0, next_row)
 
     def apply_feed(self, message, length):
         """Put the rows of a ROWS message (the first `length` bytes of

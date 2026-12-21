@@ -2158,12 +2158,18 @@ int64_t ar_feed_live_row(const ArRing *r) {
   return r ? atomic_load(&((ArRing *)r)->live_row) : -1;
 }
 
-int64_t ar_read_cursor_start(const ArRing *r, int from_oldest, int before_ring,
+int ar_feed_caught_up(const ArRing *r) {
+  if (r == NULL) return 0;
+  int64_t live = atomic_load(&((ArRing *)r)->live_row);
+  return live < 0 || ar_newest_seq(r) + 1 >= live;
+}
+
+int64_t ar_read_cursor_start(const ArRing *r, int from_oldest, int waited,
                              int64_t next_row) {
   if (r == NULL) return 0;
   if (from_oldest) return ar_oldest_seq(r);
   int64_t live = atomic_load(&((ArRing *)r)->live_row);
-  if (before_ring) return live >= 0 ? live : ar_oldest_seq(r);
+  if (waited) return live >= 0 ? live : next_row;
   return live > next_row ? live : next_row;
 }
 
