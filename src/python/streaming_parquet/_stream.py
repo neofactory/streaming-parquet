@@ -550,7 +550,7 @@ class Stream:
         with self._ticket_lock:
             if self._published:
                 return
-            self._feed_server.register_stream(self.name, self.schema, self)
+            self._feed_server.register_stream(self.name, self)
             self._published = True
             self._ticket_last_state = None      # the next write goes to the archive
         _diag.info(f"[{self.name}] published")

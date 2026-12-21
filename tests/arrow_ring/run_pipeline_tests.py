@@ -223,6 +223,88 @@ def test_dynamic_relation_standing_view():
 
 # ---- the live feed on loopback: the real wire -------------------------------
 
+def test_hello_schema_is_the_cores_and_arrow_reads_it():
+    """The schema of a HELLO is written by the ring's core. pyarrow reads
+    it as the schema the ring was made with: every type the ring takes,
+    each field's metadata, and the schema's metadata; for chosen
+    columns, their fields in the order asked, with no schema metadata."""
+    from arrow_ring import _feed
+    F = pa.field
+    fields = [
+        F('i8', pa.int8(), nullable=False), F('i16', pa.int16()),
+        F('i32', pa.int32(), nullable=False), F('i64', pa.int64()),
+        F('u8', pa.uint8()), F('u16', pa.uint16(), nullable=False),
+        F('u32', pa.uint32()), F('u64', pa.uint64()),
+        F('f16', pa.float16()), F('f32', pa.float32()),
+        F('f64', pa.float64(), nullable=False,
+          metadata={'unit': 'mm', 'note': 'déjà vu', 'empty': ''}),
+        F('flag', pa.bool_()),
+        F('d32', pa.date32()), F('d64', pa.date64()),
+        F('t_s', pa.time32('s')), F('t_ms', pa.time32('ms')),
+        F('t_us', pa.time64('us')), F('t_ns', pa.time64('ns')),
+        F('ts_s', pa.timestamp('s')), F('ts_ms', pa.timestamp('ms', tz='UTC')),
+        F('ts_us', pa.timestamp('us', tz='America/Chicago'), nullable=False),
+        F('ts_ns', pa.timestamp('ns')),
+        F('dur_s', pa.duration('s')), F('dur_ms', pa.duration('ms')),
+        F('dur_us', pa.duration('us')), F('dur_ns', pa.duration('ns')),
+        F('dec', pa.decimal128(10, 2)), F('dec256', pa.decimal256(40, 5)),
+        F('fixed', pa.binary(16)), F('nothing', pa.binary(0)),
+        F('s', pa.string(), nullable=False), F('ls', pa.large_string()),
+        F('b', pa.binary()), F('lb', pa.large_binary()),
+        F('list', pa.list_(pa.float64())),
+        F('llist', pa.large_list(pa.int32())),
+        F('list_named', pa.list_(F('element', pa.int16(), nullable=False)),
+          metadata={'k': 'v'}),
+        F('pair', pa.list_(pa.uint16(), 2)),
+        F('times', pa.list_(pa.timestamp('us', tz='UTC'))),
+        F('servo', pa.struct([
+            F('pos', pa.int32(), nullable=False),
+            F('inner', pa.struct([F('name', pa.string()),
+                                  F('samples', pa.list_(pa.float32()))]),
+              nullable=False),
+            F('vel', pa.float64(), metadata={'unit': 'mm/s'})]),
+          nullable=False),
+        F('', pa.int32()),                       # a field with no name
+    ]
+    schema = pa.schema(fields, metadata={'made_by': 'the test', 'bytes': b'\x00\x01\xff'})
+
+    def hello_schema(ring, columns):
+        message = _feed.request('t/schema', -1, columns)
+        request = _feed.Request(message, len(message))
+        feed = _feed.Feed(ring, request)
+        try:
+            hello = bytes(feed.hello(1))
+            data = bytes(_feed.hello_schema(hello, len(hello)))
+            assert data[:4] == b'\xff\xff\xff\xff' and len(data) % 8 == 0, data[:8]
+            return pa.ipc.read_schema(pa.py_buffer(data))
+        finally:
+            feed.close()
+            request.close()
+
+    ring = Ring(schema, 16)
+    got = hello_schema(ring, None)
+    assert got.equals(schema, check_metadata=True), \
+        [(a, b) for a, b in zip(got, schema) if not a.equals(b, check_metadata=True)] \
+        or (got.metadata, schema.metadata)
+    assert got.metadata == schema.metadata, got.metadata
+    assert got.field('f64').metadata == {b'unit': b'mm', b'note': 'déjà vu'.encode(),
+                                         b'empty': b''}
+    # a reader's ring made from it gives the same schema again: a
+    # connected stream with an output archive sends what it was sent
+    assert hello_schema(Ring(got, 16), None).equals(schema, check_metadata=True)
+
+    part = hello_schema(ring, ['servo', 's', 'list_named', 'f64'])
+    want = pa.schema([schema.field('servo'), schema.field('s'),
+                      schema.field('list_named'), schema.field('f64')])
+    assert part.equals(want, check_metadata=True), part
+    assert part.metadata is None, part.metadata
+
+    # a schema with no metadata at all
+    plain = pa.schema([F('n', pa.int64(), nullable=False), F('x', pa.float64())])
+    got = hello_schema(Ring(plain, 16), None)
+    assert got.equals(plain, check_metadata=True) and got.metadata is None, got
+
+
 def test_live_feed_loopback_ring_to_ring():
     """Ring A's rows go to ring B as the live feed's messages, over a
     real TCP socket, while A's writer commits. This is the remote
@@ -255,7 +337,7 @@ def test_live_feed_loopback_ring_to_ring():
             message, _ = read_message(sock)
             request = _feed.Request(message, len(message))
             feed = _feed.Feed(a, request, 4096)   # a small buffer: several messages
-            sock.sendall(feed.hello(1, SCHEMA.serialize().to_pybytes()))
+            sock.sendall(feed.hello(1))
             while not done.is_set() or feed.next_row <= a.newest_seq:
                 message, rows = feed.next(1)
                 if rows:

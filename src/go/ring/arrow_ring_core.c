@@ -226,11 +226,37 @@ static char *dupstr(const char *s) {
   return d;
 }
 
-static int schema_copy(const struct ArrowSchema *src, struct ArrowSchema *dst) {
+/* The bytes of an ArrowSchema's metadata: a count of pairs, and for
+ * each pair the key's length, the key, the value's length, the value
+ * (the C Data Interface). 0 for none. */
+static int64_t metadata_bytes(const char *md) {
+  if (md == NULL) return 0;
+  int32_t n, len;
+  memcpy(&n, md, 4);
+  int64_t at = 4;
+  for (int32_t i = 0; i < 2 * n; i++) {
+    memcpy(&len, md + at, 4);
+    at += 4 + len;
+  }
+  return n > 0 ? at : 0;
+}
+
+/* with_metadata: the ring's own copy has the metadata, for the schema
+ * that a HELLO of the live feed carries. A copy that a consumer of the
+ * rows gets has none. */
+static int schema_copy(const struct ArrowSchema *src, struct ArrowSchema *dst,
+                       int with_metadata) {
   memset(dst, 0, sizeof(*dst));
   dst->format = dupstr(src->format ? src->format : "");
   dst->name = dupstr(src->name);
-  dst->metadata = NULL;   /* metadata deliberately not carried */
+  dst->metadata = NULL;
+  int64_t md = with_metadata ? metadata_bytes(src->metadata) : 0;
+  if (md > 0) {
+    char *m = malloc((size_t)md);
+    if (!m) return -1;
+    memcpy(m, src->metadata, (size_t)md);
+    dst->metadata = m;
+  }
   dst->flags = src->flags;
   dst->n_children = src->n_children;
   dst->dictionary = NULL;
@@ -240,7 +266,8 @@ static int schema_copy(const struct ArrowSchema *src, struct ArrowSchema *dst) {
     for (int64_t i = 0; i < src->n_children; i++) {
       dst->children[i] = calloc(1, sizeof(struct ArrowSchema));
       if (!dst->children[i]) return -1;
-      if (schema_copy(src->children[i], dst->children[i]) != 0) return -1;
+      if (schema_copy(src->children[i], dst->children[i], with_metadata) != 0)
+        return -1;
     }
   }
   dst->release = schema_release;
@@ -578,7 +605,7 @@ int ar_ring_new(const struct ArrowSchema *schema, int64_t capacity,
   r->leaves = fl.leaves;
   r->n_leaves = fl.n;
 
-  if (schema_copy(schema, &r->schema) != 0) {
+  if (schema_copy(schema, &r->schema, 1) != 0) {
     free(r);
     return err(report, REPORT_NO_MEMORY, "schema copy");
   }
@@ -1433,7 +1460,7 @@ static int stream_get_schema(struct ArrowArrayStream *s,
                              struct ArrowSchema *out) {
   StreamPriv *sp = s->private_data;
   /* errno-style return codes, per the C Stream Interface contract */
-  return schema_copy(&sp->rs->ring->schema, out) == 0 ? 0 : 12 /* ENOMEM */;
+  return schema_copy(&sp->rs->ring->schema, out, 0) == 0 ? 0 : 12 /* ENOMEM */;
 }
 
 static int stream_get_next(struct ArrowArrayStream *s,
@@ -2247,6 +2274,9 @@ struct ArFeed {
   ArRing *ring;
   int32_t *leaves;       /* the ring's leaves the feed carries, in its order */
   int32_t n_leaves;
+  int32_t *fields;       /* the ring's top-level fields it carries, in its order */
+  int32_t n_fields;
+  int all;               /* the request named no column: every field */
   int32_t n_bits;        /* its rows of bits: validity, and boolean values */
   int32_t n_var;         /* its variable-width leaves */
   int64_t row_bytes;     /* one row's bytes in the fixed-width leaves, and
@@ -2282,6 +2312,7 @@ void ar_feed_close(ArFeed *f) {
   if (f == NULL) return;
   if (f->ring) ring_unref(f->ring);
   free(f->leaves);
+  free(f->fields);
   free(f->pin.var_lo);
   free(f->buf);
   free(f);
@@ -2301,9 +2332,11 @@ int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
   f->cap = buffer_bytes ? buffer_bytes : AR_FEED_BUFFER_BYTES;
   if (f->cap < AR_FEED_HEADER_BYTES) f->cap = AR_FEED_HEADER_BYTES;
   f->leaves = calloc((size_t)(r->n_leaves ? r->n_leaves : 1), sizeof(int32_t));
+  f->fields = calloc((size_t)(r->schema.n_children ? r->schema.n_children : 1),
+                     sizeof(int32_t));
   f->pin.var_lo = calloc((size_t)(r->n_var ? r->n_var : 1), sizeof(int64_t));
   f->buf = malloc((size_t)f->cap);
-  if (!f->leaves || !f->pin.var_lo || !f->buf) {
+  if (!f->leaves || !f->fields || !f->pin.var_lo || !f->buf) {
     ar_feed_close(f);
     return err(report, REPORT_NO_MEMORY, "live feed: a buffer of %lld bytes",
                (long long)(buffer_bytes ? buffer_bytes : AR_FEED_BUFFER_BYTES));
@@ -2313,13 +2346,17 @@ int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
   if (q->n_columns == 0) {
     for (int32_t i = 0; i < r->n_leaves; i++) f->leaves[i] = i;
     f->n_leaves = r->n_leaves;
+    for (int64_t i = 0; i < s->n_children; i++) f->fields[i] = (int32_t)i;
+    f->n_fields = (int32_t)s->n_children;
+    f->all = 1;
   }
   for (int32_t c = 0; c < q->n_columns; c++) {
-    int32_t first = 0, count = 0;
+    int32_t first = 0, count = 0, field = 0;
     for (int64_t i = 0; i < s->n_children; i++) {
       int32_t n = field_leaves(s->children[i]);
       if (s->children[i]->name && strcmp(s->children[i]->name, q->columns[c]) == 0) {
         count = n;
+        field = (int32_t)i;
         break;
       }
       first += n;
@@ -2336,6 +2373,7 @@ int ar_feed_open(ArRing *r, const ArFeedRequest *q, int64_t buffer_bytes,
                  "'%s'", q->columns[c]);
     }
     for (int32_t k = 0; k < count; k++) f->leaves[f->n_leaves++] = first + k;
+    f->fields[f->n_fields++] = field;
   }
   for (int32_t k = 0; k < f->n_leaves; k++) {
     const Leaf *lf = &r->leaves[f->leaves[k]];
@@ -2378,25 +2416,290 @@ static int feed_room(ArFeed *f, int64_t need, Report *report) {
   return REPORT_OK;
 }
 
-int ar_feed_hello(ArFeed *f, int64_t revision, const void *schema,
-                  int64_t schema_len, const void **msg, int64_t *len,
+/* -- the schema of a HELLO: an Arrow IPC schema message --
+ *
+ * The bytes are an encapsulated message of the Arrow IPC format: the
+ * continuation mark (4 bytes of 0xFF), the length of the metadata (4
+ * bytes), and the metadata: a flatbuffer of the table Message whose
+ * header is a Schema (format/Message.fbs and format/Schema.fbs of
+ * Apache Arrow). The Arrow libraries read them (pyarrow.ipc.read_schema,
+ * arrow-go's ipc.NewReader), and so does a reader from before the core
+ * wrote them, when each host wrote them with its Arrow library.
+ *
+ * The flatbuffer is written from its start to its end: a table, and
+ * after it what the table refers to. A reference is 4 bytes: the
+ * distance from itself forward to its target, filled in when the target
+ * is written. A table begins with the distance back to its vtable. The
+ * vtable gives the place in the table of each member, by the member's
+ * number in the .fbs file. A value is aligned to its size, counted from
+ * the flatbuffer's first byte. */
+typedef struct { uint8_t *p; int64_t len, cap; int failed; } Fb;
+
+static void fb_zeros(Fb *b, int64_t n) {
+  if (b->failed) return;
+  if (b->len + n > b->cap) {
+    int64_t cap = b->cap ? b->cap : 1024;
+    while (cap < b->len + n) cap *= 2;
+    uint8_t *p = realloc(b->p, (size_t)cap);
+    if (!p) { b->failed = 1; return; }
+    b->p = p;
+    b->cap = cap;
+  }
+  memset(b->p + b->len, 0, (size_t)n);
+  b->len += n;
+}
+
+static void fb_align(Fb *b, int64_t to) {
+  if (b->len % to) fb_zeros(b, to - b->len % to);
+}
+
+/* `size` bytes of v at `at`, the least byte first. */
+static void fb_put(Fb *b, int64_t at, uint64_t v, int size) {
+  if (b->failed) return;
+  for (int k = 0; k < size; k++) b->p[at + k] = (uint8_t)(v >> (8 * k));
+}
+
+/* The reference at `at` gets its target. */
+static void fb_ref(Fb *b, int64_t at, int64_t target) {
+  fb_put(b, at, (uint64_t)(target - at), 4);
+}
+
+/* One member of a table: its number in the .fbs file, its size in
+ * bytes (1, 2, 4 or 8) and its value. A reference has the size 4 and
+ * the value 0. `at`: its place, which fb_table answers. */
+typedef struct { int slot, size; uint64_t value; int64_t at; } FbMember;
+
+/* A table whose .fbs has `slots` members, with the n members of m and
+ * no other. Answers the table's place. */
+static int64_t fb_table(Fb *b, int slots, FbMember *m, int n) {
+  fb_align(b, 4);
+  int64_t vtable = b->len, vtable_bytes = 4 + 2 * (int64_t)slots;
+  int64_t table = vtable + vtable_bytes + (vtable_bytes % 4 ? 2 : 0);
+  int64_t end = table + 4;
+  for (int i = 0; i < n; i++) {
+    end += (m[i].size - end % m[i].size) % m[i].size;
+    m[i].at = end;
+    end += m[i].size;
+  }
+  fb_zeros(b, end - vtable);
+  fb_put(b, vtable, (uint64_t)vtable_bytes, 2);
+  fb_put(b, vtable + 2, (uint64_t)(end - table), 2);
+  for (int i = 0; i < n; i++) {
+    fb_put(b, vtable + 4 + 2 * m[i].slot, (uint64_t)(m[i].at - table), 2);
+    fb_put(b, m[i].at, m[i].value, m[i].size);
+  }
+  fb_put(b, table, (uint64_t)(table - vtable), 4);
+  return table;
+}
+
+/* A text of n bytes; the reference at `ref` gets it. */
+static void fb_text(Fb *b, int64_t ref, const char *text, int64_t n) {
+  fb_align(b, 4);
+  int64_t at = b->len;
+  fb_ref(b, ref, at);
+  fb_zeros(b, 4 + n + 1);           /* its length, its bytes, a 0 byte */
+  fb_put(b, at, (uint64_t)n, 4);
+  if (!b->failed && n) memcpy(b->p + at + 4, text, (size_t)n);
+}
+
+/* A vector of n references; the reference at `ref` gets it. Answers the
+ * place of its first reference. */
+static int64_t fb_vector(Fb *b, int64_t ref, int64_t n) {
+  fb_align(b, 4);
+  int64_t at = b->len;
+  fb_ref(b, ref, at);
+  fb_zeros(b, 4 + 4 * n);
+  fb_put(b, at, (uint64_t)n, 4);
+  return at + 4;
+}
+
+/* An ArrowSchema's metadata (metadata_bytes) as a vector of the table
+ * KeyValue {key, value}. */
+static void fb_metadata(Fb *b, int64_t ref, const char *md) {
+  int32_t n, key_len, value_len;
+  memcpy(&n, md, 4);
+  md += 4;
+  int64_t refs = fb_vector(b, ref, n);
+  for (int32_t i = 0; i < n; i++) {
+    memcpy(&key_len, md, 4);
+    const char *key = md + 4;
+    md += 4 + key_len;
+    memcpy(&value_len, md, 4);
+    const char *value = md + 4;
+    md += 4 + value_len;
+    FbMember m[2] = {{0, 4, 0, 0}, {1, 4, 0, 0}};
+    fb_ref(b, refs + 4 * i, fb_table(b, 2, m, 2));
+    fb_text(b, m[0].at, key, key_len);
+    fb_text(b, m[1].at, value, value_len);
+  }
+}
+
+/* The numbers of Schema.fbs: the union Type, and TimeUnit. */
+enum { FB_INT = 2, FB_FLOATING_POINT = 3, FB_BINARY = 4, FB_UTF8 = 5,
+       FB_BOOL = 6, FB_DECIMAL = 7, FB_DATE = 8, FB_TIME = 9,
+       FB_TIMESTAMP = 10, FB_LIST = 12, FB_STRUCT = 13,
+       FB_FIXED_SIZE_BINARY = 15, FB_FIXED_SIZE_LIST = 16, FB_DURATION = 18,
+       FB_LARGE_BINARY = 19, FB_LARGE_UTF8 = 20, FB_LARGE_LIST = 21 };
+
+static int fb_time_unit(char c) {
+  return c == 's' ? 0 : c == 'm' ? 1 : c == 'u' ? 2 : 3;
+}
+
+/* The table Field of one field of a schema, and the fields in it; the
+ * reference at `ref` gets it. Every format the ring takes (flatten) has
+ * its type here. */
+static int fb_field(Fb *b, const struct ArrowSchema *s, int64_t ref,
+                    Report *report) {
+  const char *f = s->format ? s->format : "";
+  int type = 0, slots = 0, n = 0;
+  FbMember t[3];
+  const char *timezone = NULL;
+  int cls;
+  int64_t size;
+  memset(t, 0, sizeof t);
+#define MEMBER(number, bytes, v) \
+  (t[n].slot = (number), t[n].size = (bytes), t[n].value = (uint64_t)(v), n++)
+  if (strcmp(f, "b") == 0) type = FB_BOOL;
+  else if (strcmp(f, "u") == 0) type = FB_UTF8;
+  else if (strcmp(f, "U") == 0) type = FB_LARGE_UTF8;
+  else if (strcmp(f, "z") == 0) type = FB_BINARY;
+  else if (strcmp(f, "Z") == 0) type = FB_LARGE_BINARY;
+  else if (strcmp(f, "+s") == 0) type = FB_STRUCT;
+  else if (strcmp(f, "+l") == 0) type = FB_LIST;
+  else if (strcmp(f, "+L") == 0) type = FB_LARGE_LIST;
+  else if (strncmp(f, "+w:", 3) == 0) {
+    type = FB_FIXED_SIZE_LIST; slots = 1;
+    MEMBER(0, 4, (uint32_t)atoll(f + 3));               /* listSize */
+  } else if (f[0] == 'w' && f[1] == ':') {
+    type = FB_FIXED_SIZE_BINARY; slots = 1;
+    MEMBER(0, 4, (uint32_t)atoll(f + 2));               /* byteWidth */
+  } else if (f[0] == 'd' && f[1] == ':') {
+    int precision = 0, scale = 0, bits = 128;
+    sscanf(f + 2, "%d,%d,%d", &precision, &scale, &bits);
+    type = FB_DECIMAL; slots = 3;
+    MEMBER(0, 4, (uint32_t)precision);
+    MEMBER(1, 4, (uint32_t)scale);
+    MEMBER(2, 4, (uint32_t)bits);                       /* bitWidth */
+  } else if (strcmp(f, "tdD") == 0 || strcmp(f, "tdm") == 0) {
+    type = FB_DATE; slots = 1;
+    MEMBER(0, 2, f[2] == 'D' ? 0 : 1);                  /* unit: day, millisecond */
+  } else if (f[0] == 't' && f[1] == 't' && f[2] && f[3] == 0) {
+    type = FB_TIME; slots = 2;
+    MEMBER(0, 2, fb_time_unit(f[2]));
+    MEMBER(1, 4, (f[2] == 's' || f[2] == 'm') ? 32 : 64);   /* bitWidth */
+  } else if (f[0] == 't' && f[1] == 's' && f[2] && f[3] == ':') {
+    type = FB_TIMESTAMP; slots = 2;
+    MEMBER(0, 2, fb_time_unit(f[2]));
+    if (f[4]) {
+      timezone = f + 4;
+      MEMBER(1, 4, 0);
+    }
+  } else if (f[0] == 't' && f[1] == 'D' && f[2] && f[3] == 0) {
+    type = FB_DURATION; slots = 1;
+    MEMBER(0, 2, fb_time_unit(f[2]));
+  } else if (parse_prim(f, &cls, &size) == 0 && cls == C_FLOAT) {
+    type = FB_FLOATING_POINT; slots = 1;
+    MEMBER(0, 2, size == 2 ? 0 : size == 4 ? 1 : 2);    /* precision */
+  } else if (parse_prim(f, &cls, &size) == 0) {
+    type = FB_INT; slots = 2;
+    MEMBER(0, 4, (uint32_t)(8 * size));                 /* bitWidth */
+    MEMBER(1, 1, cls == C_SIGNED);                      /* is_signed */
+  } else {
+    return err(report, REPORT_UNSUPPORTED, "live feed: the schema of a "
+               "HELLO: the field '%s' has the type '%s', which the ring "
+               "does not take", s->name ? s->name : "", f);
+  }
+#undef MEMBER
+  int has_metadata = metadata_bytes(s->metadata) > 0;
+  FbMember m[6] = {
+    {0, 4, 0, 0},                                       /* name */
+    {1, 1, (s->flags & ARROW_FLAG_NULLABLE) != 0, 0},   /* nullable */
+    {2, 1, (uint64_t)type, 0},                          /* type_type */
+    {3, 4, 0, 0},                                       /* type */
+    {5, 4, 0, 0},                                       /* children */
+    {6, 4, 0, 0},                                       /* custom_metadata */
+  };
+  fb_ref(b, ref, fb_table(b, 7, m, has_metadata ? 6 : 5));
+  const char *name = s->name ? s->name : "";
+  fb_text(b, m[0].at, name, (int64_t)strlen(name));
+  fb_ref(b, m[3].at, fb_table(b, slots, t, n));
+  if (timezone) fb_text(b, t[1].at, timezone, (int64_t)strlen(timezone));
+  int64_t refs = fb_vector(b, m[4].at, s->n_children);
+  for (int64_t i = 0; i < s->n_children; i++) {
+    int st = fb_field(b, s->children[i], refs + 4 * i, report);
+    if (st != REPORT_OK) return st;
+  }
+  if (has_metadata) fb_metadata(b, m[5].at, s->metadata);
+  return REPORT_OK;
+}
+
+/* The schema bytes of a feed's HELLO in *out (free it): the fields the
+ * feed carries, each with its metadata, and the metadata of the schema
+ * when the feed carries every field. */
+static int feed_schema(const ArFeed *f, uint8_t **out, int64_t *out_len,
+                       Report *report) {
+  const struct ArrowSchema *s = &f->ring->schema;
+  Fb b = {0};
+  fb_zeros(&b, 4);                  /* the reference to the Message */
+  FbMember message[4] = {
+    {0, 2, 4, 0},                   /* version: V5 */
+    {1, 1, 1, 0},                   /* header_type: Schema */
+    {2, 4, 0, 0},                   /* header */
+    {3, 8, 0, 0},                   /* bodyLength */
+  };
+  fb_ref(&b, 0, fb_table(&b, 5, message, 4));
+  int has_metadata = f->all && metadata_bytes(s->metadata) > 0;
+  FbMember schema[3] = {
+    {0, 2, 0, 0},                   /* endianness: little */
+    {1, 4, 0, 0},                   /* fields */
+    {2, 4, 0, 0},                   /* custom_metadata */
+  };
+  fb_ref(&b, message[2].at, fb_table(&b, 4, schema, has_metadata ? 3 : 2));
+  int64_t refs = fb_vector(&b, schema[1].at, f->n_fields);
+  for (int32_t i = 0; i < f->n_fields; i++) {
+    int st = fb_field(&b, s->children[f->fields[i]], refs + 4 * i, report);
+    if (st != REPORT_OK) { free(b.p); return st; }
+  }
+  if (has_metadata) fb_metadata(&b, schema[2].at, s->metadata);
+  fb_align(&b, 8);
+  uint8_t *bytes = b.failed ? NULL : malloc((size_t)(8 + b.len));
+  if (!bytes) {
+    free(b.p);
+    return err(report, REPORT_NO_MEMORY, "live feed: the schema of a HELLO");
+  }
+  memset(bytes, 0xFF, 4);
+  for (int k = 0; k < 4; k++) bytes[4 + k] = (uint8_t)(b.len >> (8 * k));
+  memcpy(bytes + 8, b.p, (size_t)b.len);
+  free(b.p);
+  *out = bytes;
+  *out_len = 8 + b.len;
+  return REPORT_OK;
+}
+
+int ar_feed_hello(ArFeed *f, int64_t revision, const void **msg, int64_t *len,
                   Report *report) {
   BEGIN(report);
-  if (f == NULL || msg == NULL || len == NULL || schema_len < 0 ||
-      (schema == NULL && schema_len > 0))
+  if (f == NULL || msg == NULL || len == NULL)
     return err(report, REPORT_INVALID, "ar_feed_hello: a NULL argument");
+  uint8_t *schema = NULL;
+  int64_t schema_len = 0;
+  int st = feed_schema(f, &schema, &schema_len, report);
+  if (st != REPORT_OK) return st;
   int64_t body = 4 + (int64_t)f->n_leaves * LEAF_BYTES + 4 + schema_len;
-  if (body > AR_FEED_MOST_BODY_BYTES)
+  if (body > AR_FEED_MOST_BODY_BYTES) {
+    free(schema);
     return err(report, REPORT_OVERFLOW, "live feed: a schema of %lld bytes",
                (long long)schema_len);
-  int st = feed_room(f, AR_FEED_HEADER_BYTES + body, report);
-  if (st != REPORT_OK) return st;
+  }
+  st = feed_room(f, AR_FEED_HEADER_BYTES + body, report);
+  if (st != REPORT_OK) { free(schema); return st; }
   uint8_t *p = f->buf + AR_FEED_HEADER_BYTES;
   put_u32(p, (uint32_t)f->n_leaves); p += 4;
   for (int32_t k = 0; k < f->n_leaves; k++, p += LEAF_BYTES)
     leaf_put(&f->ring->leaves[f->leaves[k]], p);
   put_u32(p, (uint32_t)schema_len); p += 4;
-  if (schema_len) memcpy(p, schema, (size_t)schema_len);
+  memcpy(p, schema, (size_t)schema_len);
+  free(schema);
   header_put(f->buf, AR_FEED_HELLO, body, f->next, revision, 0);
   *msg = f->buf;
   *len = AR_FEED_HEADER_BYTES + body;

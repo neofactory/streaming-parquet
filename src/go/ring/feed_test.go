@@ -1,10 +1,12 @@
 package ring
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 )
 
 // feedOf opens a feed on w as a reader's REQUEST asks.
@@ -53,7 +55,7 @@ func TestFeedRoundTrip(t *testing.T) {
 	f := feedOf(t, w, 0, nil, 0)
 	defer f.Close()
 
-	hello, err := f.Hello(7, []byte("the schema's bytes"))
+	hello, err := f.Hello(7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +64,16 @@ func TestFeedRoundTrip(t *testing.T) {
 	if err != nil || h.Kind != FeedHelloKind || h.Row != 0 || h.Revision != 7 {
 		t.Fatalf("the HELLO's header: %+v, %v", h, err)
 	}
-	if schema, err := ReadFeedHello(hello); err != nil || string(schema) != "the schema's bytes" {
-		t.Fatalf("the HELLO's schema: %q, %v", schema, err)
+	// the schema is the core's bytes: an Arrow IPC schema message
+	schema, err := ReadFeedHello(hello)
+	if err != nil {
+		t.Fatalf("the HELLO's schema: %v", err)
 	}
+	read, err := ipc.NewReader(bytes.NewReader(schema))
+	if err != nil || !read.Schema().Equal(w.Schema()) {
+		t.Fatalf("the HELLO's schema as Arrow reads it: %v, %v", read, err)
+	}
+	read.Release()
 	if err := rd.CheckFeed(hello); err != nil {
 		t.Fatalf("a ring of the feed's schema: %v", err)
 	}
@@ -161,7 +170,7 @@ func TestFeedColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rd.Close()
-	hello, err := f.Hello(1, nil)
+	hello, err := f.Hello(1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,5 +248,78 @@ func TestFeedNextAllocatesNothing(t *testing.T) {
 	quiet := testing.AllocsPerRun(200, func() { f.Next(1) })
 	if withRows != 0 || quiet != 0 {
 		t.Fatalf("allocations for each message: %v with rows, %v with none", withRows, quiet)
+	}
+}
+
+// The schema of a HELLO is the core's bytes. arrow-go reads it as the
+// schema the ring was made with: the types, each field's metadata, and
+// the schema's metadata; for chosen columns, their fields in the order
+// asked, with no schema metadata.
+func TestHelloSchemaIsTheCoresAndArrowReadsIt(t *testing.T) {
+	unit := arrow.NewMetadata([]string{"unit", "note"}, []string{"mm", "déjà vu"})
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "n", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "u", Type: arrow.PrimitiveTypes.Uint16, Nullable: true},
+		{Name: "x", Type: arrow.PrimitiveTypes.Float64, Metadata: unit},
+		{Name: "h", Type: arrow.FixedWidthTypes.Float16, Nullable: true},
+		{Name: "flag", Type: arrow.FixedWidthTypes.Boolean, Nullable: true},
+		{Name: "s", Type: arrow.BinaryTypes.String},
+		{Name: "ls", Type: arrow.BinaryTypes.LargeString, Nullable: true},
+		{Name: "b", Type: arrow.BinaryTypes.Binary, Nullable: true},
+		{Name: "day", Type: arrow.FixedWidthTypes.Date32, Nullable: true},
+		{Name: "t", Type: arrow.FixedWidthTypes.Time64us, Nullable: true},
+		{Name: "at", Type: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}},
+		{Name: "plain", Type: &arrow.TimestampType{Unit: arrow.Nanosecond}, Nullable: true},
+		{Name: "took", Type: arrow.FixedWidthTypes.Duration_ms, Nullable: true},
+		{Name: "price", Type: &arrow.Decimal128Type{Precision: 10, Scale: 2}, Nullable: true},
+		{Name: "code", Type: &arrow.FixedSizeBinaryType{ByteWidth: 3}},
+		{Name: "samples", Type: arrow.ListOf(arrow.PrimitiveTypes.Float64), Nullable: true},
+		{Name: "pair", Type: arrow.FixedSizeListOf(2, arrow.PrimitiveTypes.Int16)},
+		{Name: "servo", Type: arrow.StructOf(
+			arrow.Field{Name: "pos", Type: arrow.PrimitiveTypes.Int32},
+			arrow.Field{Name: "vel", Type: arrow.PrimitiveTypes.Int32, Nullable: true,
+				Metadata: arrow.NewMetadata([]string{"unit"}, []string{"mm/s"})})},
+	}, func() *arrow.Metadata {
+		m := arrow.NewMetadata([]string{"made_by"}, []string{"the test"})
+		return &m
+	}())
+	w, err := NewRing(schema, 16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	read := func(columns []string) *arrow.Schema {
+		t.Helper()
+		f := feedOf(t, w, -1, columns, 0)
+		defer f.Close()
+		hello, err := f.Hello(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := ReadFeedHello(hello)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ipc.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("arrow-go does not read the core's schema: %v", err)
+		}
+		defer r.Release()
+		return r.Schema()
+	}
+	got := read(nil)
+	if !got.Equal(schema) {
+		t.Fatalf("the schema as arrow-go reads it:\n%s\nwant:\n%s", got, schema)
+	}
+	if i := got.Metadata().FindKey("made_by"); i < 0 || got.Metadata().Values()[i] != "the test" {
+		t.Fatalf("the schema's metadata: %v", got.Metadata())
+	}
+	if m := got.Field(2).Metadata; m.FindKey("note") < 0 || m.Values()[m.FindKey("note")] != "déjà vu" {
+		t.Fatalf("a field's metadata: %v", m)
+	}
+	part := read([]string{"servo", "s", "x"})
+	want := arrow.NewSchema([]arrow.Field{schema.Field(17), schema.Field(5), schema.Field(2)}, nil)
+	if !part.Equal(want) || part.Metadata().Len() != 0 {
+		t.Fatalf("the schema of three columns:\n%s\nits metadata: %v", part, part.Metadata())
 	}
 }

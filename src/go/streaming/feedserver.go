@@ -64,7 +64,6 @@ type feedFace struct {
 // liveFeed is one published stream in the face: its connections.
 type liveFeed struct {
 	stream *Stream
-	schema []byte // the stream's schema, as a HELLO carries it
 
 	mu     sync.Mutex
 	conns  []*feedConn
@@ -98,17 +97,8 @@ func newFeedFace(addr string, log *slog.Logger) (*feedFace, error) {
 	return f, nil
 }
 
-// schemaBytes is a schema as a HELLO carries it: an Arrow IPC schema
-// message, which the Python package reads too.
-func schemaBytes(schema *arrow.Schema) ([]byte, error) {
-	var buf bytes.Buffer
-	w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
+// schemaFromBytes reads the schema of a HELLO: an Arrow IPC schema
+// message, which the ring's core wrote (arrow_ring.h, ar_feed_hello).
 func schemaFromBytes(b []byte) (*arrow.Schema, error) {
 	r, err := ipc.NewReader(bytes.NewReader(b))
 	if err != nil {
@@ -120,11 +110,7 @@ func schemaFromBytes(b []byte) (*arrow.Schema, error) {
 
 // register publishes a stream in the face.
 func (f *feedFace) register(s *Stream) (*liveFeed, error) {
-	schema, err := schemaBytes(s.ring.Schema())
-	if err != nil {
-		return nil, fmt.Errorf("stream %s: its schema as bytes: %w", s.Name, err)
-	}
-	lf := &liveFeed{stream: s, schema: schema}
+	lf := &liveFeed{stream: s}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if other := f.streams[s.Name]; other != nil && other.stream != s {
@@ -322,21 +308,6 @@ func (f *feedFace) serve(conn net.Conn) {
 		return
 	}
 	s := lf.stream
-	schema := lf.schema
-	if len(q.Columns) > 0 {
-		all := s.ring.Schema()
-		fields := make([]arrow.Field, 0, len(q.Columns))
-		for _, name := range q.Columns {
-			if idx := all.FieldIndices(name); len(idx) > 0 {
-				fields = append(fields, all.Field(idx[0]))
-			}
-		}
-		// a column the stream has not is refused by OpenFeed, below
-		if schema, err = schemaBytes(arrow.NewSchema(fields, nil)); err != nil {
-			refuse(fmt.Sprintf("stream %s: the schema of the columns as bytes: %v", q.Name, err))
-			return
-		}
-	}
 
 	// The feed is opened and the connection listed in one hold of the
 	// stream's lock: unregister, which holds it too, has either closed
@@ -361,7 +332,7 @@ func (f *feedFace) serve(conn net.Conn) {
 	defer lf.remove(c)
 
 	revision := s.ticketRevision.Load()
-	hello, err := feed.Hello(revision, schema)
+	hello, err := feed.Hello(revision)
 	if err == nil {
 		conn.SetWriteDeadline(time.Now().Add(ring.FeedSend))
 		_, err = conn.Write(hello)

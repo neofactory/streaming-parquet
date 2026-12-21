@@ -69,12 +69,9 @@ def _read(sock, buf, lo, hi):
             lo += got
 
 
-def schema_bytes(schema):
-    """A schema as a HELLO carries it: an Arrow IPC schema message."""
-    return schema.serialize().to_pybytes()
-
-
 def schema_from_bytes(data):
+    """The schema of a HELLO: an Arrow IPC schema message, which the
+    ring's core wrote (arrow_ring.h, ar_feed_hello)."""
     return pa.ipc.read_schema(pa.py_buffer(data))
 
 
@@ -112,13 +109,11 @@ def one_name_one_stream(name):
 
 
 class _StreamInfo:
-    """A published stream: its schema, the Stream its rows are read
-    from, and its readers' connections."""
+    """A published stream: the Stream its rows are read from, and its
+    readers' connections."""
 
-    def __init__(self, name, schema, stream_ref):
+    def __init__(self, name, stream_ref):
         self.name = name
-        self.schema = schema
-        self.schema_bytes = schema_bytes(schema)
         self.stream_ref = stream_ref
         self.lock = threading.Lock()
         self.conns = ()                  # replaced, never changed: notify reads it with no lock
@@ -156,12 +151,12 @@ class FeedServer:
                                            name="sp-feed-accept")
         self._accepting.start()
 
-    def register_stream(self, name, schema, stream_ref):
+    def register_stream(self, name, stream_ref):
         with self._lock:
             other = self._streams.get(name)
             if other is not None and other.stream_ref is not stream_ref:
                 raise ValueError(one_name_one_stream(name))
-            self._streams[name] = _StreamInfo(name, schema, stream_ref)
+            self._streams[name] = _StreamInfo(name, stream_ref)
 
     def unregister_stream(self, name):
         """Remove the stream and close its readers' connections. The
@@ -233,12 +228,6 @@ class FeedServer:
                                          f"no published stream named {name}")
                 return
             stream = info.stream_ref
-            schema = info.schema_bytes
-            if request.columns is not None:
-                # a column the stream has not is refused by the feed, below
-                schema = schema_bytes(pa.schema(
-                    [info.schema.field(c) for c in request.columns
-                     if info.schema.get_field_index(c) >= 0]))
             # The feed is opened and the connection listed in one hold of
             # the stream's lock: close(), which holds it too, has either
             # closed this connection or finds none of this thread's.
@@ -255,7 +244,7 @@ class FeedServer:
                 info.conns = info.conns + (conn,)
             _diag.info(f"[{name}] READER {peer}: connected, from row "
                        f"{feed.next_row}")
-            self._rows(stream, conn, feed, schema)
+            self._rows(stream, conn, feed)
         except Exception as e:
             if conn is None or not conn.stop:
                 _diag.info(f"[{info.name if info else '?'}] live feed: the "
@@ -272,14 +261,14 @@ class FeedServer:
                 self._socks.discard(sock)
             sock.close()
 
-    def _rows(self, stream, conn, feed, schema):
+    def _rows(self, stream, conn, feed):
         """Send the reader the HELLO and then its rows, until the
         connection fails or the stream closes. told: the ticket
         revision the reader has."""
         sock = conn.sock
         sock.settimeout(_feed.SEND_SECONDS)
         told = stream._ticket_revision
-        sock.sendall(feed.hello(told, schema))
+        sock.sendall(feed.hello(told))
         sent = time.monotonic()
         while not conn.stop:
             revision = stream._ticket_revision

@@ -249,7 +249,7 @@ def _make_stream(name, schema, archive, local_dir, memory, parquet, publish,
                             owner=owner, make_writer=make_writer,
                             nowhere=nowhere, publish=publish, claim=claim)
             if publish:
-                server.register_stream(name, schema, stream)  # readers connect to it
+                server.register_stream(name, stream)  # readers connect to it
             if not relay:
                 _streams[name] = stream
     except BaseException:
