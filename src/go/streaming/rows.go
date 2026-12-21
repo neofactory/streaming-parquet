@@ -167,35 +167,64 @@ func newestRow(r *ring.Ring) (Row, bool) {
 	return Row{r, n}, true
 }
 
-// Cursor is a reader's place in a stream's memory. Next gives the rows
-// committed since the last call, one at a time; ArrowTable gives them
-// as one table. It starts after the newest row at the time it was made.
-// Rows that the memory used again before this reader saw them are
-// counted in Lost. When the writer starts again (a new run), the cursor
-// goes on from the oldest row of the new run.
-type Cursor struct {
-	source func() *ring.Ring
-	ring   *ring.Ring
-	next   int64
-	lost   int64
+// ReadCursor is a read cursor: the next row of a stream's memory that
+// this program reads. Next gives the rows committed since the last
+// call, one at a time; ArrowTable gives them as one table. Each read
+// cursor keeps its own place.
+//
+// It begins at the current row: the row after the newest one. On a
+// connected stream that still takes rows from before its connection
+// (ConnectOptions.Backfill) the current row is the live row, the
+// writer's next row when the connection was made: the read cursor
+// gives the rows committed from the connection on, not the backfill.
+// ReadCursorOptions.FromOldest: at the oldest row in memory. A read
+// cursor made before the stream is connected begins when it connects,
+// by the same rule.
+//
+// Rows that the memory used again before this reader read them are
+// counted in Lost. When the writer starts again (a new run), the read
+// cursor goes on from the oldest row of the new run.
+type ReadCursor struct {
+	source     func() *ring.Ring
+	ring       *ring.Ring
+	fromOldest bool
+	hadRing    bool // it has read a ring: the next one is a new run's
+	next       int64
+	lost       int64
 }
 
-func newCursor(source func() *ring.Ring) *Cursor {
-	c := &Cursor{source: source, ring: source()}
+// ReadCursorOptions says where a read cursor begins.
+type ReadCursorOptions struct {
+	// FromOldest begins at the oldest row in memory. False: at the
+	// current row.
+	FromOldest bool
+}
+
+func newReadCursor(source func() *ring.Ring, fromOldest bool) *ReadCursor {
+	c := &ReadCursor{source: source, ring: source(), fromOldest: fromOldest}
 	if c.ring != nil {
-		c.next = c.ring.NewestSeq() + 1
+		c.hadRing = true
+		// where a read cursor begins is the core's rule
+		c.next = c.ring.ReadCursorStart(fromOldest, false, c.ring.NewestSeq()+1)
 	}
 	return c
 }
 
-// current is the memory the cursor reads now, nil with none yet.
-func (c *Cursor) current() *ring.Ring {
+// current is the memory the read cursor reads now, nil with none yet.
+func (c *ReadCursor) current() *ring.Ring {
 	r := c.source()
 	if r != c.ring {
 		c.ring, c.next = r, 0
-		if r != nil {
+		switch {
+		case r == nil:
+		case !c.hadRing:
+			// the stream connected after this read cursor was made
+			c.next = r.ReadCursorStart(c.fromOldest, true, 0)
+		default:
+			// a new ring (the writer started again): from its oldest row
 			c.next = r.OldestSeq()
 		}
+		c.hadRing = c.hadRing || r != nil
 	}
 	if r == nil {
 		return nil
@@ -207,9 +236,9 @@ func (c *Cursor) current() *ring.Ring {
 	return r
 }
 
-// Next answers the next row this cursor has not given, and false when
-// there is none yet.
-func (c *Cursor) Next() (Row, bool) {
+// Next answers the next row this read cursor has not given, and false
+// when there is none yet.
+func (c *ReadCursor) Next() (Row, bool) {
 	r := c.current()
 	if r == nil || c.next > r.NewestSeq() {
 		return Row{}, false
@@ -219,15 +248,15 @@ func (c *Cursor) Next() (Row, bool) {
 	return row, true
 }
 
-// Lost is the count of rows this cursor never gave, because the memory
-// was used again before it reached them.
-func (c *Cursor) Lost() int64 { return c.lost }
+// Lost is the count of rows this read cursor never gave, because the
+// memory was used again before it reached them.
+func (c *ReadCursor) Lost() int64 { return c.lost }
 
-// ArrowTable gives the rows this cursor has not given as one table, no
+// ArrowTable gives the rows this read cursor has not given as one table, no
 // copy, and moves past them. Release the table when done with it: it
 // holds its rows in memory, and the writer waits for a table that
 // holds the oldest rows of a full memory.
-func (c *Cursor) ArrowTable(columns ...string) (arrow.Table, error) {
+func (c *ReadCursor) ArrowTable(columns ...string) (arrow.Table, error) {
 	r := c.current()
 	if r == nil {
 		return emptyTable(nil, columns)
@@ -348,9 +377,19 @@ func rowsIn(r *ring.Ring) int64 {
 // (and while a connected stream has no connection yet).
 func (s *Stream) NewestRow() (Row, bool) { return newestRow(s.current()) }
 
-// Cursor answers a cursor on the stream's memory: the rows committed,
-// or received, from now on.
-func (s *Stream) Cursor() *Cursor { return newCursor(s.current) }
+// ReadCursor answers a read cursor on the stream's memory: the rows
+// this program has not read yet. With no options it begins at the
+// current row: the rows committed, or received, from now on; on a
+// connected stream with a backfill, "now" is the moment of the
+// connection. ReadCursorOptions{FromOldest: true} begins at the oldest
+// row in memory.
+func (s *Stream) ReadCursor(o ...ReadCursorOptions) *ReadCursor {
+	fromOldest := false
+	for _, one := range o {
+		fromOldest = fromOldest || one.FromOldest
+	}
+	return newReadCursor(s.current, fromOldest)
+}
 
 // onlyInMemory is the count of committed rows not yet written to a file:
 // all of them for a stream that writes none.
@@ -361,7 +400,7 @@ func (s *Stream) onlyInMemory() int64 {
 	if s.pw == nil || !s.pw.recording() {
 		return committed - s.ring.OldestSeq()
 	}
-	n := committed - s.pw.wp.planned()
+	n := committed - s.pw.wp.fileCursor()
 	if n < 0 {
 		n = 0
 	}

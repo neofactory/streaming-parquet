@@ -717,8 +717,20 @@ func (s *Stream) catalogFor(sink pqc.Sink, folder string) *catalog {
 	if c := s.catalogs[folder]; c != nil {
 		return c
 	}
-	c := newCatalog(s.Name, folder, sink, s.archive, s.ticketWritten, s.proc.log)
+	c := newCatalog(s.Name, s.run, folder, sink, s.archive, s.ticketWritten, s.proc.log)
 	if c != nil {
+		if s.localDir == "" {
+			// the writer writes straight into the archive: the rows it
+			// held of this run before this process are written rows
+			c.onResume = func(row int64) {
+				for {
+					was := s.written.Load()
+					if row <= was || s.written.CompareAndSwap(was, row) {
+						return
+					}
+				}
+			}
+		}
 		if s.catalogs == nil {
 			s.catalogs = map[string]*catalog{}
 		}
@@ -830,25 +842,55 @@ func (s *Stream) StartParquet(label string, o *ParquetOptions) error {
 	if s.feed != nil {
 		return s.feed.startParquet(label, o)
 	}
-	return s.startParquet(label, o, -1)
+	return s.startParquet(label, o, -1, -1)
 }
 
 // startParquet is StartParquet with the mark at row number mark; a
-// negative mark is after the newest committed row. A relay starts its
-// file at the first row of a message, which is not in its ring yet.
-func (s *Stream) startParquet(label string, o *ParquetOptions, mark int64) error {
+// negative mark is the current row (parquetWriter.startAt). A relay
+// starts its file at the first row of a message, which is not in its
+// ring yet; archivedRow is the newest row of its run that its archive
+// holds already (-1: none), and the file begins after it.
+func (s *Stream) startParquet(label string, o *ParquetOptions, mark, archivedRow int64) error {
 	s.io.Lock()
 	defer s.io.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.writerFor(o); err != nil {
+		return err
+	}
+	err := s.pw.startAt(label, mark, archivedRow)
+	s.wrote(err)
+	return err
+}
+
+// readyParquet builds the writer of the stream's files now, with no
+// file started, and answers the catalog of its archive (nil: none).
+// The writer's recovery at start has then finished what an earlier
+// process left. For a relay whose files go on from an earlier
+// process's, before its first row.
+func (s *Stream) readyParquet() (*catalog, error) {
+	s.io.Lock()
+	defer s.io.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.writerFor(nil); err != nil {
+		return nil, err
+	}
+	return s.pw.cat, nil
+}
+
+// writerFor has the stream's writer be the one for a start with the
+// options o (nil: the options the stream has, or the defaults): the
+// writer in hand when the options do not change, else a new one, after
+// the open file ended with the old ones. No file is started. Caller
+// holds io and mu.
+func (s *Stream) writerFor(o *ParquetOptions) error {
 	if o == nil {
 		switch {
 		case s.parquet == nil:
 			o = &ParquetOptions{} // the defaults
 		case s.pw != nil:
-			err := s.pw.startAt(label, mark)
-			s.wrote(err)
-			return err
+			return nil
 		default:
 			o = s.parquet
 		}
@@ -891,9 +933,7 @@ func (s *Stream) startParquet(label string, o *ParquetOptions, mark int64) error
 	}
 	s.pw, s.parquet = pw, &opts
 	s.location.Store(pw.location)
-	err = pw.startAt(label, mark)
-	s.wrote(err)
-	return err
+	return nil
 }
 
 // ParquetOptions answers the options the stream writes its files with:

@@ -169,10 +169,17 @@ each time: O(n^2)); assemble once.
   the same seq axis.
 - The live feed. A writer's process listens on one TCP port, which
   the ticket names (`feed_port`). A reader connects and sends a REQUEST
-  message: the stream's name, the first row it wants (a new reader: the
-  writer's next row) and, if it wants a subset, the columns. The writer
-  answers with a HELLO message (the schema, and the row the feed begins
-  at) and then sends a ROWS message for each commit. While a message is
+  message: the stream's name, the first row it wants and, if it wants a
+  subset, the columns. The first row is the earliest row that anything
+  in the reader's process needs: for a new reader the writer's next
+  row; with `backfill=True` row 0, which is every row the writer still
+  holds; for a connected stream whose files go on from an earlier
+  process's, the row after the rows its output archive holds; for a
+  reader that connects again, the row after the rows it has. The writer
+  answers with a HELLO message (the schema, the row the feed begins at,
+  and its live row: its next row when the connection was made, where a
+  new read cursor of the reader begins) and then sends a ROWS message
+  for each commit. While a message is
   being written to a slow reader, later commits collect and go in the
   next message. After a second with no row the writer sends a ROWS
   message with no rows; a reader that gets no message for ten seconds
@@ -559,13 +566,19 @@ create_stream(name, schema, archive=ARCHIVE, local_dir=None, memory=MemoryOption
     #         processes; this process reads it with connect(name)
 create_playback_stream(name, parquet_path, timestamp_column, latency_s, memory)
 connect(name | ticket, input_archive=ARCHIVE, memory=MemoryOptions(...), columns,
-        output_archive=..., parquet=ParquetOptions(...))
+        output_archive=..., parquet=ParquetOptions(...), backfill=False)
     # returns a Stream, as create_stream does: the same read calls; its
     #         write calls are an error
     # input_archive: the archive the stream is in; the reader finds the
     #         stream's writer by the ticket there
     # a reader that connects again asks for the row after the rows it
     #         has: no gap, when the writer still holds those rows
+    # backfill: True = ask the writer for the rows it still holds in
+    #         memory from before the connection. They are in this
+    #         reader's memory (arrow_table, the views); a read cursor
+    #         still begins at the current row. The writer's library
+    #         must send its live row: an earlier one is refused, in
+    #         connection_state().reason
     # output_archive: a second archive, where this program is the stream's
     #         writer. From the first connection the stream is published
     #         there as a written stream is: a ticket that names this
@@ -575,6 +588,12 @@ connect(name | ticket, input_archive=ARCHIVE, memory=MemoryOptions(...), columns
     #         for a stream in each archive: not the input archive. A
     #         process serves one stream of a name: a stream of this
     #         process is connected with an output archive from another one.
+    #         With parquet=, a reader that starts again while its writer
+    #         runs on goes on from its archive cursor: it asks the writer
+    #         for the row after the rows of the run that the output
+    #         archive holds, and its files continue there. No row twice;
+    #         rows the writer no longer gives are a hole, counted in
+    #         memory_state().lost_rows and said in the log.
     # parquet: files from the first row received; None = none until
     #         s.start_parquet(label, options)
     # start_parquet, stop_parquet, cut, publish and unpublish then work
@@ -606,8 +625,10 @@ does not have):
 
 Stream, reading (every stream):
                   newest_row() -> Row | None
-                  cursor(since=None, columns=None) -> Cursor
-                      for row in cursor ; cursor.arrow_table() ; cursor.lost
+                  read_cursor(since=None, columns=None, from_oldest=False) -> ReadCursor
+                      for row in c ; c.arrow_table() ; c.lost
+                      begins at the current row; from_oldest=True: at the
+                      oldest row in memory
                   arrow_table(columns=None, rows=None, since=None) -> pyarrow.Table
                   duckdb_live(con) duckdb_archive(con, archive=) duckdb_all(con, archive=) -> View
                   (each takes row_ids=True: sp_run_start_time, sp_run_row_number)
@@ -647,8 +668,11 @@ s.start_parquet("O0019"); s.stop_parquet()   # parquet on and off, stream live
 r = sp.connect(name, input_archive=...)   # a Stream too. In the writer's program:
                                      # the writer's ring, zero copies.
                                      # Elsewhere: a ring the writer's live feed fills.
+r = sp.connect(name, input_archive=..., backfill=True)   # and the rows the writer
+                                     # still holds from before the connection
 r.newest_row().tv                    # one row, attribute per column
-for row in r.cursor(): ...           # the rows this reader has not seen
+for row in r.read_cursor(): ...      # the rows this reader has not read
+r.read_cursor(from_oldest=True)      # from the oldest row in memory
 t = r.arrow_table(rows=1000)         # the newest 1000 rows, zero copy;
                                      # the table pins its rows until dropped
 t = r.arrow_table(since=('tv', t0))  # from a time onward
@@ -814,7 +838,7 @@ r, _ := streaming.Connect("probe/voltages", streaming.ConnectOptions{
         OutputArchive: "s3://my-bucket"}) // this program is the stream's writer there
 r.WaitConnected(5 * time.Second)      // the columns are known from here
 newest, ok := r.NewestRow()           // newest.F64(column)
-cursor := r.Cursor()                  // cursor.Next(): the rows not yet seen
+cursor := r.ReadCursor()              // cursor.Next(): the rows not yet read
 table, _ := r.ArrowTable()            // every row in memory, no copy; Release it
 r.StartParquet("cal-run", nil)        // a connected stream with an OutputArchive writes files too
 st := r.ConnectionState()             // st.State, st.Reason; nil on s

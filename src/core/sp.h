@@ -261,29 +261,35 @@ int sp_ownership_unread(const char *name, const char *archive,
  *
  * Rows have stream row numbers. The plan keeps:
  *
- *   cursor    the first row not yet planned as a row group
- *   planned   the first row not yet planned as a row group or a
- *             checkpoint (>= cursor)
- *   lost      rows the ring reused before they were planned
+ *   group start   the first row not yet planned as a row group
+ *   file cursor   the next row to be written to a file: the first row
+ *                 not yet planned as a row group or a checkpoint
+ *                 (>= group start)
+ *   lost          rows that were not there to plan: the ring reused
+ *                 them first, or (sp_writes_resume) the files go on
+ *                 from an earlier process's and the rows between were
+ *                 not to be had
  *
  * While the plan is on (between a start and a stop):
  *
- *   A ROW GROUP is due when the rows from cursor reach row_group_rows,
- *   or, with row_group_seconds, when that long has passed since the
- *   first of them was committed. Its rows are final in the file.
+ *   A ROW GROUP is due when the rows from the group start reach
+ *   row_group_rows, or, with row_group_seconds, when that long has
+ *   passed since the first of them was committed. Its rows are final
+ *   in the file.
  *
- *   A CHECKPOINT is due when rows past `planned` are committed and
- *   checkpoint_seconds have passed since the last planned write (or,
- *   before any, since the first pending row). It writes the rows from
- *   cursor in a checkpoint and leaves cursor where it is: the next row group
- *   holds the same rows. So an idle stream plans nothing.
+ *   A CHECKPOINT is due when rows past the file cursor are committed
+ *   and checkpoint_seconds have passed since the last planned write
+ *   (or, before any, since the first pending row). It writes the rows
+ *   from the group start in a checkpoint and leaves the group start
+ *   where it is: the next row group holds the same rows. So an idle
+ *   stream plans nothing.
  *
  *   A row group is also planned, due or not, when the host forces one:
  *   at a cut, at a start that changes the options, at a stop. That is
  *   how a file ends with every row committed before the call.
  *
- * The host pins the rows [cursor, committed) and tells the plan what
- * the pin holds. Rows of it that the ring had already reused are lost:
+ * The host pins the rows [group start, committed) and tells the plan
+ * what the pin holds. Rows of it that the ring had already reused are lost:
  * a row group counts them and goes on from the first row still there.
  * A checkpoint is not planned over lost rows; the next row group counts
  * them.
@@ -291,7 +297,7 @@ int sp_ownership_unread(const char *name, const char *archive,
  * The order of a host's calls at a commit:
  *   sp_writes_commit    is a write due? (and: do the pending rows begin
  *                       now -- the moment that names the next file)
- *   pin [sp_writes_cursor, committed)
+ *   pin [sp_writes_group_start, committed)
  *   sp_writes_plan      the write to do, and the plan moves
  */
 typedef struct SpWrites SpWrites;
@@ -328,6 +334,20 @@ int sp_writes_set_options(SpWrites *w, int64_t row_group_rows,
  * committed): earlier rows are not planned. No change when it is on. */
 void sp_writes_start(SpWrites *w, int64_t committed);
 
+/* Turn the plan on for files that go on from an earlier process's (a
+ * reader with an output archive that started again while its writer
+ * ran on). first_row: the first row the host has. archived_row: the
+ * newest row of this run that the archive holds already, -1 for none
+ * (sp_catalog_archived_row). The plan is on at the later of first_row
+ * and archived_row + 1: no row is in the files twice, and rows the
+ * host has from before that row are not planned. When the archive
+ * holds rows of the run and first_row is after archived_row + 1, the
+ * rows between are not to be had: they are a hole in the files, they
+ * are counted as lost, and *hole (NULL: not wanted) gets their count;
+ * else 0. No change when the plan is on. */
+void sp_writes_resume(SpWrites *w, int64_t first_row, int64_t archived_row,
+                      int64_t *hole);
+
 /* Turn the plan off. A host that wants the pending rows in the file
  * forces a row group first. */
 void sp_writes_stop(SpWrites *w);
@@ -341,15 +361,15 @@ int sp_writes_due(const SpWrites *w, int64_t committed);
 int sp_writes_commit(SpWrites *w, int64_t committed, int *begins);
 
 /* Plan the write for a pin that holds the rows [lo, hi): hi is the
- * committed row count the host pinned to, lo is cursor or, after a
- * loss, later. force_row_group: plan a row group whatever is due.
+ * committed row count the host pinned to, lo is the group start or,
+ * after a loss, later. force_row_group: plan a row group whatever is due.
  * *out is the write; the plan moves with it. */
 void sp_writes_plan(SpWrites *w, int force_row_group, int64_t lo,
                     int64_t hi, SpWrite *out);
 
 int sp_writes_on(const SpWrites *w);
-int64_t sp_writes_cursor(const SpWrites *w);
-int64_t sp_writes_planned(const SpWrites *w);
+int64_t sp_writes_group_start(const SpWrites *w);
+int64_t sp_writes_file_cursor(const SpWrites *w);
 int64_t sp_writes_lost(const SpWrites *w);
 
 /* WHAT THE ARCHIVE HOLDS
@@ -428,6 +448,17 @@ int sp_archive_awaits(SpArchive *s, const char *file, Report *report);
 /* 1 when the file was awaiting its catalog (it now leaves the ticket,
  * and waits for sp_archive_dropped); 0 when it was not. */
 int sp_archive_listed(SpArchive *s, const char *file);
+
+/* The archive holds this run's rows up to `row` from before this
+ * process: in finished files that the catalog lists
+ * (sp_catalog_archived_row). The newest archived row moves up to it
+ * when it is later; its time is not known. So the ticket of a reader
+ * with an output archive that started again on the same run says what
+ * the archive holds of the run, and a view does not take those rows
+ * from a ring too. The host calls it in the same step (under the same
+ * lock) as sp_archive_catalog for the catalog version that lists those
+ * files. */
+void sp_archive_holds(SpArchive *s, int64_t row);
 
 /* The catalog version the ticket names from now on (NULL: none);
  * sp_archive_fill puts it in the ticket. The host calls it with the
@@ -844,6 +875,13 @@ void sp_catalog_free(SpCatalog *c);
 
 /* 1 when the catalog lists the file of this full path. */
 int sp_catalog_lists(const SpCatalog *c, const char *path);
+
+/* The newest row of the run `run` in the files the catalog lists; -1
+ * when it lists no file of that run with a first row number. With it
+ * a host whose files go on from an earlier process's knows the archive
+ * cursor of the run: the row after it (sp_writes_resume,
+ * sp_archive_holds). */
+int64_t sp_catalog_archived_row(const SpCatalog *c, const char *run);
 
 /* How many files the catalog lists, and the path, in *out, of the
  * index-th (from 0): sp_free it. REPORT_INVALID past the last. */

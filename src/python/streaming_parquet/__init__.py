@@ -37,8 +37,9 @@ calls one of the read calls, and it all just works.
     # ---- reading: the same calls on every Stream ----------------------
     s = sp.connect(name, input_archive=ARCHIVE, memory=sp.MemoryOptions(rows=rows))
     s.newest_row()                       # one row: row.tv, row.x ...
-    for row in s.cursor(): ...           # the rows this reader has not seen
-    s.cursor().arrow_table()             #   the same rows as one table
+    for row in s.read_cursor(): ...      # the rows this reader has not read
+    s.read_cursor().arrow_table()        #   the same rows as one table
+    s.read_cursor(from_oldest=True)      #   from the oldest row in memory
     s.arrow_table(columns, rows, since)  # memory as one Arrow table
     s.duckdb_live(con)                   # memory as a DuckDB view, current
     s.duckdb_archive(con)                # the files as a DuckDB view
@@ -84,7 +85,7 @@ from ._parquet_writer import ParquetWriter
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,  # noqa: F401
                        ArchiveState, MemoryState, ConnectionState, View)
 from ._stream import Stream, DEFAULT_ROW_GROUP_ROWS, KEEP_LABEL  # noqa: F401 -- public API
-from ._connect import Cursor, _Feeder, _Output  # noqa: F401
+from ._connect import ReadCursor, _Feeder, _Output  # noqa: F401
 from ._files import _ring_sizes
 from ._feed_server import start_feed_server
 
@@ -341,7 +342,7 @@ def create_playback_stream(name, parquet_path, *,
 
 
 def connect(name=None, input_archive=None, memory=None, columns=None,
-            ticket=None, parquet=None, output_archive=None):
+            ticket=None, parquet=None, output_archive=None, backfill=False):
     """Connect to a stream for reading (non-blocking). Returns a Stream:
     the same class create_stream() returns, with the same read calls.
     Its write calls are an error: this program does not write it.
@@ -365,15 +366,32 @@ def connect(name=None, input_archive=None, memory=None, columns=None,
     `name` may be a fully-qualified stream URI
     ("s3://bucket/streams/air/dfw"): the input archive rides in the name.
 
+    `backfill=True` asks the writer for the rows it still holds in
+    memory from before the connection, as far back as it has them; they
+    are in this reader's memory for arrow_table() and the DuckDB views.
+    Without it (the default) the reader's memory begins with the
+    writer's next row. A read cursor begins at the current row in both
+    cases (read_cursor(from_oldest=True) reads the backfill too). The
+    writer must run a library that sends its live row; an earlier one
+    is refused, and connection_state().reason says so. With a stream of
+    this process (read in place) it has no effect: its memory is the
+    writer's.
+
     `output_archive` makes this program the stream's writer in a second
     archive. From the first connection on the stream is published there
     as a stream that create_stream() made is: a ticket that names this
     process, this process's live feed, and, with parquet on, the files
     at <output_archive>/streams/<name>/ and their catalog. The rows have
     the row numbers and the run their first writer gave them. `parquet`
-    (a ParquetOptions) writes the files from the first row received;
-    without it no file is written until `s.start_parquet(label,
-    options)`. The files are written straight into the archive (no
+    (a ParquetOptions) writes the files from the first row received.
+    When the output archive holds rows of the writer's run already (an
+    earlier process of this reader wrote them, and the writer ran on),
+    the files go on from the row after them: the reader asks the writer
+    for that row, no row is written twice, and rows the writer no
+    longer holds are a hole in the files, counted in
+    memory_state().lost_rows and said in the log. Without `parquet` no
+    file is written until `s.start_parquet(label, options)`, and the
+    file then begins at the current row. The files are written straight into the archive (no
     local_dir). One writer for a stream in each archive: the input
     archive is refused here, and so is an archive where the stream has a
     live writer. A process serves one stream of a name on its live feed:
@@ -476,7 +494,7 @@ def connect(name=None, input_archive=None, memory=None, columns=None,
             raise
     try:
         feeder = _Feeder(resolved_name, ticket=ticket, archive=feeder_archive,
-                         capacity=capacity, output=output,
+                         capacity=capacity, output=output, backfill=backfill,
                          columns=columns, segment_bytes=memory.segment_bytes,
                          local=local if ticket is None else None,
                          who=(f"connect({name!r})" if ticket is None

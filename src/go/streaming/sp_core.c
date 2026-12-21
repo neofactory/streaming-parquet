@@ -969,7 +969,7 @@ int sp_ownership_unread(const char *name, const char *archive,
 
 struct SpWrites {
     int on;
-    int64_t cursor, planned, lost;
+    int64_t group_start, file_cursor, lost;
     int64_t row_group_rows;
     int has_group_seconds, has_checkpoint_seconds;
     double group_seconds, checkpoint_seconds;
@@ -1021,8 +1021,26 @@ int sp_writes_set_options(SpWrites *w, int64_t row_group_rows,
 void sp_writes_start(SpWrites *w, int64_t committed) {
     if (!w || w->on) return;
     w->on = 1;
-    w->cursor = w->planned = committed;
+    w->group_start = w->file_cursor = committed;
     w->has_open = 0;
+}
+
+void sp_writes_resume(SpWrites *w, int64_t first_row, int64_t archived_row,
+                      int64_t *hole) {
+    if (hole) *hole = 0;
+    if (!w || w->on) return;
+    int64_t at = first_row;
+    if (archived_row >= 0) {
+        /* the subtraction cannot overflow: both are row numbers, 0 or more */
+        if (first_row > archived_row + 1) {
+            int64_t n = first_row - (archived_row + 1);
+            w->lost += n;
+            if (hole) *hole = n;
+        } else {
+            at = archived_row + 1;
+        }
+    }
+    sp_writes_start(w, at);
 }
 
 void sp_writes_stop(SpWrites *w) {
@@ -1030,13 +1048,13 @@ void sp_writes_stop(SpWrites *w) {
 }
 
 static int writes_due(const SpWrites *w, int64_t committed, double now) {
-    if (!w || !w->on || committed <= w->cursor) return SP_W_NOTHING;
+    if (!w || !w->on || committed <= w->group_start) return SP_W_NOTHING;
     /* the subtraction cannot overflow: both are row counts, 0 or more */
-    if (committed - w->cursor >= w->row_group_rows) return SP_W_ROW_GROUP;
+    if (committed - w->group_start >= w->row_group_rows) return SP_W_ROW_GROUP;
     if (w->has_group_seconds && w->has_open
             && now - w->open_at >= w->group_seconds)
         return SP_W_ROW_GROUP;
-    if (w->has_checkpoint_seconds && committed > w->planned) {
+    if (w->has_checkpoint_seconds && committed > w->file_cursor) {
         if (w->has_planned_at) {
             if (now - w->planned_at >= w->checkpoint_seconds)
                 return SP_W_CHECKPOINT;
@@ -1057,7 +1075,7 @@ int sp_writes_commit(SpWrites *w, int64_t committed, int *begins) {
     if (!w) return SP_W_NOTHING;
     double now = sp__mono();
     int due = writes_due(w, committed, now);
-    if (w->on && committed > w->cursor && !w->has_open) {
+    if (w->on && committed > w->group_start && !w->has_open) {
         w->has_open = 1;
         w->open_at = now;
         if (begins) *begins = 1;
@@ -1069,34 +1087,34 @@ void sp_writes_plan(SpWrites *w, int force_row_group, int64_t lo,
                     int64_t hi, SpWrite *out) {
     SpWrite none = {SP_W_NOTHING, 0, 0, 0};
     if (out) *out = none;
-    if (!w || !out || !w->on || hi <= w->cursor) return;
+    if (!w || !out || !w->on || hi <= w->group_start) return;
     double now = sp__mono();
     int kind = force_row_group ? SP_W_ROW_GROUP : writes_due(w, hi, now);
     if (kind == SP_W_NOTHING) return;
-    if (lo > w->cursor) {
+    if (lo > w->group_start) {
         if (kind == SP_W_CHECKPOINT) return;   /* the next row group counts them */
         if (lo > hi) lo = hi;
-        out->lost = lo - w->cursor;
+        out->lost = lo - w->group_start;
         w->lost += out->lost;
-        w->cursor = lo;
-        if (w->planned < lo) w->planned = lo;
-        if (hi <= w->cursor) return;
+        w->group_start = lo;
+        if (w->file_cursor < lo) w->file_cursor = lo;
+        if (hi <= w->group_start) return;
     }
     out->kind = kind;
-    out->lo = w->cursor;
+    out->lo = w->group_start;
     out->hi = hi;
     if (kind == SP_W_ROW_GROUP) {
-        w->cursor = hi;
+        w->group_start = hi;
         w->has_open = 0;
     }
-    if (w->planned < hi) w->planned = hi;
+    if (w->file_cursor < hi) w->file_cursor = hi;
     w->has_planned_at = 1;
     w->planned_at = now;
 }
 
 int sp_writes_on(const SpWrites *w) { return w ? w->on : 0; }
-int64_t sp_writes_cursor(const SpWrites *w) { return w ? w->cursor : 0; }
-int64_t sp_writes_planned(const SpWrites *w) { return w ? w->planned : 0; }
+int64_t sp_writes_group_start(const SpWrites *w) { return w ? w->group_start : 0; }
+int64_t sp_writes_file_cursor(const SpWrites *w) { return w ? w->file_cursor : 0; }
 int64_t sp_writes_lost(const SpWrites *w) { return w ? w->lost : 0; }
 
 /* ---- what the archive holds ----------------------------------------------- */
@@ -1360,6 +1378,10 @@ int sp_archive_discarded(SpArchive *s, const char *file, Report *report) {
     f->superseded = 0;
     archive_settle(s, f);
     return 0;
+}
+
+void sp_archive_holds(SpArchive *s, int64_t row) {
+    if (s && row > s->archived_row) s->archived_row = row;
 }
 
 int64_t sp_archive_archived_row(const SpArchive *s) { return s ? s->archived_row : -1; }

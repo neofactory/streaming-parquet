@@ -8,7 +8,7 @@ the segment pool, and record-set export as ArrowArrayStream — verified
 end-to-end against pyarrow via the C interfaces (`make` then
 `python3 smoke_test.py`, 14/14: fixed/struct/nullable/utf8/list
 columns, zero-copy buffer identity, pin-stall and release). Since then:
-ingest (ar_append_batch/stream), wire maps, the chunk cursor, and the
+ingest (ar_append_batch/stream), wire maps, the chunkwise read, and the
 Python and Go bindings. nanoarrow is not needed: schema format strings
 are parsed directly.
 
@@ -62,7 +62,7 @@ ring's.
 
 | file | contents | deps |
 |---|---|---|
-| `ring.c` | slots, cursors, commit, pins | none |
+| `ring.c` | slots, row counts, commit, pins | none |
 | `schema.c` | ArrowSchema walk -> flattened leaves, type surface | nanoarrow |
 | `pool.c` | segmented var-width pool (immortal 1MB segments, no-straddle, oversized, freelist) | none |
 | `ingest.c` | ar_append_batch/stream, ar_from_wire/to_wire | nanoarrow |
@@ -105,7 +105,7 @@ field.
 
 ## Future (explicitly out of scope for v1)
 
-- Shared-memory control plane (atomic cursors + pin table in a mapped
+- Shared-memory control plane (atomic row counts + pin table in a mapped
   header) so multiple PROCESSES share one ring without a connection. The
   ABI version field in the header exists so this can arrive without
   breaking single-process users.

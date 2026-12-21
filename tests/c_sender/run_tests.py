@@ -213,6 +213,45 @@ def _():
             w.kill()
 
 
+@test("a backfill from a C sender: a Python reader and a Go reader that "
+      "connect after its rows were written get the rows it still holds; a "
+      "read cursor begins at the row of the connection; a reader with no "
+      "backfill gets none of them")
+def _():
+    with tempfile.TemporaryDirectory() as archive:
+        name = "c/backfill"
+        w = Sender(archive, name, 3000, 6.0)
+        a = p = None
+        try:
+            wrote = w.proc.stdout.readline()        # every row is committed
+            assert wrote.split() == ["WROTE", "2999"], wrote
+            a = sp.connect(name, input_archive=archive, backfill=True,
+                           memory=sp.MemoryOptions(rows=20000))
+            early = a.read_cursor()
+            everything = a.read_cursor(from_oldest=True)
+            wait_for(lambda: a.get_newest_row_number() == 2999, "row 2999")
+            n, table = rows_of(a)
+            assert n == list(range(3000)), (n[:3], len(n))
+            assert [r.n for r in early] == [] and early.lost == 0
+            assert [r.n for r in everything] == n and everything.lost == 0
+            assert [r.n for r in a.read_cursor()] == []
+            r = subprocess.run([GO_BIN, "connect-backfill", archive, name, "2999"],
+                               capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0, r.stderr
+            assert r.stdout.split() == ["0", "2999", "0", "3000"], r.stdout
+            p = sp.connect(name, input_archive=archive)
+            wait_for(lambda: p.connection_state().state == "streaming",
+                     "the reader with no backfill streams")
+            time.sleep(0.3)
+            assert p.memory_state().rows == 0, p.memory_state()
+            assert [r.n for r in p.read_cursor(from_oldest=True)] == []
+        finally:
+            for x in (a, p):
+                if x is not None:
+                    x.close()
+            w.kill()
+
+
 @test("the daisy chain: a C sender writes no file; this process connects "
       "with an output archive and is the stream's writer there (ticket, "
       "live feed, files with the sender's run, catalog); a Go reader reads "

@@ -38,7 +38,7 @@ func TestThePublicCalls(t *testing.T) {
 	x, _ := s.Column("x")
 
 	// a cursor made now gives the rows committed after it
-	cursor := s.Cursor()
+	cursor := s.ReadCursor()
 	for i := int64(0); i < 10; i++ {
 		row, err := s.MutableRow(0)
 		if err != nil {

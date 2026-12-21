@@ -52,7 +52,7 @@ from arrow_ring import StaleReadError
 from ._diag import _diag
 from ._options import (MemoryOptions, ParquetOptions, LocalDirState,
                        ArchiveState, MemoryState, ConnectionState, View)
-from ._connect import Cursor, _empty_table, _safe
+from ._connect import ReadCursor, _empty_table, _safe
 from ._stream_data import _StreamData
 from ._worker_pool import get_pool
 from ._files import (Files, KEEP_LABEL, DEFAULT_ROW_GROUP_ROWS,  # noqa: F401
@@ -936,12 +936,19 @@ class Stream:
         except StaleReadError:
             return None
 
-    def cursor(self, since=None, columns=None):
-        """The rows this reader has not seen: iterate for rows, or
-        .arrow_table() for all of them as one table. since=(column,
-        value) starts at the first row at or after that value. Each
-        cursor keeps its own place."""
-        return Cursor(self, since=since, columns=columns)
+    def read_cursor(self, since=None, columns=None, from_oldest=False):
+        """A read cursor: the rows this reader has not read yet. Iterate
+        it for rows, or .arrow_table() for all of them as one table.
+        Each read cursor keeps its own place.
+
+        It begins at the current row: the rows committed from now on.
+        On a connected stream that still takes rows from before its
+        connection (connect(backfill=True)), "now" is the moment of the
+        connection. from_oldest=True begins at the oldest row in memory.
+        since=(column, value) begins at the first row at or after that
+        value."""
+        return ReadCursor(self, since=since, columns=columns,
+                          from_oldest=from_oldest)
 
     def arrow_table(self, columns=None, rows=None, since=None):
         """Memory as one Arrow table, zero copy: the table pins the

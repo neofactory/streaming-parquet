@@ -24,11 +24,12 @@ PIN_SECONDS = _numbers.pin_seconds
 
 class Header:
     """What a message's header says."""
-    __slots__ = ("kind", "body_bytes", "row", "revision", "rows")
+    __slots__ = ("kind", "body_bytes", "row", "revision", "rows", "live_row")
 
     def __repr__(self):
         return (f"Header(kind={self.kind}, body_bytes={self.body_bytes}, "
-                f"row={self.row}, revision={self.revision}, rows={self.rows})")
+                f"row={self.row}, revision={self.revision}, rows={self.rows}, "
+                f"live_row={self.live_row})")
 
 
 def header(buffer):
@@ -41,6 +42,7 @@ def header(buffer):
     h = Header()
     h.kind, h.body_bytes, h.row = out.kind, out.body_bytes, out.row
     h.revision, h.rows = out.revision, out.rows
+    h.live_row = out.live_row       # a HELLO's; -1 when its writer does not say
     return h
 
 
@@ -54,14 +56,17 @@ def _take(out, n):
 
 # ---- the reader's side ----
 
-def first_row(ring):
-    """The row a reader asks for in its REQUEST: with the ring it has
-    from an earlier connection to this run of the writer, that ring's
-    next row; with no ring yet (None), -1, the writer's next row. The
-    rule is the core's (arrow_ring.h, THE LIVE FEED)."""
+def first_row(ring, backfill=False, needed_row=-1):
+    """The row a reader asks for in its REQUEST: the earliest row that
+    anything in its process needs. With a ring that took a feed of this
+    run of the writer, that ring's next row. With no ring yet (None), or
+    one that took no feed: row 0 for a backfill; else `needed_row` when
+    it is 0 or more (the row the reader's files go on from); else -1,
+    the writer's next row. The rule is the core's (arrow_ring.h, THE
+    LIVE FEED)."""
     if ring is None:
-        return lib.ar_feed_first_row(ffi.NULL)
-    return ring.feed_first_row()
+        return lib.ar_feed_first_row(ffi.NULL, 1 if backfill else 0, needed_row)
+    return ring.feed_first_row(backfill, needed_row)
 
 
 def request(name, first_row=-1, columns=None):

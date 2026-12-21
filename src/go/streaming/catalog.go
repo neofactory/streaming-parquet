@@ -58,6 +58,7 @@ var errCatalogStopped = errors.New("stopped by close")
 
 type catalog struct {
 	name    string
+	runID   string // the stream's run
 	folder  string // the stream's folder in the archive, ending in "/"
 	sink    pqc.Sink
 	vs      pqc.Versioned
@@ -79,6 +80,17 @@ type catalog struct {
 	awaiting   map[string]bool
 	dropOwed   bool // files left the record; the ticket is not yet written without them
 
+	// The newest row of this run that the archive held before this
+	// process, from the first pass; -1 for none. Only a reader with an
+	// output archive that started again while its writer ran on finds
+	// rows of its run there: its files go on from the row after
+	// (waitResumeRow). resumeKnown is closed when it is known.
+	resumeRow   int64
+	resumed     bool
+	resumeKnown chan struct{}
+	// onResume: called once, on the pass goroutine, with resumeRow.
+	onResume func(row int64)
+
 	// The dated copies of the catalog, catalog.<YYYYMMDD-HHMMSS>.sqlite
 	// beside it. When one is due is the core's rule (sp.h: DATED COPIES OF
 	// THE CATALOG). Under mu, but for the pass goroutine's own steps.
@@ -91,14 +103,42 @@ type catalog struct {
 	cat *C.SpCatalog // the pass goroutine's alone
 }
 
-func newCatalog(name, folder string, sink pqc.Sink, archive *archiveRecord, writeTicket func() bool, log *slog.Logger) *catalog {
+func newCatalog(name, run, folder string, sink pqc.Sink, archive *archiveRecord, writeTicket func() bool, log *slog.Logger) *catalog {
 	vs, ok := sink.(pqc.Versioned)
 	if !ok {
 		return nil // a sink that cannot publish by version: no catalog
 	}
-	return &catalog{name: name, folder: folder, sink: sink, vs: vs, archive: archive,
+	return &catalog{name: name, runID: run, folder: folder, sink: sink, vs: vs, archive: archive,
 		writeTicket: writeTicket, awaiting: map[string]bool{}, wanted: true, log: log,
-		copySeconds: defaultCatalogCopySeconds}
+		copySeconds: defaultCatalogCopySeconds,
+		resumeRow:   -1, resumeKnown: make(chan struct{})}
+}
+
+// waitResumeRow answers the newest row of this run that the archive
+// held before this process; -1 for none. It is known after the first
+// pass, which this waits for. An error when that pass fails, with its
+// reason, and when stopped closes (the caller is closing).
+func (c *catalog) waitResumeRow(stopped <-chan struct{}) (int64, error) {
+	for {
+		select {
+		case <-c.resumeKnown:
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.resumeRow, nil
+		case <-stopped:
+			return -1, fmt.Errorf("closed before the catalog was read")
+		case <-time.After(100 * time.Millisecond):
+		}
+		c.mu.Lock()
+		errText := c.errText
+		c.mu.Unlock()
+		if errText != "" {
+			return -1, fmt.Errorf("the catalog of %s could not be read, so "+
+				"the rows of this run that the archive holds are not "+
+				"known: %s", c.folder, errText)
+		}
+		c.poke()
+	}
 }
 
 // defaultCatalogCopySeconds: a dated copy a day (the Python
@@ -451,11 +491,32 @@ func (c *catalog) listed(names map[string]bool) {
 	}
 	newer := c.etag != c.ticketEtag
 	c.ticketEtag = c.etag
-	if c.archive.listed(files, c.etag) {
+	// the first pass: what this version lists of this run is from
+	// before this process
+	holds, first := int64(-1), !c.resumed
+	if first {
+		c.resumed = true
+		if c.cat != nil && c.runID != "" {
+			cr := C.CString(c.runID)
+			holds = int64(C.sp_catalog_archived_row(c.cat, cr))
+			C.free(unsafe.Pointer(cr))
+		}
+		c.resumeRow = holds
+		if holds >= 0 {
+			newer = true
+		}
+	}
+	if c.archive.listed(files, c.etag, holds) {
 		c.dropOwed = true
 	}
 	owed := c.dropOwed
 	c.mu.Unlock()
+	if first {
+		if c.onResume != nil {
+			c.onResume(holds)
+		}
+		close(c.resumeKnown)
+	}
 	if owed || newer {
 		if c.writeTicket != nil && !c.writeTicket() {
 			return // ticket not written: delete nothing yet

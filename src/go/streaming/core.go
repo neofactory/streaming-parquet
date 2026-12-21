@@ -396,9 +396,20 @@ func newWritePlan(rowGroupRows int64, rowGroupSeconds, checkpointSeconds float64
 func (w *writePlan) start(committed int64) { C.sp_writes_start(w.p, C.int64_t(committed)) }
 func (w *writePlan) stop()                 { C.sp_writes_stop(w.p) }
 func (w *writePlan) on() bool              { return C.sp_writes_on(w.p) != 0 }
-func (w *writePlan) cursor() int64         { return int64(C.sp_writes_cursor(w.p)) }
-func (w *writePlan) planned() int64        { return int64(C.sp_writes_planned(w.p)) }
-func (w *writePlan) lost() int64           { return int64(C.sp_writes_lost(w.p)) }
+func (w *writePlan) groupStart() int64     { return int64(C.sp_writes_group_start(w.p)) }
+func (w *writePlan) fileCursor() int64     { return int64(C.sp_writes_file_cursor(w.p)) }
+
+// resume turns the plan on for files that go on from an earlier
+// process's: at the later of firstRow (the first row the host has) and
+// the row after archivedRow (the newest row of this run the archive
+// holds already; -1: none). It answers the count of rows between the
+// two that are not to be had: a hole in the files, counted as lost.
+func (w *writePlan) resume(firstRow, archivedRow int64) int64 {
+	var hole C.int64_t
+	C.sp_writes_resume(w.p, C.int64_t(firstRow), C.int64_t(archivedRow), &hole)
+	return int64(hole)
+}
+func (w *writePlan) lost() int64 { return int64(C.sp_writes_lost(w.p)) }
 
 // commit reports the kind of write due for the rows committed so far.
 func (w *writePlan) commit(committed int64) int {
@@ -543,12 +554,18 @@ func (st *archiveRecord) awaits(file string) {
 // `files`. In one step the awaiting files among them leave the ticket
 // and the ticket names that version: a ticket with the version and one
 // of the files would give a view the file's rows twice. True when a
-// file left the ticket.
-func (st *archiveRecord) listed(files []string, version string) bool {
+// file left the ticket. holds: the newest row of this run that the
+// archive held before this process, in files that version lists (-1:
+// none, or said before); the ticket says the archive holds those rows
+// in the same step, so a view does not take them from a ring too.
+func (st *archiveRecord) listed(files []string, version string, holds int64) bool {
 	cv := C.CString(version)
 	defer C.free(unsafe.Pointer(cv))
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if holds >= 0 {
+		C.sp_archive_holds(st.p, C.int64_t(holds))
+	}
 	left := false
 	for _, f := range files {
 		cf := C.CString(f)

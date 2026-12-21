@@ -46,7 +46,7 @@ func TestOneType(t *testing.T) {
 	}
 	defer tel.Close()
 	s, local, fed := connectedPair(t, tel, "one/type")
-	cursors := []*Cursor{s.Cursor(), local.Cursor(), fed.Cursor()}
+	cursors := []*ReadCursor{s.ReadCursor(), local.ReadCursor(), fed.ReadCursor()}
 	writeRows(t, s, 10, 3)
 	waitUntil(t, "the rows by the live feed", func() bool { return fed.NewestRowNumber() == 12 })
 	for i, x := range []*Stream{s, local, fed} {

@@ -239,7 +239,7 @@ func runSub(archive, name, kind string, rate int,
 	nextChurn := time.Now().Add(time.Duration(45+rng.Intn(135)) * time.Second)
 	// made before the first connection: it starts at the oldest row the
 	// reader receives
-	cursor := a.Cursor()
+	cursor := a.ReadCursor()
 	var nl streaming.Column
 	haveColumn := false
 	var lastN int64 = -1
