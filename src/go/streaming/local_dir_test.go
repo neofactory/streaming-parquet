@@ -274,6 +274,38 @@ func TestLocalDirRecoveryAtStart(t *testing.T) {
 	}
 }
 
+// The first archive pass of a writer that starts does not wait for
+// ArchiveSeconds: a file an earlier run left in the local dir is in the
+// archive, finished, at once. Readers of the archive get its rows only
+// then, and the writer's new rows reach them from the start.
+func TestTheRecoveryAtStartDoesNotWaitForTheArchiveInterval(t *testing.T) {
+	tel, _, bucketDir := withFakeBucket(t)
+	defer tel.Close()
+	localDir := t.TempDir()
+	local, _ := pqc.NewDirSink(filepath.Join(localDir, "streams", "t", "atonce"))
+	far, _ := pqc.NewDirSink(filepath.Join(bucketDir, "streams", "t", "atonce"))
+	leftover(t, local, "20260101-000000.parquet")
+
+	s, err := tel.CreateStream("t/atonce", testSchema(), StreamOptions{Archive: fakeArchive, LocalDir: localDir,
+		Memory:  &MemoryOptions{Rows: 400},
+		Parquet: &ParquetOptions{ArchiveSeconds: 3600}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the leftover finished in the bucket, with an hour between the passes", func() bool {
+		return far.Exists("20260101-000000.parquet") && len(s.ArchiveState().NotArchived) == 0
+	})
+	a, _ := local.Get("20260101-000000.parquet", 0, -1)
+	b, _ := far.Get("20260101-000000.parquet", 0, -1)
+	if len(a) == 0 || !bytes.Equal(a, b) {
+		t.Fatalf("%d bytes in the local dir, %d in the bucket", len(a), len(b))
+	}
+	waitCatalog(t, s, 1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A stream with no archive writes its files to the local dir alone: no
 // upload, no ticket, no catalog.
 func TestNoArchiveWritesToTheLocalDir(t *testing.T) {

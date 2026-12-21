@@ -535,11 +535,12 @@ func (s *Stream) InProgressParquetFile() string {
 }
 
 // archiveLoop is the stream's archive goroutine: an archive pass every
-// ArchiveSeconds, one at once when a file is ended (a cut does not wait
-// for the interval), and one when Close asks. It holds none of the
-// stream's locks during a pass: an archive that is slow or away never
-// holds up a commit or a write. A pass that fails is tried again at the
-// interval, not at once.
+// ArchiveSeconds, one at once when the writer starts (the files an
+// earlier run left do not wait for the interval), one at once when a file
+// is ended (a cut does not wait for it either), and one when Close asks.
+// It holds none of the stream's locks during a pass: an archive that is
+// slow or away never holds up a commit or a write. A pass that fails is
+// tried again at the interval, not at once.
 func (s *Stream) archiveLoop() {
 	for {
 		var reply chan struct{}
@@ -925,14 +926,21 @@ func (s *Stream) writerFor(o *ParquetOptions) error {
 		return err
 	}
 	pw.lostBefore = lost
-	pw.ended = func() { // a file was ended: an archive pass now
+	passNow := func() { // an archive pass now
 		select {
 		case s.passNow <- struct{}{}:
 		default: // one is asked for already
 		}
 	}
+	pw.ended = passNow // a file was ended
 	s.pw, s.parquet = pw, &opts
 	s.location.Store(pw.location)
+	if pw.archiveSink != nil {
+		// a writer that starts. The files an earlier run left are copied
+		// to the archive and ended there by a pass, and readers of the
+		// archive get their rows only then.
+		passNow()
+	}
 	return nil
 }
 
